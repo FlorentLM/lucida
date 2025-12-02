@@ -1,0 +1,531 @@
+from dataclasses import dataclass, field
+from typing import Dict, Any, Optional, Tuple, Union, Sequence
+
+from mokap.geometry.backend import xp, ArrayLike
+
+from camera_params.camera_commons import Versioned, synchronized
+from camera_params import Intrinsics, Extrinsics
+
+from mokap.geometry import (
+    project, unproject, undistort, distort, pixels_to_rays, transform_vectors,
+    projection_matrix, triangulate_from_projections, fundamental_matrix
+)
+
+
+@dataclass
+class CameraModel(Versioned):
+    """
+    Represents a fully defined camera.
+    Provides convenience methods for projection, back-projection and many things related.
+
+    Attributes:
+        intrinsics: Camera intrinsics object
+        extrinsics: Camera extrinsics object
+        name: Identifier for the camera
+        metadata: Optional dictionary for extra info
+    """
+
+    _intrinsics: Intrinsics = field(init=False, repr=False)
+    _extrinsics: Extrinsics = field(init=False, repr=False)
+    _P: xp.ndarray = field(init=False, repr=False)
+
+    # Cache tracking
+    _last_K_ver: int = field(init=False, repr=False, default=-1)
+    _last_D_ver: int = field(init=False, repr=False, default=-1)
+    _last_T_ver: int = field(init=False, repr=False, default=-1)
+
+    name: str = 'unnamed'
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __init__(
+            self,
+            intrinsics: Intrinsics,
+            extrinsics: Extrinsics,
+            name: Optional[str] = 'unnamed',
+            metadata: Optional[Dict[str, Any]] = None
+    ):
+        self._init_lock()
+        self.name = name
+
+        self._intrinsics = intrinsics
+        self._extrinsics = extrinsics
+
+        self.metadata = metadata if metadata is not None else {}
+
+        self._touch()
+
+    @synchronized
+    def __repr__(self) -> str:
+        pos = self.center.flatten()
+        rvec = self.rvec.flatten()
+        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+        return (
+            f"CameraModel(v={self.version}, name='{self.name}',"  # TODO: remove version from repr
+            f" focal={self.intrinsics.f:.2f} px,"
+            f" central point=({self.intrinsics.cx:.1f}, {self.intrinsics.cy:.1f}),"
+            f" pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}],"
+            f" rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
+            f"{meta_str})"
+        )
+
+    def _check_updates(self) -> Tuple[bool, bool, bool]:
+        """
+        Checks if child objects have changed.
+
+        Returns:
+            (K_changed, D_changed, T_changed)
+        """
+        K_changed = self._intrinsics._K_version != self._last_K_ver
+        D_changed = self._intrinsics._D_version != self._last_D_ver
+        T_changed = self._extrinsics._version != self._last_T_ver
+
+        if K_changed or T_changed:
+            self._P = projection_matrix(self._intrinsics.K, self._extrinsics.T)
+
+        if K_changed:
+            self._last_K_ver = self._intrinsics._K_version
+        if D_changed:
+            self._last_D_ver = self._intrinsics._D_version
+        if T_changed:
+            self._last_T_ver = self._extrinsics._version
+
+        if K_changed or D_changed or T_changed:
+            self._touch()
+
+        return K_changed, D_changed, T_changed
+
+    @property
+    @synchronized
+    def P(self) -> xp.ndarray:
+        """The 3x4 Projection Matrix P = K @ [R|t]."""
+        self._check_updates()
+        return self._P
+
+    @property
+    @synchronized
+    def K(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.K
+
+    @K.setter
+    @synchronized
+    def K(self, value: ArrayLike):
+        self._intrinsics.K = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def D(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.D
+
+    @D.setter
+    @synchronized
+    def D(self, value: ArrayLike):
+        self._intrinsics.D = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def f(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.f
+
+    @f.setter
+    @synchronized
+    def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
+        self._intrinsics.f = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def fx(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.fx
+
+    @fx.setter
+    @synchronized
+    def fx(self, value: float):
+        self._intrinsics.fx = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def fy(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.fy
+
+    @fy.setter
+    @synchronized
+    def fy(self, value: float):
+        self._intrinsics.fy = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def cx(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.cx
+
+    @cx.setter
+    @synchronized
+    def cx(self, value: float):
+        self._intrinsics.cx = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def cy(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.cy
+
+    @cy.setter
+    @synchronized
+    def cy(self, value: float):
+        self._intrinsics.cy = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def c(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.c
+
+    @c.setter
+    @synchronized
+    def c(self, value: Sequence[float]):
+        self._intrinsics.c = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def T(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.T
+
+    @T.setter
+    @synchronized
+    def T(self, value: ArrayLike):
+        self._extrinsics.T = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def T_c2w(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.T_c2w
+
+    @T_c2w.setter
+    @synchronized
+    def T_c2w(self, value: ArrayLike):
+        self._extrinsics.T_c2w = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def R(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.R
+
+    @R.setter
+    @synchronized
+    def R(self, value: ArrayLike):
+        self._extrinsics.R = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def tvec(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.tvec
+
+    @tvec.setter
+    @synchronized
+    def tvec(self, value: ArrayLike):
+        self._extrinsics.tvec = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def tvec_c2w(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.tvec_c2w
+
+    @tvec_c2w.setter
+    @synchronized
+    def tvec_c2w(self, value: ArrayLike):
+        self._extrinsics.tvec_c2w = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def rvec(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.rvec
+
+    @rvec.setter
+    @synchronized
+    def rvec(self, value: ArrayLike):
+        self._extrinsics.rvec = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def rvec_c2w(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.rvec_c2w
+
+    @rvec_c2w.setter
+    @synchronized
+    def rvec_c2w(self, value: ArrayLike):
+        self._extrinsics.rvec_c2w = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def intrinsics(self) -> Intrinsics:
+        # Accessing the object directly might allow bypass of checks if it is modified
+        # But the next time CameraModel is accessed, _check_updates will catch it.
+        return self._intrinsics
+
+    @intrinsics.setter
+    @synchronized
+    def intrinsics(self, value: Intrinsics):
+        self._intrinsics = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def extrinsics(self) -> Extrinsics:
+        return self._extrinsics
+
+    @extrinsics.setter
+    @synchronized
+    def extrinsics(self, value: Extrinsics):
+        self._extrinsics = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def image_size(self) -> Tuple[int, int]:
+        self._check_updates()
+        return self._intrinsics.image_size
+
+    @image_size.setter
+    @synchronized
+    def image_size(self, value: ArrayLike):
+        self._intrinsics.image_size = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def width(self) -> int:
+        self._check_updates()
+        return self._intrinsics.width
+
+    @width.setter
+    @synchronized
+    def width(self, value: int):
+        self._intrinsics.width = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def height(self) -> int:
+        self._check_updates()
+        return self._intrinsics.height
+
+    @height.setter
+    @synchronized
+    def height(self, value: int):
+        self._intrinsics.height = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def distortion_model(self) -> str:
+        self._check_updates()
+        return self._intrinsics.distortion_model
+
+    @distortion_model.setter
+    @synchronized
+    def distortion_model(self, value: str):
+        self._intrinsics.distortion_model = value
+        self._check_updates()
+
+    # TODO: Maybe expose the other properties, but that's probably not super important
+
+    @synchronized
+    def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
+        """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
+        return self._extrinsics.world_to_cam(points3d)
+
+    @synchronized
+    def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
+        """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
+        return self._extrinsics.cam_to_world(points3d)
+
+    # Aliases to the aliases...
+    tvec_w2c = t = tvec
+    rvec_w2c = r = rvec
+    R_w2c = R
+    T_w2c = T
+    pos = position = centre = center = tvec_c2w
+    f_px = focal_px = f
+    central_point = c
+    w2c = world_to_cam
+    c2w = cam_to_world
+
+    @synchronized
+    def undistort(self, points2d: ArrayLike) -> xp.ndarray:
+        """Removes lens distortion from 2D points."""
+        return self._intrinsics.undistort(points2d)
+
+    @synchronized
+    def distort(self, points2d: ArrayLike) -> xp.ndarray:
+        """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
+        return self._intrinsics.distort(points2d)
+
+    # CameraModel exclusive methods
+
+    @synchronized
+    def project(self, points3d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Projects world 3D points into this camera.
+        """
+        self._check_updates()
+
+        return project(
+            points3d=xp.asarray(points3d),
+            T=self.T,
+            K=self.K,
+            D=self.D,
+            distortion_model=self.intrinsics.distortion_model
+        )
+
+    @synchronized
+    def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike]) -> xp.ndarray:
+        """
+        Back-projects image points to 3D world space at specific depth.
+        """
+        self._check_updates()
+
+        return unproject(
+            points2d=xp.asarray(points2d),
+            depth=depth,
+            K=self.K,
+            T_c2w=self.T_c2w,
+            D=self.D,
+            distortion_model=self.intrinsics.distortion_model
+        )
+
+    @synchronized
+    def raycast(self, points2d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Converts 2D pixel coordinates into 3D rays in 'world' coordinates.
+
+        Args:
+            points2d: Pixel coordinates (..., N, 2) or (..., 2)
+
+        Returns:
+            origins: Ray origins in world coordinates (..., 3)
+            directions: Normalised ray direction vectors in world coordinates (..., 3)
+        """
+
+        self._check_updates()
+
+        # origins in 'world' coordinates is just the camera centre
+        ray_origins = self.extrinsics.center
+
+        # directions are normalised and in 'camera' coordinates (z-forward)
+        ray_dirs = pixels_to_rays(xp.atleast_2d(points2d), self.K)
+
+        ray_dirs_world = transform_vectors(ray_dirs, self.T_c2w)
+
+        origins_tiled = xp.broadcast_to(ray_origins, ray_dirs_world.shape)
+        return origins_tiled, ray_dirs_world
+
+    @synchronized
+    def triangulate_with(
+            self,
+            other: 'CameraModel',
+            points2d_self: ArrayLike,
+            points2d_other: ArrayLike,
+            weights_self: Optional[ArrayLike] = None,
+            weights_other: Optional[ArrayLike] = None
+    ) -> xp.ndarray:
+        """
+        Triangulates 3D points from corresponding observations in this camera and another camera.
+
+        Args:
+            other: An other CameraModel instance
+            points2d_self: 2D points in this camera (N, 2)
+            points2d_other: 2D points in the other camera (N, 2)
+            weights_self: Optional confidence weights for this camera (N,)
+            weights_other: Optional confidence weights for the other camera (N,)
+
+        Returns:
+            points3d: Triangulated 3D points in world coordinates (N, 3)
+        """
+
+        self._check_updates()
+
+        points2d_self_ud = undistort(
+            xp.asarray(points2d_self),
+            self.K,
+            self.D,
+            distortion_model=self.intrinsics.distortion_model
+        )
+        points2d_other_ud = undistort(
+            xp.asarray(points2d_other),
+            other.K,
+            other.D,
+            distortion_model=other.intrinsics.distortion_model
+        )
+
+        points2d_both = xp.stack([points2d_self_ud, points2d_other_ud], axis=0)
+        P_both = xp.stack([self.P, other.P], axis=0)
+
+        weights_both = None
+        if weights_self is not None and weights_other is not None:
+            weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
+
+        return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
+
+    @synchronized
+    def F_with(self, other: 'CameraModel') -> xp.ndarray:
+        """
+        Computes the Fundamental Matrix F relating this camera to another.
+        The resulting F satisfies the epipolar constraint: x_other^T @ F @ x_self = 0
+
+        Args:
+            other: An other CameraModel instance
+
+        Returns:
+            F: 3x3 Fundamental Matrix
+        """
+        self._check_updates()
+        other._check_updates()
+
+        return fundamental_matrix(
+            K_pair=(self.K, other.K),
+            T_w2c_pair=(self.extrinsics.T_w2c, other.extrinsics.T_w2c)
+        )
+
+    @synchronized
+    def to_dict(self) -> dict:
+        return {
+            'intrinsics': self.intrinsics.to_dict(),
+            'extrinsics': self.extrinsics.to_dict(),
+            'name': self.name,
+            'metadata': self.metadata
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CameraModel':
+        return cls(
+            intrinsics=Intrinsics.from_dict(data['intrinsics']),
+            extrinsics=Extrinsics.from_dict(data['extrinsics']),
+            name=data.get('name', 'unnamed'),
+            metadata=data.get('metadata', {})
+        )

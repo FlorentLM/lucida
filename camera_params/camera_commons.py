@@ -1,5 +1,14 @@
-from typing import Tuple, Dict
+import functools
+import threading
+from contextlib import contextmanager
+from typing import Literal, Dict, Tuple
 import numpy as np
+
+
+DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']
+
+ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
+
 
 common_resolutions: np.ndarray = np.array([
         (320, 240), (640, 480), (720, 540), (800, 600), (1024, 768),
@@ -86,3 +95,78 @@ sensors: Dict[str, Tuple[float, float]] = {
     '35 mm': (36.00, 24.00),
     'Medium Format': (44.00, 33.00),
 }
+
+
+class Versioned:
+    """Mixin to track state changes with thread-safe access."""
+
+    _version: int = 0
+    _lock: threading.RLock
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+    def _init_lock(self):
+        """Initialize the lock. Call this in subclass __init__."""
+        object.__setattr__(self, '_lock', threading.RLock())
+
+    def _touch(self):
+        self._version += 1
+
+    @property
+    def version(self) -> int:
+        lock = getattr(self, '_lock', None)
+        if lock:
+            with lock:
+                return self._version
+        return self._version
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Expose the lock for external synchronization if needed."""
+        return self._lock
+
+    @contextmanager
+    def locked(self):
+        """
+        Context manager for batch operations requiring exclusive access.
+
+        Usage:
+            with camera.locked():
+                camera.fx = 1000
+                camera.fy = 1000
+                camera.cx = 960
+        """
+        with self._lock:
+            yield self
+
+
+def mutates(func):
+    """
+    Decorator for methods/setters that modify state.
+    Acquires lock and triggers _touch().
+    """
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            result = func(self, *args, **kwargs)
+            if isinstance(self, Versioned):
+                self._touch()
+            return result
+
+    return wrapper
+
+
+def synchronized(func):
+    """
+    Decorator for methods that read shared state.
+    Acquires lock for thread-safe reads.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return func(self, *args, **kwargs)
+
+    return wrapper

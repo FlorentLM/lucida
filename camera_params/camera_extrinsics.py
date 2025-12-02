@@ -1,0 +1,279 @@
+from dataclasses import dataclass, field
+from typing import Dict, Any, Optional
+
+import numpy as np
+from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
+
+from camera_params.camera_commons import Versioned, ExtrinsicsConvention, synchronized, mutates
+
+from mokap.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points, project
+
+
+@dataclass
+class Extrinsics(Versioned):
+    """
+    Extrinsic camera parameters.
+    Always stores the world-to-camera (w2c) transformation T internally.
+
+    Attributes:
+        T: 4x4 Homogeneous Transformation matrix (world-to-camera)
+        R: 3x3 Rotation matrix (world-to-camera)
+        tvec (or t): 3x1 Translation vector (world-to-camera)
+        rvec (or r): 3x1 Rotation vector (world-to-camera)
+        convention: Input convention used during initialization (default world-to-camera, like Opencv)
+        metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
+    """
+
+    _T: xp.ndarray = field(init=False, repr=False)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __init__(
+            self,
+            T: Optional[ArrayLike] = None,
+            R: Optional[ArrayLike] = None,
+            r: Optional[ArrayLike] = None,
+            t: Optional[ArrayLike] = None,
+            rvec: Optional[ArrayLike] = None,
+            tvec: Optional[ArrayLike] = None,
+            convention: ExtrinsicsConvention = 'w2c',
+            metadata: Optional[Dict[str, Any]] = None
+    ):
+        self._init_lock()
+        self.metadata = metadata if metadata is not None else {}
+
+        r_input = r if r is not None else rvec
+        t_input = t if t is not None else tvec
+
+        if T is not None:
+            T_arr = xp.asarray(T, dtype=xp_float)
+            if T_arr.shape != (4, 4):
+                raise ValueError(f"Transform matrix T must be 4x4, got {T_arr.shape}")
+            T_mat = T_arr
+        else:
+            # Construct from components
+            T_mat = xp.eye(4, dtype=xp_float)
+
+            # Resolve Rotation
+            if R is not None:
+                # R was passed directly
+                R_arr = xp.asarray(R, dtype=xp_float)
+                T_mat = set_at(T_mat, (slice(3), slice(3)), R_arr)
+
+            elif r_input is not None:
+                # rvec was passed
+                r_arr = xp.asarray(r_input, dtype=xp_float).flatten()
+                R_from_vec = rotation_matrix(r_arr)
+                T_mat = set_at(T_mat, (slice(3), slice(3)), R_from_vec)
+
+            # Resolve Translation
+            if t_input is not None:
+                t_arr = xp.asarray(t_input, dtype=xp_float).flatten()
+                T_mat = set_at(T_mat, (slice(3), 3), t_arr)
+
+        # Handle convention
+        if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
+            self._T = invert_transform(T_mat)
+        else:
+            self._T = T_mat
+
+        self._touch()
+
+    @synchronized
+    def __repr__(self) -> str:
+        pos = self.center.flatten()
+        rvec = self.rvec.flatten()
+        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+        return (
+            f"Extrinsics(v={self.version}, "  # TODO: remove version from repr
+            f"pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}], "
+            f"rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
+            f"{meta_str})"
+        )
+
+    @property
+    @synchronized
+    def T(self) -> xp.ndarray:
+        """4x4 Transformation matrix (world -> camera)."""
+        return self._T
+
+    @T.setter
+    @mutates
+    def T(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float)
+        if arr.shape != (4, 4):
+            raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
+        self._T = arr
+
+    @property
+    @synchronized
+    def R(self) -> xp.ndarray:
+        """3x3 Rotation matrix (world -> camera)."""
+        return self._T[:3, :3]
+
+    @R.setter
+    @mutates
+    def R(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float)
+        if arr.shape != (3, 3):
+            if arr.size == 9:
+                arr = arr.reshape(3, 3)
+            else:
+                raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
+        self._T = set_at(self._T, (slice(3), slice(3)), arr)
+
+    @property
+    @synchronized
+    def tvec(self) -> xp.ndarray:
+        """Translation vector (world -> camera)."""
+        return self._T[:3, 3]
+
+    @tvec.setter
+    @mutates
+    def tvec(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float).flatten()
+        if arr.size != 3:
+            raise ValueError(f"Translation vector must have 3 elements, got {arr.size}")
+        self._T = set_at(self._T, (slice(3), 3), arr)
+
+    @property
+    @synchronized
+    def rvec(self) -> xp.ndarray:
+        """Rotation vector (world -> camera)."""
+        return rotation_vector(self._T[:3, :3])
+
+    @rvec.setter
+    @mutates
+    def rvec(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float).flatten()
+        if arr.size != 3:
+            raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
+        self.R = rotation_matrix(arr)
+
+    # Camera-to-world (camera pose) properties
+
+    @property
+    @synchronized
+    def T_c2w(self) -> xp.ndarray:
+        """4x4 Transformation matrix (camera -> world)."""
+        return invert_transform(self._T)
+
+    @T_c2w.setter
+    @mutates
+    def T_c2w(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float)
+        if arr.shape != (4, 4):
+            raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
+        self._T = invert_transform(arr)
+
+    @property
+    @synchronized
+    def R_c2w(self) -> xp.ndarray:
+        """3x3 Rotation matrix (camera -> world)."""
+        return self._T[:3, :3].T
+
+    @R_c2w.setter
+    @mutates
+    def R_c2w(self, value: ArrayLike):
+        arr = xp.asarray(value, dtype=xp_float)
+        if arr.shape != (3, 3):
+            if arr.size == 9:
+                arr = arr.reshape(3, 3)
+            else:
+                raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
+        self.R = arr.T
+
+    @property
+    @synchronized
+    def tvec_c2w(self) -> xp.ndarray:
+        """
+        Translation vector (camera -> world).
+        This represents the XYZ position of the camera center.
+        """
+        return -self._T[:3, :3].T @ self._T[:3, 3]
+
+    @tvec_c2w.setter
+    @mutates
+    def tvec_c2w(self, value: ArrayLike):
+        C = xp.asarray(value, dtype=xp_float).flatten()
+        if C.size != 3:
+            raise ValueError(f"Camera center must have 3 elements, got {C.size}")
+        self.tvec = -self.R @ C
+
+    @property
+    @synchronized
+    def rvec_c2w(self) -> xp.ndarray:
+        return rotation_vector(self._T[:3, :3].T)
+
+    @rvec_c2w.setter
+    @mutates
+    def rvec_c2w(self, value: ArrayLike):
+        arr = xp.array(value, dtype=xp_float).flatten()
+        if arr.size != 3:
+            raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
+        self.R = rotation_matrix(arr.T)
+
+    @synchronized
+    def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
+        """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
+        return transform_points(xp.asarray(points3d), self._T)
+
+    @synchronized
+    def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
+        """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
+        return transform_points(xp.asarray(points3d), invert_transform(self._T))
+
+    # Aliases
+    tvec_w2c = t = tvec
+    rvec_w2c = r = rvec
+    R_w2c = R
+    T_w2c = T
+    pos = position = centre = center = tvec_c2w
+    w2c = world_to_cam
+    c2w = cam_to_world
+
+    @synchronized
+    def copy(self) -> 'Extrinsics':
+        return Extrinsics(
+            T=xp.copy(self._T),
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
+    def inverse(self) -> 'Extrinsics':
+        return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
+
+    @synchronized
+    def to_dict(self) -> dict:
+        data = {
+            'T': np.array(self._T).tolist(),
+            'rvec': np.array(rotation_vector(self._T[:3, :3])).tolist(),
+            'tvec': np.array(self._T[:3, 3]).tolist(),
+            'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),  # helpful to save this too
+            'metadata': self.metadata
+        }
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'Extrinsics':
+
+        def _get_val(aliases):
+            return next((data[k] for k in aliases if k in data), None)
+
+        convention = _get_val(['convention']) or 'w2c'
+        meta = data.get('metadata', {})
+
+        T_data = _get_val(['T', 'T_mat', 'transform'])
+        if T_data is not None:
+            return cls(T=T_data, convention=convention, metadata=meta)
+
+        rvec = _get_val(['rvec', 'r', 'rotation_vector', 'axis_angle'])
+        tvec = _get_val(['tvec', 't', 'translation_vector', 'position', 'location', 'pos'])
+        R = _get_val(['R', 'R_mat', 'rotation', 'rotation_matrix'])
+
+        if tvec is None:
+            raise ValueError("Missing translation vector.")
+
+        if rvec is None and R is None:
+            raise ValueError("Missing rotation.")
+
+        return cls(R=R, rvec=rvec, tvec=tvec, metadata=meta)

@@ -1,0 +1,777 @@
+from dataclasses import dataclass, field
+from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
+
+from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
+
+from camera_params.camera_commons import Versioned, synchronized, mutates
+from camera_params.camera_model import CameraModel
+
+from mokap.geometry import (
+    rotation_vector, invert_transform, unproject, undistort, distort,
+    pixels_to_rays, transform_vectors, projection_matrix, fundamental_matrix,
+    project_to_cameras, project_to_cameras_multi, triangulate, project_object_to_cameras,
+    reprojection_errors, intersect_rays
+)
+
+
+@dataclass
+class CameraRig(Versioned):
+    """
+    A collection of CameraModel objects.
+    Automatically synchronizes internal stacked arrays when cameras are modified.
+    """
+
+    _cameras: Tuple[CameraModel, ...] = field(init=False, repr=False)
+    _nti: Dict[str, int] = field(init=False, repr=False)
+
+    # Version tracking for lazy sync
+    _camera_versions: List[Tuple[int, int, int]] = field(init=False, repr=False)  # (K_ver, D_ver, T_ver)
+
+    _K_stack: xp.ndarray = field(init=False, repr=False)
+    _T_stack: xp.ndarray = field(init=False, repr=False)
+    _D_stack: xp.ndarray = field(init=False, repr=False)
+
+    _F_matrix_cache: xp.ndarray = field(init=False, repr=False)
+
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __init__(
+            self,
+            cameras: Union[CameraModel, Sequence[CameraModel]],
+            metadata: Optional[Dict[str, Any]] = None
+    ):
+        self._init_lock()
+        self.metadata = metadata if metadata is not None else {}
+
+        if isinstance(cameras, CameraModel):
+            input_cams = [cameras]
+        else:
+            input_cams = list(cameras)
+
+        # Track names seen *so far* during init to prevent internal duplicates in input list
+        seen_names = set()
+
+        final_cams = []
+        for i, cam in enumerate(input_cams):
+            # Mutates cam.name in place if needed
+            self._ensure_unique_name(cam, seen_names, default_idx=i)
+            seen_names.add(cam.name)
+            final_cams.append(cam)
+
+        self._cameras = tuple(final_cams)
+
+        self._initialise_cache()
+        self._touch()
+
+    def _ensure_unique_name(self, cam: CameraModel, existing_names: set, default_idx: int):
+        """
+        Guarantee unique names.
+         - if 'unnamed', rename to 'camera_{index}'
+         - if name exists, append '_1', '_2' until unique
+         - mutate cam.name
+        """
+
+        original_name = cam.name
+
+        if original_name == 'unnamed':
+            candidate = f"camera_{default_idx}"
+        else:
+            candidate = original_name
+
+        if candidate in existing_names:
+            base = candidate
+            k = 1
+            while True:
+                new_candidate = f"{base}_{k}"
+                if new_candidate not in existing_names:
+                    candidate = new_candidate
+                    break
+                k += 1
+
+        if cam.name != candidate:
+            cam.name = candidate
+
+    @synchronized
+    def __repr__(self) -> str:
+        return f"CameraRig({len(self)} cameras: {[c.name for c in self._cameras]})"
+
+    def __len__(self) -> int:
+        # Reading len of a tuple is atomic, but for consistency:
+        with self._lock:
+            return len(self._cameras)
+
+    @synchronized
+    def __getitem__(self, key: Union[int, str]) -> CameraModel:
+        """Access to the underlying CameraModel object."""
+
+        if isinstance(key, int):
+            return self._cameras[key]
+
+        idx = self._nti.get(key)
+        if idx is None:
+            raise KeyError(f"Camera '{key}' not found.")
+        return self._cameras[idx]
+
+    @mutates
+    def __setitem__(self, key: Union[int, str], camera: CameraModel):
+        """
+        Write a camera instance to a given index / key
+        """
+
+        idx = self._resolve_idx(key)
+        old_cam = self._cameras[idx]
+
+        # Respect the new camera's name but ensure uniqueness
+        if camera.name != old_cam.name:
+            if camera.name in self._nti:
+                raise ValueError(f"Cannot rename camera to '{camera.name}': name already exists in rig.")
+
+            del self._nti[old_cam.name]
+            self._nti[camera.name] = idx
+
+        lst = list(self._cameras)
+        lst[idx] = camera
+        self._cameras = tuple(lst)
+
+        self._update_camera_index(idx, True, True, True)
+
+    @synchronized
+    def __iter__(self) -> Iterator[CameraModel]:
+        # Return iterator over a snapshot to avoid issues if rig is modified during iteration
+        return iter(self._cameras)
+
+    def _ensure_synced(self):
+        """
+        Checks versions of all cameras and updates stack slices if needed.
+        Note: Caller must hold self._lock.
+        """
+        for i, cam in enumerate(self._cameras):
+            K_ver = cam.intrinsics._K_version
+            D_ver = cam.intrinsics._D_version
+            T_ver = cam.extrinsics._version
+
+            old_K_ver, old_D_ver, old_T_ver = self._camera_versions[i]
+
+            K_changed = K_ver != old_K_ver
+            D_changed = D_ver != old_D_ver
+            T_changed = T_ver != old_T_ver
+
+            if K_changed or D_changed or T_changed:
+                self._update_camera_index(i, K_changed, D_changed, T_changed)
+                self._camera_versions[i] = (K_ver, D_ver, T_ver)
+
+    def _update_camera_index(self, idx: int, K_changed: bool, D_changed: bool, T_changed: bool):
+        """
+        Updates internal stacks for a specific index.
+        Note: Caller must hold self._lock.
+        """
+        camera = self._cameras[idx]
+
+        if K_changed:
+            self._K_stack = set_at(self._K_stack, (idx, slice(None), slice(None)), camera.K)
+
+        if T_changed:
+            self._T_stack = set_at(self._T_stack, (idx, slice(None), slice(None)), camera.T)
+
+        if D_changed:
+            d_flat = camera.D.flatten()
+            if d_flat.size > self._D_stack.shape[1]:
+                self._build_distortion_stack()
+            else:
+                if d_flat.size < self._D_stack.shape[1]:
+                    d_flat = xp.pad(d_flat, (0, self._D_stack.shape[1] - d_flat.size), mode='constant')
+                self._D_stack = set_at(self._D_stack, (idx, slice(None)), d_flat)
+
+        if (K_changed or T_changed) and self._F_matrix_cache is not None:
+            self._update_F_slices(idx, camera)
+
+    def _initialise_cache(self):
+        """
+        Builds all internal caches.
+
+        Note: Called from __init__ before object is shared, no lock needed.
+        """
+
+        self._nti = {cam.name: i for i, cam in enumerate(self._cameras)}
+
+        # Safety: if external modification caused duplicates that weren't caught by add_camera
+        if len(self._nti) != len(self._cameras):
+            raise ValueError("Duplicate camera names detected. Names must be unique.")
+
+        self._camera_versions = [
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
+            for c in self._cameras
+        ]
+
+        if not self._cameras:
+            self._clear_caches()
+            return
+
+        # Build stacks
+
+        # Accessing c.K/c.T triggers lazy updates in CameraModel, possibly bumping their versions
+        self._K_stack = xp.stack([c.K for c in self._cameras], axis=0)
+        self._T_stack = xp.stack([c.T for c in self._cameras], axis=0)
+        self._build_distortion_stack()
+
+        # Capture versions *after* stack building so they are up to date
+        self._camera_versions = [
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
+            for c in self._cameras
+        ]
+
+        # Compute F matrices:
+        # this calls self.rvec -> _ensure_synced but since versions now match, _ensure_synced does nothing
+        self._recompute_all_F()
+
+    def _clear_caches(self):
+        """Note: Caller must hold self._lock (or be in __init__)."""
+        self._K_stack = xp.zeros((0, 3, 3), dtype=xp_float)
+        self._T_stack = xp.zeros((0, 4, 4), dtype=xp_float)
+        self._D_stack = xp.zeros((0, 1), dtype=xp_float)
+        self._F_matrix_cache = xp.zeros((0, 0, 3, 3), dtype=xp_float)
+
+    def _build_distortion_stack(self):
+        """
+        Pads distortion coeffs to max length in rig.
+        Note: Caller must hold self._lock.
+        """
+
+        d_arrays = [c.D.flatten() for c in self._cameras]
+
+        if not d_arrays:
+            self._D_stack = xp.zeros((0, 1), dtype=xp_float)
+            return
+
+        max_len = max(d.size for d in d_arrays)
+        d_padded = []
+        for d in d_arrays:
+            if d.size < max_len:
+                d_padded.append(xp.pad(d, (0, max_len - d.size), mode='constant'))
+            else:
+                d_padded.append(d)
+        self._D_stack = xp.stack(d_padded, axis=0)
+
+    def _recompute_all_F(self):
+        """
+        (Re)computes the NxN Fundamental matrices stack.
+        Note: Caller must hold self._lock.
+        """
+
+        self._F_matrix_cache = fundamental_matrix(
+            K_pair=(self._K_stack[:, None, :, :], self._K_stack[None, :, :, :]),
+            T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
+        )
+
+    @mutates
+    def add_camera(self, camera: CameraModel):
+        """
+        Adds a camera and updates stacks without full rebuild. Renames the camera objects in place.
+        """
+
+        # We pass the current set of names and the current length as the default index
+        current_names = set(self._nti.keys())
+        self._ensure_unique_name(camera, current_names, default_idx=len(self._cameras))
+
+        self._cameras = self._cameras + (camera,)
+        self._nti[camera.name] = len(self._cameras) - 1
+
+        self._camera_versions.append(
+            (camera.intrinsics._K_version, camera.intrinsics._D_version, camera.extrinsics._version)
+        )
+
+        self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
+        self._T_stack = xp.concatenate([self._T_stack, camera.T[None, ...]], axis=0)
+
+        # Check distortion size compatibility
+        d_flat = camera.D.flatten()
+        current_d_dim = self._D_stack.shape[1] if self._D_stack.ndim > 1 else 0
+
+        if d_flat.size > current_d_dim:
+            self._build_distortion_stack()
+        else:
+            if d_flat.size < current_d_dim:
+                d_flat = xp.pad(d_flat, (0, current_d_dim - d_flat.size), mode='constant')
+            self._D_stack = xp.concatenate([self._D_stack, d_flat[None, ...]], axis=0)
+
+        self._expand_F_cache(camera)
+
+    @mutates
+    def remove_camera(self, key: Union[int, str]):
+        """
+        Removes a camera.
+        """
+        idx = self._resolve_idx(key)
+
+        self._cameras = self._cameras[:idx] + self._cameras[idx + 1:]
+        self._nti = {c.name: i for i, c in enumerate(self._cameras)}
+        self._camera_versions.pop(idx)
+
+        def _del(arr, axis=0):
+            if arr is None:
+                return None
+
+            parts = [
+                xp.take(arr, xp.arange(idx), axis=axis),
+                xp.take(arr, xp.arange(idx + 1, arr.shape[axis]), axis=axis)
+            ]
+            return xp.concatenate(parts, axis=axis)
+
+        self._K_stack = _del(self._K_stack)
+        self._T_stack = _del(self._T_stack)
+        self._D_stack = _del(self._D_stack)
+
+        if self._F_matrix_cache is not None:
+            temp = _del(self._F_matrix_cache, axis=0)
+            self._F_matrix_cache = _del(temp, axis=1)
+
+    def _resolve_idx(self, key: Union[int, str]) -> int:
+        """Note: Caller must hold self._lock."""
+
+        if isinstance(key, int):
+            if key < 0 or key >= len(self._cameras):
+                raise IndexError(f"Index {key} out of range.")
+            return key
+
+        idx = self._nti.get(key)
+
+        if idx is None:
+            raise KeyError(f"Camera '{key}' not found.")
+        return idx
+
+    def _expand_F_cache(self, new_cam: CameraModel):
+        """
+        Linearly appends new F-matrices to the cache.
+        Note: Caller must hold self._lock.
+        """
+
+        if self._F_matrix_cache is None or self._F_matrix_cache.size == 0:
+            self._F_matrix_cache = xp.zeros((1, 1, 3, 3), dtype=xp_float)
+            return
+
+        # Use raw stacks directly (excluding the just-added camera at the end)
+        K_all = self._K_stack[:-1]
+        T_all = self._T_stack[:-1]
+
+        K_new = new_cam.K[None, ...]
+        T_new = new_cam.T[None, ...]
+
+        # F_row: src=new, dst=all (1, N, 3, 3)
+        F_row = fundamental_matrix(
+            (K_new[:, None, ...], K_all[None, :, ...]),
+            (T_new[:, None, ...], T_all[None, :, ...])
+        )
+
+        # F_col: src=all, dst=new (N, 1, 3, 3)
+        F_col = fundamental_matrix(
+            (K_all[:, None, ...], K_new[None, :, ...]),
+            (T_all[:, None, ...], T_new[None, :, ...])
+        )
+
+        F_self = xp.zeros((1, 1, 3, 3), dtype=xp_float)
+
+        top = xp.concatenate([self._F_matrix_cache, F_col], axis=1)
+        bot = xp.concatenate([F_row, F_self], axis=1)
+        self._F_matrix_cache = xp.concatenate([top, bot], axis=0)
+
+    def _update_F_slices(self, idx: int, cam: CameraModel):
+        """
+        Updates row `idx` and col `idx` of the F-matrix tensor.
+        Note: Caller must hold self._lock.
+        """
+
+        # Update row (src=cam, dst=all)
+        F_row = fundamental_matrix(
+            (cam.K[None, None, ...], self._K_stack[None, :, ...]),
+            (cam.T[None, None, ...], self._T_stack[None, :, ...])
+        )
+
+        # Update col (src=all, dst=cam)
+        F_col = fundamental_matrix(
+            (self._K_stack[:, None, ...], cam.K[None, None, ...]),
+            (self._T_stack[:, None, ...], cam.T[None, None, ...])
+        )
+
+        self._F_matrix_cache = set_at(self._F_matrix_cache, (idx, slice(None)), F_row[0])
+        self._F_matrix_cache = set_at(self._F_matrix_cache, (slice(None), idx), F_col[:, 0])
+
+    @property
+    @synchronized
+    def K(self) -> xp.ndarray:
+        self._ensure_synced()
+        return self._K_stack
+
+    @property
+    @synchronized
+    def T(self) -> xp.ndarray:
+        self._ensure_synced()
+        return self._T_stack
+
+    @property
+    @synchronized
+    def D(self) -> xp.ndarray:
+        self._ensure_synced()
+        return self._D_stack
+
+    @property
+    @synchronized
+    def F(self) -> Optional[xp.ndarray]:
+        """
+        Tensor of Fundamental matrices (N, N, 3, 3).
+        """
+        self._ensure_synced()
+        return self._F_matrix_cache
+
+    @property
+    @synchronized
+    def R(self) -> xp.ndarray:
+        self._ensure_synced()
+        return self._T_stack[:, :3, :3]
+
+    @property
+    @synchronized
+    def tvec(self) -> xp.ndarray:
+        self._ensure_synced()
+        return self._T_stack[:, :3, 3]
+
+    @property
+    @synchronized
+    def rvec(self) -> xp.ndarray:
+        self._ensure_synced()
+        return rotation_vector(self.R)
+
+    @property
+    @synchronized
+    def centers(self) -> xp.ndarray:
+        self._ensure_synced()
+        R_t = xp.swapaxes(self.R, -1, -2)
+        return -xp.einsum('nij,nj->ni', R_t, self.tvec)
+
+    @property
+    @synchronized
+    def P(self) -> xp.ndarray:
+        """Projection matrices (C, 3, 4)."""
+        self._ensure_synced()
+        return projection_matrix(self._K_stack, self._T_stack)
+
+    @property
+    @synchronized
+    def T_c2w(self) -> xp.ndarray:
+        """Camera-to-world transforms (C, 4, 4)."""
+        self._ensure_synced()
+        return invert_transform(self._T_stack)
+
+    T_w2c = T
+    R_w2c = R
+    rvec_w2c = r = rvec
+    tvec_w2c = t = tvec
+
+    # TODO: maybe expose more (cam-to-world, world-to-cam etc)
+
+    @synchronized
+    def project(
+            self,
+            points3d: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Projects world 3D points into all cameras.
+
+        Args:
+            points3d: Points in world coordinates (N, 3) or (P, N, 3) for temporal sequences
+            distortion_model: Override distortion model (default: uses 'standard')
+
+        Returns:
+            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2)
+            valid_mask: Boolean mask for points in front of cameras (C, N) or (C, P, N)
+        """
+        self._ensure_synced()
+
+        points3d = xp.asarray(points3d)
+        model = distortion_model or 'standard'
+
+        if points3d.ndim == 2:
+            # (N, 3) -> (C, N, 2)
+            return project_to_cameras(
+                points3d,
+                T_w2c=self._T_stack,
+                K=self._K_stack,
+                D=self._D_stack,
+                distortion_model=model
+            )
+        else:
+            # (P, N, 3) -> (C, P, N, 2)
+            return project_to_cameras_multi(
+                points3d,
+                T_w2c=self._T_stack,
+                K=self._K_stack,
+                D=self._D_stack,
+                distortion_model=model
+            )
+
+    @synchronized
+    def triangulate(
+            self,
+            points2d: ArrayLike,
+            weights: Optional[ArrayLike] = None,
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Triangulates 3D points from 2D observations across all cameras.
+
+        Args:
+            points2d: 2D observations (C, N, 2). Use NaN for missing observations.
+            weights: Optional confidence weights (C, N)
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points3d: Triangulated 3D points in world coordinates (N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        return triangulate(
+            points2d=points2d,
+            T_w2c=self._T_stack,
+            K=self._K_stack,
+            D=self._D_stack,
+            weights=weights,
+            distortion_model=model
+        )
+
+    @synchronized
+    def undistort(
+            self,
+            points2d: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Removes lens distortion from 2D points for all cameras.
+
+        Args:
+            points2d: Distorted 2D points (C, ..., 2)
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            Undistorted 2D points (C, ..., 2)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        return undistort(
+            points2d=points2d,
+            K=self._K_stack,
+            D=self._D_stack,
+            distortion_model=model
+        )
+
+    @synchronized
+    def raycast(
+            self,
+            points2d: ArrayLike
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Converts 2D pixel coordinates into 3D rays in world coordinates for all cameras.
+
+        Args:
+            points2d: Pixel coordinates (C, N, 2)
+
+        Returns:
+            origins: Ray origins in world coordinates (C, 3)
+            directions: Normalised ray direction vectors in world coordinates (C, N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+
+        # Ray directions in camera frame
+        ray_dirs_cam = pixels_to_rays(points2d, self._K_stack)  # (C, N, 3)
+
+        # Transform directions to world frame
+        T_c2w = invert_transform(self._T_stack)
+        ray_dirs_world = transform_vectors(ray_dirs_cam, T_c2w)  # (C, N, 3)
+
+        # Camera centers in world coordinates
+        origins = self.centers  # (C, 3)
+
+        return origins, ray_dirs_world
+
+    @synchronized
+    def F_between(
+            self,
+            cam_a: Union[int, str],
+            cam_b: Union[int, str]
+    ) -> xp.ndarray:
+        """
+        Returns the Fundamental matrix between two cameras.
+        Satisfies the epipolar constraint: x_b^T @ F @ x_a = 0
+
+        Args:
+            cam_a: Index or name of source camera
+            cam_b: Index or name of destination camera
+
+        Returns:
+            F: 3x3 Fundamental matrix
+        """
+        self._ensure_synced()
+
+        idx_a = self._resolve_idx(cam_a)
+        idx_b = self._resolve_idx(cam_b)
+
+        return self._F_matrix_cache[idx_a, idx_b]
+
+    @synchronized
+    def reprojection_errors(
+            self,
+            points3d: ArrayLike,
+            points2d_observed: ArrayLike,
+            visibility_mask: Optional[ArrayLike] = None,
+            distortion_model: Optional[str] = None,
+            per_point: bool = False
+    ) -> Dict[str, Union[float, xp.ndarray]]:
+        """
+        Computes reprojection errors between observed and projected points.
+
+        Args:
+            points3d: 3D points in world coordinates (N, 3)
+            points2d_observed: Observed 2D points (C, N, 2)
+            visibility_mask: Optional visibility mask (C, N)
+            distortion_model: Override distortion model (default: 'standard')
+            per_point: If True, include per-point errors in output
+
+        Returns:
+            Dictionary with 'rms', 'mre', 'opencv_rms', and optionally 'mre_per_point'
+        """
+        self._ensure_synced()
+
+        points3d = xp.asarray(points3d)
+        points2d_observed = xp.asarray(points2d_observed)
+        model = distortion_model or 'standard'
+
+        # Project 3D points to all cameras
+        points2d_reprojected, valid_proj = self.project(points3d, distortion_model=model)
+
+        # Combine projection validity with user-provided mask
+        if visibility_mask is not None:
+            visibility_mask = xp.asarray(visibility_mask) & valid_proj
+        else:
+            visibility_mask = valid_proj
+
+        return reprojection_errors(
+            points2d_observed=points2d_observed,
+            points2d_reprojected=points2d_reprojected,
+            visibility_mask=visibility_mask,
+            per_point_errors=per_point
+        )
+
+    @synchronized
+    def intersect_rays(
+            self,
+            points2d: ArrayLike
+    ) -> xp.ndarray:
+        """
+        Finds the 3D point that minimizes the sum of squared distances to rays from all cameras.
+        Useful for single-point triangulation from multiple views.
+
+        Args:
+            points2d: Single 2D observation per camera (C, 2)
+
+        Returns:
+            point3d: The optimal intersection point (3,)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+
+        # Get rays
+        origins, directions = self.raycast(points2d[:, None, :])  # (C, 1, 2) -> origins (C, 3), dirs (C, 1, 3)
+        directions = directions[:, 0, :]  # (C, 3)
+
+        return intersect_rays(origins, directions)
+
+    @synchronized
+    def project_object(
+            self,
+            object_points3d: ArrayLike,
+            T_o2w: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Projects object points through object poses into all cameras.
+
+        Args:
+            object_points3d: 3D points in object coordinates (N, 3)
+            T_o2w: Object-to-world transforms (P, 4, 4) for P poses
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points2d: Projected 2D points (C, P, N, 2)
+            valid_mask: Boolean mask (C, P, N)
+        """
+        self._ensure_synced()
+
+        object_points3d = xp.asarray(object_points3d)
+        T_o2w = xp.asarray(T_o2w)
+        model = distortion_model or 'standard'
+
+        return project_object_to_cameras(
+            object_points3d=object_points3d,
+            T_w2c=self._T_stack,
+            T_o2w=T_o2w,
+            K=self._K_stack,
+            D=self._D_stack,
+            distortion_model=model
+        )
+
+    @synchronized
+    def unproject(
+            self,
+            points2d: ArrayLike,
+            depth: Union[float, ArrayLike],
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Back-projects 2D points from all cameras into 3D world coordinates at given depths.
+
+        Args:
+            points2d: 2D points per camera (C, N, 2)
+            depth: Depth values - scalar or (C, N) or (C,) per camera
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points3d: 3D points in world coordinates (C, N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        T_c2w = invert_transform(self._T_stack)
+
+        return unproject(
+            points2d=points2d,
+            depth=depth,
+            K=self._K_stack,
+            T_c2w=T_c2w,
+            D=self._D_stack,
+            distortion_model=model
+        )
+
+    @synchronized
+    def to_dict(self) -> dict:
+        return {
+            'cameras': [cam.to_dict() for cam in self._cameras],
+            'metadata': self.metadata
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CameraRig':
+        cams = [CameraModel.from_dict(c) for c in data.get('cameras', [])]
+        return cls(
+            cameras=cams,
+            metadata=data.get('metadata', {})
+        )

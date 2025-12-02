@@ -1,0 +1,467 @@
+import difflib
+from dataclasses import dataclass, field
+from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
+
+import numpy as np
+from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
+
+from camera_params.camera_commons import Versioned, DistortionModel, synchronized, sensors, common_resolutions, mutates
+
+from mokap.geometry import (invert_transform, transform_points, project, unproject, undistort, distort,
+                            normalize_pixel_coordinates)
+
+
+@dataclass
+class Intrinsics(Versioned):
+    """
+    Intrinsic camera parameters.
+
+    Attributes:
+        K: 3x3 camera matrix | fx |  s | cx |
+                             |  0 | fy | cy |
+                             |  0 |  0 |  1 |
+        D: Distortion coefficients vector (length depends on Distortion model)
+        distortion_model: Distortion model
+        image_size: Optional image dimensions (width, height) in pixels, inferred if not passed
+        calibration_error: Optional RMS reprojection error from calibration
+        metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
+    """
+
+    _K: xp.ndarray = field(init=False, repr=False)
+    _D: xp.ndarray = field(init=False, repr=False)
+    _image_size: Tuple[int, int] = field(init=False, repr=False)
+    _model: DistortionModel = field(init=False, repr=False)
+
+    _K_version: int = field(init=False, repr=False, default=0)
+    _D_version: int = field(init=False, repr=False, default=0)
+
+    calibration_error: Optional[float] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __init__(
+            self,
+            K: ArrayLike,
+            D: Optional[ArrayLike] = None,
+            image_size: Optional[ArrayLike] = None,
+            distortion_model: DistortionModel = 'standard',
+            calibration_error: Optional[float] = None,
+            metadata: Optional[Dict[str, Any]] = None
+    ):
+        self._init_lock()
+        self.distortion_model = distortion_model
+        self.K = K
+        self.D = D
+        self.image_size = image_size if image_size is not None else self._estimate_image_size()
+        self.calibration_error = calibration_error
+        self.metadata = metadata if metadata is not None else {}
+
+        self._touch()
+
+    @synchronized
+    def __repr__(self) -> str:
+        d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
+        err_str = f", error={self.calibration_error:.3f}" if self.calibration_error else ""
+        skew_str = f", s={self.skew:.2f}" if abs(self.skew) > 1e-9 else ""
+        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+
+        return (
+            f"Intrinsics(v={self.version}, "  # TODO: get rid of the version from the repr
+            f"fx={self.fx:.1f}, fy={self.fy:.1f}{skew_str}, "
+            f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
+            f"dist={d_str} ({self.distortion_model}), "
+            f"res={self.width}x{self.height}"
+            f"{err_str}{meta_str})"
+        )
+
+    @classmethod
+    def get_sensor_size(cls, name: str) -> Tuple[float, float]:
+        """Finds sensor size by name using fuzzy matching."""
+        if name in sensors:
+            return sensors[name]
+        matches = difflib.get_close_matches(name, sensors.keys(), n=1, cutoff=0.6)
+        if matches:
+            return sensors[matches[0]]
+        raise ValueError(
+            f"Sensor '{name}' not found. Closest matches: {difflib.get_close_matches(name, sensors.keys(), n=3)}")
+
+    @classmethod
+    def from_specs(
+            cls,
+            image_size: Tuple[int, int],
+            focal: float,
+            sensor: Union[str, Tuple[float, float], None] = None,
+            pixel_pitch: Optional[float] = None,
+            roi: Optional[Tuple[int, int, int, int]] = None,
+            distortion_model: DistortionModel = 'none',
+            D: Optional[ArrayLike] = None,
+            skew: float = 0.0,
+            strict_square_pixels: bool = True,
+            metadata: Optional[Dict[str, Any]] = None
+    ) -> 'Intrinsics':
+        """
+        Creates an Intrinsics object from physical camera specifications.
+
+        Args:
+            image_size: (width, height) in pixels
+            focal: Focal length in millimetres
+            sensor: Either a string key for the sensor type (e.g. '1/2.3"'),
+                    or a tuple of (width, height) in millimetres
+            pixel_pitch: Alternative to 'sensor'. Pixel pitch in micrometres
+            roi: Optional region of interest crop (x, y, w, h). Adjusts principal point automatically
+            distortion_model: Distortion model name
+            D: Optional distortion coefficients
+            skew: Skew coefficient
+            strict_square_pixels: If True, enforces fx == fy based on image width
+                                  if aspect ratios mismatch (common in video crops)
+            metadata: Optional info dictionary to attach to the object
+        """
+
+        # Physical sensor dimensions
+        original_size = np.asarray(image_size)
+
+        if pixel_pitch is not None:
+            sensor_mm = original_size * (pixel_pitch / 1000.0)
+        elif isinstance(sensor, str):
+            sensor_mm = np.asarray(cls.get_sensor_size(sensor))
+        elif isinstance(sensor, Sequence) and len(sensor) == 2:
+            sensor_mm = np.asarray(sensor)
+        else:
+            raise ValueError("Must provide either 'pixel_pitch' or valid 'sensor' argument.")
+
+        # Focal length (pixels) is based on full sensor
+        px_per_mm = original_size / sensor_mm
+
+        if strict_square_pixels:
+            # if the calculated pixel densities in x and y differ by more than 1%,
+            # assume the image is a crop (e.g. 16:9 video on a 4:3 sensor), and trust the width
+            if np.abs(np.diff(px_per_mm)) / px_per_mm[0] > 0.01:
+                px_per_mm[1] = px_per_mm[0]
+
+        f_px = focal * px_per_mm
+
+        # Principal point (pixels) based on full original image
+        c_px = original_size / 2.0
+
+        # ROI
+        if roi is not None:
+            xywh = np.asarray(roi)
+            c_px -= xywh[:2]  # shift principal point
+            final_size = xywh[2:]  # update resolution to match the crop
+        else:
+            final_size = original_size
+
+        K = xp.array([
+            [f_px[0], skew, c_px[0]],
+            [0, f_px[1], c_px[1]],
+            [0, 0, 1]
+        ], dtype=xp_float)
+
+        if metadata is None:
+            metadata = {}
+        if isinstance(sensor, str) and 'sensor_name' not in metadata:
+            metadata['sensor_name'] = sensor
+
+        return cls(
+            K=K,
+            D=D,
+            image_size=final_size,
+            distortion_model=distortion_model,
+            metadata=metadata
+        )
+
+    def _estimate_image_size(self) -> Tuple[int, int]:
+        """
+        Estimates image size based on principal point (cx, cy).
+        """
+        tolerance = 50.0  # in pixels
+
+        centers = common_resolutions / 2.0
+        principal_point = np.asarray(self.c)
+
+        distances = np.linalg.norm(centers - principal_point, axis=1)
+
+        best_match = np.argmin(distances)
+        if distances[best_match] < tolerance:
+            res = common_resolutions[best_match]
+            return int(res[0]), int(res[1])
+
+        rounded = np.round(principal_point).astype(int) * 2
+        rounded[rounded % 2 != 0] += 1
+
+        return int(rounded[0]), int(rounded[1])
+
+    @staticmethod
+    def _conform_dist_coeffs(model: DistortionModel, D: Optional[ArrayLike] = None) -> xp.ndarray:
+
+        arr = xp.asarray(D, dtype=xp_float).flatten() if D is not None else xp.array([0.0], dtype=xp_float)
+
+        known_models = {
+            'none': 0,  # no distortion
+            'simple': 4,  # k1, k2, p1, p2
+            'standard': 5,  # k1, k2, p1, p2, k3
+            'rational': 8,  # k1, k2, p1, p2, k3, k4, k5, k6
+            'thinprism': 12,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
+            'tilted': 14,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
+            'fisheye': 4,  # k1, k2, k3, k4  (Kannala-Brandt model)
+        }
+        req_len = known_models.get(model, 5)
+
+        if arr.size < req_len:
+            pad_width = req_len - arr.size
+            return xp.pad(arr, (0, pad_width), mode='constant')
+        else:
+            return xp.asarray(arr[:req_len])
+
+    @property
+    @synchronized
+    def K(self) -> xp.ndarray:
+        return self._K
+
+    @K.setter
+    @mutates
+    def K(self, value: ArrayLike):
+        arr = xp.asarray(value, dtype=xp_float)
+        if arr.shape != (3, 3):
+            if arr.size == 9:
+                arr = arr.reshape(3, 3)
+            else:
+                raise ValueError(f"Camera matrix K must be 3x3, got {arr.shape}")
+        self._K = arr
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def D(self) -> xp.ndarray:
+        return self._D
+
+    @D.setter
+    @mutates
+    def D(self, value: ArrayLike):
+        self._D = self._conform_dist_coeffs(self._model, value)
+        self._D_version += 1
+
+    @property
+    @synchronized
+    def image_size(self) -> Tuple[int, int]:
+        return self._image_size
+
+    @image_size.setter
+    @mutates
+    def image_size(self, value: ArrayLike):
+        arr = np.array(value, dtype=np.int32).flatten()
+        if arr.size < 2:
+            raise ValueError("Image size must be at least (width, height)")
+        self._image_size = (int(arr[0]), int(arr[1]))
+
+    @property
+    @synchronized
+    def distortion_model(self) -> DistortionModel:
+        return self._model
+
+    @distortion_model.setter
+    @mutates
+    def distortion_model(self, value: DistortionModel):
+        self._model = cast(DistortionModel, value.lower())
+        if hasattr(self, '_D'):
+            # re-conform D if necessary
+            self._D = self._conform_dist_coeffs(self._model, self._D)
+            self._D_version += 1
+
+    @property
+    @synchronized
+    def skew(self) -> float:
+        return float(self._K[0, 1])
+
+    @skew.setter
+    @mutates
+    def skew(self, value: float):
+        set_at(self.K, (0, 1), value)
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def fx(self) -> float:
+        return float(self._K[0, 0])
+
+    @fx.setter
+    @mutates
+    def fx(self, value: float):
+        set_at(self.K, (0, 0), value)
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def fy(self) -> float:
+        return float(self._K[1, 1])
+
+    @fy.setter
+    @mutates
+    def fy(self, value: float):
+        set_at(self.K, (1, 1), value)
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def f(self) -> float:
+        return float(self._K.diagonal()[:2].mean())
+
+    @f.setter
+    @mutates
+    def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
+        val = np.array(value, dtype=np.float64).flatten()
+
+        if val.size == 1:
+            new_fx = new_fy = float(val[0])
+        elif val.size == 2:
+            new_fx = float(val[0])
+            new_fy = float(val[1])
+        else:
+            raise ValueError(f"Focal length must be a single value or (fx, fy), got {val.size} elements.")
+        self._K = set_at(self._K, (0, 0), new_fx)
+        self._K = set_at(self._K, (1, 1), new_fy)
+        self._K_version += 1
+
+    f_px = focal_px = f
+
+    @property
+    @synchronized
+    def fov(self) -> Tuple[float, float]:
+        """Returns approximate (horizontal, vertical) field of view (in degrees)."""
+        fov_hv = np.degrees(2 * np.arctan(0.5 * np.array(self._image_size) / (self._K[0, 0], self._K[1, 1])))
+        return fov_hv[0], fov_hv[1]
+
+    field_of_view = fov
+
+    @property
+    @synchronized
+    def c(self) -> xp.ndarray:
+        return xp.asarray(self._K[:2, 2])
+
+    @c.setter
+    @mutates
+    def c(self, value: Sequence[float]):
+        if len(value) != 2:
+            raise ValueError("Central point must be (cx, cy)")
+        self.cx = value[0]
+        self.cy = value[1]
+        self._K_version += 1
+
+    central_point = c
+
+    @property
+    @synchronized
+    def cx(self) -> float:
+        return float(self._K[0, 2])
+
+    @cx.setter
+    @mutates
+    def cx(self, value: float):
+        set_at(self.K, (0, 2), value)
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def cy(self) -> float:
+        return float(self._K[1, 2])
+
+    @cy.setter
+    @mutates
+    def cy(self, value: float):
+        set_at(self.K, (1, 2), value)
+        self._K_version += 1
+
+    @property
+    @synchronized
+    def width(self) -> int:
+        return self._image_size[0]
+
+    @width.setter
+    @mutates
+    def width(self, value):
+        self._image_size = (int(value), self._image_size[1])
+
+    @property
+    @synchronized
+    def height(self) -> int:
+        return self._image_size[1]
+
+    @height.setter
+    @mutates
+    def height(self, value):
+        self._image_size = (self._image_size[0], int(value))
+
+    @synchronized
+    def undistort(self, points2d: ArrayLike) -> xp.ndarray:
+        """Removes lens distortion from 2D points."""
+        return undistort(
+            xp.asarray(points2d),
+            self._K,
+            self._D,
+            distortion_model=self._model
+        )
+
+    @synchronized
+    def distort(self, points2d: ArrayLike) -> xp.ndarray:
+        """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
+
+        points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self._K)
+
+        radial, tangential = distort(
+            points2d_normalised=points2d_norm,
+            dist_coeffs=self._D,
+            distortion_model=self._model
+        )
+        xy_distorted = points2d_norm * radial + tangential
+
+        return xy_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
+
+    @synchronized
+    def to_dict(self) -> dict:
+        data = {
+            'K': np.asarray(self._K).tolist(),
+            'D': np.asarray(self._D).tolist(),
+            'image_size': list(self._image_size),
+            'distortion_model': self._model,
+            'metadata': self.metadata
+        }
+        if self.calibration_error is not None:
+            data['calibration_error'] = self.calibration_error  # TODO: Maybe should always save this key with a 'inf'?
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'Intrinsics':
+
+        def _get_val(aliases):
+            return next((data[k] for k in aliases if k in data), None)
+
+        k_data = _get_val(['K', 'camera_matrix', 'cam_mat', 'intrinsics_matrix'])
+        if k_data is None:
+            raise ValueError(f"Camera matrix not found")
+
+        d_data = _get_val(['D', 'dist_coeffs', 'distortion_coefficients', 'dist_coefficients', 'dist'])
+
+        img_size = (_get_val(['image_size', 'resolution', 'img_size', 'dim']) or
+                    (_get_val(['width', 'w']), _get_val(['height', 'h'])))
+
+        if img_size is not None and None in img_size:
+            img_size = None
+
+        return cls(
+            K=k_data,
+            D=d_data,
+            image_size=img_size,
+            distortion_model=_get_val(['distortion_model', 'model', 'dist_model']) or 'standard',
+            calibration_error=_get_val(['calibration_error', 'reprojection_error', 'rms', 'error']),
+            metadata=data.get('metadata', {})
+        )
+
+    @synchronized
+    def copy(self) -> 'Intrinsics':
+        return Intrinsics(
+            K=xp.copy(self._K),
+            D=xp.copy(self._D),
+            distortion_model=self._model,
+            image_size=self._image_size,
+            calibration_error=self.calibration_error,
+            metadata=self.metadata.copy()
+        )

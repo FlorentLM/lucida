@@ -1,4 +1,6 @@
-from camera_parameters import Intrinsics, Extrinsics, CameraModel, CameraRig, np, xp
+import numpy as np
+from mokap.geometry.backend import xp
+from camera_params import Intrinsics, Extrinsics, CameraModel, CameraRig
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
