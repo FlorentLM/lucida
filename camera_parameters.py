@@ -18,6 +18,16 @@ from mokap.geometry import (
     fundamental_matrix
 )
 
+from mokap.geometry import (
+    rotation_vector, projection_matrix, invert_transform, transform_vectors,
+    pixels_to_rays, fundamental_matrix
+)
+from mokap.geometry.projective import (
+    project_to_cameras, project_to_cameras_multi, triangulate, undistort,
+    unproject, project_object_to_cameras, reprojection_errors
+)
+from mokap.geometry.fitting import intersect_rays
+
 DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']
 
 ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
@@ -1472,7 +1482,6 @@ class CameraRig(Versioned):
     def _ensure_synced(self):
         """
         Checks versions of all cameras and updates stack slices if needed.
-
         Note: Caller must hold self._lock.
         """
         for i, cam in enumerate(self._cameras):
@@ -1493,7 +1502,6 @@ class CameraRig(Versioned):
     def _update_camera_index(self, idx: int, K_changed: bool, D_changed: bool, T_changed: bool):
         """
         Updates internal stacks for a specific index.
-
         Note: Caller must hold self._lock.
         """
         camera = self._cameras[idx]
@@ -1565,7 +1573,6 @@ class CameraRig(Versioned):
     def _build_distortion_stack(self):
         """
         Pads distortion coeffs to max length in rig.
-
         Note: Caller must hold self._lock.
         """
 
@@ -1587,7 +1594,6 @@ class CameraRig(Versioned):
     def _recompute_all_F(self):
         """
         (Re)computes the NxN Fundamental matrices stack.
-
         Note: Caller must hold self._lock.
         """
 
@@ -1683,7 +1689,6 @@ class CameraRig(Versioned):
             return
 
         # Use raw stacks directly (excluding the just-added camera at the end)
-        # Do NOT use self.rvec/self.tvec as they trigger _ensure_synced
         K_all = self._K_stack[:-1]
         T_all = self._T_stack[:-1]
 
@@ -1782,7 +1787,314 @@ class CameraRig(Versioned):
         R_t = xp.swapaxes(self.R, -1, -2)
         return -xp.einsum('nij,nj->ni', R_t, self.tvec)
 
-    # TODO: Add more properties
+    @property
+    @synchronized
+    def P(self) -> xp.ndarray:
+        """Projection matrices (C, 3, 4)."""
+        self._ensure_synced()
+        return projection_matrix(self._K_stack, self._T_stack)
+
+    @property
+    @synchronized
+    def T_c2w(self) -> xp.ndarray:
+        """Camera-to-world transforms (C, 4, 4)."""
+        self._ensure_synced()
+        return invert_transform(self._T_stack)
+
+    T_w2c = T
+
+    @synchronized
+    def project(
+            self,
+            points3d: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Projects world 3D points into all cameras.
+
+        Args:
+            points3d: Points in world coordinates (N, 3) or (P, N, 3) for temporal sequences
+            distortion_model: Override distortion model (default: uses 'standard')
+
+        Returns:
+            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2)
+            valid_mask: Boolean mask for points in front of cameras (C, N) or (C, P, N)
+        """
+        self._ensure_synced()
+
+        points3d = xp.asarray(points3d)
+        model = distortion_model or 'standard'
+
+        if points3d.ndim == 2:
+            # (N, 3) -> (C, N, 2)
+            return project_to_cameras(
+                points3d,
+                T_w2c=self._T_stack,
+                K=self._K_stack,
+                D=self._D_stack,
+                distortion_model=model
+            )
+        else:
+            # (P, N, 3) -> (C, P, N, 2)
+            return project_to_cameras_multi(
+                points3d,
+                T_w2c=self._T_stack,
+                K=self._K_stack,
+                D=self._D_stack,
+                distortion_model=model
+            )
+
+    @synchronized
+    def triangulate(
+            self,
+            points2d: ArrayLike,
+            weights: Optional[ArrayLike] = None,
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Triangulates 3D points from 2D observations across all cameras.
+
+        Args:
+            points2d: 2D observations (C, N, 2). Use NaN for missing observations.
+            weights: Optional confidence weights (C, N)
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points3d: Triangulated 3D points in world coordinates (N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        return triangulate(
+            points2d=points2d,
+            T_w2c=self._T_stack,
+            K=self._K_stack,
+            D=self._D_stack,
+            weights=weights,
+            distortion_model=model
+        )
+
+    @synchronized
+    def undistort(
+            self,
+            points2d: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Removes lens distortion from 2D points for all cameras.
+
+        Args:
+            points2d: Distorted 2D points (C, ..., 2)
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            Undistorted 2D points (C, ..., 2)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        return undistort(
+            points2d=points2d,
+            K=self._K_stack,
+            D=self._D_stack,
+            distortion_model=model
+        )
+
+    @synchronized
+    def raycast(
+            self,
+            points2d: ArrayLike
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Converts 2D pixel coordinates into 3D rays in world coordinates for all cameras.
+
+        Args:
+            points2d: Pixel coordinates (C, N, 2)
+
+        Returns:
+            origins: Ray origins in world coordinates (C, 3)
+            directions: Normalised ray direction vectors in world coordinates (C, N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+
+        # Ray directions in camera frame
+        ray_dirs_cam = pixels_to_rays(points2d, self._K_stack)  # (C, N, 3)
+
+        # Transform directions to world frame
+        T_c2w = invert_transform(self._T_stack)
+        ray_dirs_world = transform_vectors(ray_dirs_cam, T_c2w)  # (C, N, 3)
+
+        # Camera centers in world coordinates
+        origins = self.centers  # (C, 3)
+
+        return origins, ray_dirs_world
+
+    @synchronized
+    def F_between(
+            self,
+            cam_a: Union[int, str],
+            cam_b: Union[int, str]
+    ) -> xp.ndarray:
+        """
+        Returns the Fundamental matrix between two cameras.
+        Satisfies the epipolar constraint: x_b^T @ F @ x_a = 0
+
+        Args:
+            cam_a: Index or name of source camera
+            cam_b: Index or name of destination camera
+
+        Returns:
+            F: 3x3 Fundamental matrix
+        """
+        self._ensure_synced()
+
+        idx_a = self._resolve_idx(cam_a)
+        idx_b = self._resolve_idx(cam_b)
+
+        return self._F_matrix_cache[idx_a, idx_b]
+
+    @synchronized
+    def reprojection_errors(
+            self,
+            points3d: ArrayLike,
+            points2d_observed: ArrayLike,
+            visibility_mask: Optional[ArrayLike] = None,
+            distortion_model: Optional[str] = None,
+            per_point: bool = False
+    ) -> Dict[str, Union[float, xp.ndarray]]:
+        """
+        Computes reprojection errors between observed and projected points.
+
+        Args:
+            points3d: 3D points in world coordinates (N, 3)
+            points2d_observed: Observed 2D points (C, N, 2)
+            visibility_mask: Optional visibility mask (C, N)
+            distortion_model: Override distortion model (default: 'standard')
+            per_point: If True, include per-point errors in output
+
+        Returns:
+            Dictionary with 'rms', 'mre', 'opencv_rms', and optionally 'mre_per_point'
+        """
+        self._ensure_synced()
+
+        points3d = xp.asarray(points3d)
+        points2d_observed = xp.asarray(points2d_observed)
+        model = distortion_model or 'standard'
+
+        # Project 3D points to all cameras
+        points2d_reprojected, valid_proj = self.project(points3d, distortion_model=model)
+
+        # Combine projection validity with user-provided mask
+        if visibility_mask is not None:
+            visibility_mask = xp.asarray(visibility_mask) & valid_proj
+        else:
+            visibility_mask = valid_proj
+
+        return reprojection_errors(
+            points2d_observed=points2d_observed,
+            points2d_reprojected=points2d_reprojected,
+            visibility_mask=visibility_mask,
+            per_point_errors=per_point
+        )
+
+    @synchronized
+    def intersect_rays(
+            self,
+            points2d: ArrayLike
+    ) -> xp.ndarray:
+        """
+        Finds the 3D point that minimizes the sum of squared distances to rays from all cameras.
+        Useful for single-point triangulation from multiple views.
+
+        Args:
+            points2d: Single 2D observation per camera (C, 2)
+
+        Returns:
+            point3d: The optimal intersection point (3,)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+
+        # Get rays
+        origins, directions = self.raycast(points2d[:, None, :])  # (C, 1, 2) -> origins (C, 3), dirs (C, 1, 3)
+        directions = directions[:, 0, :]  # (C, 3)
+
+        return intersect_rays(origins, directions)
+
+    @synchronized
+    def project_object(
+            self,
+            object_points3d: ArrayLike,
+            T_o2w: ArrayLike,
+            distortion_model: Optional[str] = None
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Projects object points through object poses into all cameras.
+
+        Args:
+            object_points3d: 3D points in object coordinates (N, 3)
+            T_o2w: Object-to-world transforms (P, 4, 4) for P poses
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points2d: Projected 2D points (C, P, N, 2)
+            valid_mask: Boolean mask (C, P, N)
+        """
+        self._ensure_synced()
+
+        object_points3d = xp.asarray(object_points3d)
+        T_o2w = xp.asarray(T_o2w)
+        model = distortion_model or 'standard'
+
+        return project_object_to_cameras(
+            object_points3d=object_points3d,
+            T_w2c=self._T_stack,
+            T_o2w=T_o2w,
+            K=self._K_stack,
+            D=self._D_stack,
+            distortion_model=model
+        )
+
+    @synchronized
+    def unproject(
+            self,
+            points2d: ArrayLike,
+            depth: Union[float, ArrayLike],
+            distortion_model: Optional[str] = None
+    ) -> xp.ndarray:
+        """
+        Back-projects 2D points from all cameras into 3D world coordinates at given depths.
+
+        Args:
+            points2d: 2D points per camera (C, N, 2)
+            depth: Depth values - scalar or (C, N) or (C,) per camera
+            distortion_model: Override distortion model (default: 'standard')
+
+        Returns:
+            points3d: 3D points in world coordinates (C, N, 3)
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+        model = distortion_model or 'standard'
+
+        T_c2w = invert_transform(self._T_stack)
+
+        return unproject(
+            points2d=points2d,
+            depth=depth,
+            K=self._K_stack,
+            T_c2w=T_c2w,
+            D=self._D_stack,
+            distortion_model=model
+        )
 
     @synchronized
     def to_dict(self) -> dict:
