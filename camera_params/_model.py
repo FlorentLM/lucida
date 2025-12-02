@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
 from mokap.geometry.backend import xp, ArrayLike
 
-from camera_params.camera_commons import Versioned, synchronized
+from camera_params._commons import Versioned, synchronized
 from camera_params import Intrinsics, Extrinsics
 
 from mokap.geometry import (

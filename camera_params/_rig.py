@@ -3,8 +3,8 @@ from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params.camera_commons import Versioned, synchronized, mutates
-from camera_params.camera_model import CameraModel
+from camera_params._commons import Versioned, synchronized, mutates
+from camera_params._model import CameraModel
 
 from mokap.geometry import (
     rotation_vector, invert_transform, unproject, undistort, distort,
