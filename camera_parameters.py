@@ -1321,8 +1321,7 @@ class CameraModel(Versioned):
 
         return fundamental_matrix(
             K_pair=(self.K, other.K),
-            rvecs_w2c_pair=(self.extrinsics.rvec, other.extrinsics.rvec),
-            tvecs_w2c_pair=(self.extrinsics.tvec, other.extrinsics.tvec)
+            T_w2c_pair=(self.extrinsics.T_w2c, other.extrinsics.T_w2c)
         )
 
     @synchronized
@@ -1594,8 +1593,7 @@ class CameraRig(Versioned):
 
         self._F_matrix_cache = fundamental_matrix(
             K_pair=(self._K_stack[:, None, :, :], self._K_stack[None, :, :, :]),
-            rvecs_w2c_pair=(self.rvec[:, None, :], self.tvec[:, None, :]),
-            tvecs_w2c_pair=(self.rvec[None, :, :], self.tvec[None, :, :])
+            T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
         )
 
     @mutates
@@ -1688,25 +1686,20 @@ class CameraRig(Versioned):
         # Do NOT use self.rvec/self.tvec as they trigger _ensure_synced
         K_all = self._K_stack[:-1]
         T_all = self._T_stack[:-1]
-        r_all = rotation_vector(T_all[:, :3, :3])
-        t_all = T_all[:, :3, 3]
 
         K_new = new_cam.K[None, ...]
-        r_new = new_cam.rvec[None, ...]
-        t_new = new_cam.tvec[None, ...]
+        T_new = new_cam.T[None, ...]
 
         # F_row: src=new, dst=all (1, N, 3, 3)
         F_row = fundamental_matrix(
             (K_new[:, None, ...], K_all[None, :, ...]),
-            (r_new[:, None, ...], r_all[None, :, ...]),
-            (t_new[:, None, ...], t_all[None, :, ...])
+            (T_new[:, None, ...], T_all[None, :, ...])
         )
 
         # F_col: src=all, dst=new (N, 1, 3, 3)
         F_col = fundamental_matrix(
             (K_all[:, None, ...], K_new[None, :, ...]),
-            (r_all[:, None, ...], r_new[None, :, ...]),
-            (t_all[:, None, ...], t_new[None, :, ...])
+            (T_all[:, None, ...], T_new[None, :, ...])
         )
 
         F_self = xp.zeros((1, 1, 3, 3), dtype=xp_float)
@@ -1722,22 +1715,16 @@ class CameraRig(Versioned):
         Note: Caller must hold self._lock.
         """
 
-        # Extract rvec/tvec directly from T stack to avoid _ensure_synced recursion
-        r_all = rotation_vector(self._T_stack[:, :3, :3])
-        t_all = self._T_stack[:, :3, 3]
-
         # Update row (src=cam, dst=all)
         F_row = fundamental_matrix(
             (cam.K[None, None, ...], self._K_stack[None, :, ...]),
-            (cam.rvec[None, None, ...], r_all[None, :, ...]),
-            (cam.tvec[None, None, ...], t_all[None, :, ...])
+            (cam.T[None, None, ...], self._T_stack[None, :, ...])
         )
 
         # Update col (src=all, dst=cam)
         F_col = fundamental_matrix(
             (self._K_stack[:, None, ...], cam.K[None, None, ...]),
-            (r_all[:, None, ...], cam.rvec[None, None, ...]),
-            (t_all[:, None, ...], cam.tvec[None, None, ...])
+            (self._T_stack[:, None, ...], cam.T[None, None, ...])
         )
 
         self._F_matrix_cache = set_at(self._F_matrix_cache, (idx, slice(None)), F_row[0])
