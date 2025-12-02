@@ -4,6 +4,10 @@ from numpy.typing import ArrayLike
 import numpy as np
 import difflib
 import functools
+import threading
+from contextlib import contextmanager
+
+from utils import common_resolutions, sensors
 
 from mokap.geometry.backend import xp, xp_float, set_at
 from mokap.geometry import (
@@ -20,29 +24,77 @@ ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 
 
 
 class Versioned:
-    """Mixin to track state changes."""
+    """Mixin to track state changes with thread-safe access."""
 
     _version: int = 0
+    _lock: threading.RLock
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+
+    def _init_lock(self):
+        """Initialize the lock. Call this in subclass __init__."""
+        object.__setattr__(self, '_lock', threading.RLock())
 
     def _touch(self):
         self._version += 1
 
     @property
     def version(self) -> int:
+        lock = getattr(self, '_lock', None)
+        if lock:
+            with lock:
+                return self._version
         return self._version
+
+    @property
+    def lock(self) -> threading.RLock:
+        """Expose the lock for external synchronization if needed."""
+        return self._lock
+
+    @contextmanager
+    def locked(self):
+        """
+        Context manager for batch operations requiring exclusive access.
+
+        Usage:
+            with camera.locked():
+                camera.fx = 1000
+                camera.fy = 1000
+                camera.cx = 960
+        """
+        with self._lock:
+            yield self
 
 
 def mutates(func):
     """
     Decorator for methods/setters that modify state.
-    Triggers _touch().
+    Acquires lock and triggers _touch().
     """
+
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
-        result = func(self, *args, **kwargs)
-        if isinstance(self, Versioned):
-            self._touch()
-        return result
+        with self._lock:
+            result = func(self, *args, **kwargs)
+            if isinstance(self, Versioned):
+                self._touch()
+            return result
+
+    return wrapper
+
+
+def synchronized(func):
+    """
+    Decorator for methods that read shared state.
+    Acquires lock for thread-safe reads.
+    """
+
+    @functools.wraps(func)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return func(self, *args, **kwargs)
+
     return wrapper
 
 
@@ -62,96 +114,13 @@ class Intrinsics(Versioned):
         metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
     """
 
-    _common_resolutions: ClassVar[np.ndarray] = np.array([
-        (320, 240), (640, 480), (720, 540), (800, 600), (1024, 768),
-        (1280, 720), (1280, 960), (1280, 1024), (1440, 1080), (1600, 1200),
-        (1920, 1080), (1920, 1200), (2048, 1080), (2048, 1536), (2448, 2048),
-        (2560, 1440), (2590, 2048), (3088, 2064), (3840, 2160), (4024, 3036),
-        (4096, 2160), (5472, 3648)
-    ])
-
-    # Values from https://www.digicamdb.com/sensor-sizes/
-    # TODO: Add online lookup
-    _sensors: ClassVar[Dict[str, Tuple[float, float]]] = {
-        '1/4"': (3.20, 2.40),
-        '1/3.6"': (4, 3),
-        '1/3.4"': (4.23, 3.17),
-        '1/3.2"': (4.5, 3.37),
-        '1/3"': (4.8, 3.6),
-        '1/2.9"': (4.96, 3.72),
-        '1/2.7"': (5.33, 4),
-        '1/2.5"': (5.75, 4.32),
-        '1/2.4"': (5.90, 4.43),
-        '1/2.35"': (6.03, 4.52),
-        '1/2.33"': (6.08, 4.56),
-        '1/2.3"': (6.16, 4.62),
-        '1/2"': (6.4, 4.8),
-        '1/1.9"': (6.74, 5.05),
-        '1/1.8"': (7.11, 5.33),
-        '1/1.76"': (7.27, 5.46),
-        '1/1.75"': (7.31, 5.49),
-        '1/1.72"': (7.44, 5.58),
-        '1/1.7"': (7.53, 5.64),
-        '1/1.65"': (7.76, 5.81),
-        '1/1.63"': (7.85, 5.89),
-        '1/1.6"': (8, 6),
-        '8.64 x 6 mm': (8.64, 6),
-        '2/3"': (8.8, 6.6),
-        '10.82 x 7.52 mm': (10.82, 7.52),
-        '1"': (13.2, 8.8),
-        '14 x 9.3 mm': (14, 9.3),
-        'Four Thirds': (17.3, 13),
-        '18.1 x 13.5 mm': (18.1, 13.5),
-        '1.5"': (18.7, 14),
-        '20.7 x 13.8 mm': (20.7, 13.8),
-        '21.5 x 14.4 mm': (21.5, 14.4),
-        '22.2 x 14.8 mm': (22.2, 14.8),
-        '22.3 x 14.9 mm': (22.3, 14.9),
-        '22.4 x 15 mm': (22.4, 15),
-        '22.5 x 15 mm': (22.5, 15),
-        '22.7 x 15.1 mm': (22.7, 15.1),
-        '22.8 x 15.5 mm': (22.8, 15.5),
-        '23.1 x 15.4 mm': (23.1, 15.4),
-        '23 x 15.5 mm': (23, 15.5),
-        '23.2 x 15.4 mm': (23.2, 15.4),
-        '23.3 x 15.5 mm': (23.3, 15.5),
-        '23.4 x 15.6 mm': (23.4, 15.6),
-        '23.5 x 15.6 mm': (23.5, 15.6),
-        '23.7 x 15.5 mm': (23.7, 15.5),
-        '23.6 x 15.6 mm': (23.6, 15.6),
-        '23.5 x 15.7 mm': (23.5, 15.7),
-        '23.7 x 15.6 mm': (23.7, 15.6),
-        '23.6 x 15.7 mm': (23.6, 15.7),
-        '23.7 x 15.7 mm': (23.7, 15.7),
-        '23.6 x 15.8 mm': (23.6, 15.8),
-        '24 x 16 mm': (24, 16),
-        '27 x 18 mm': (27, 18),
-        '27.65 x 18.43 mm': (27.65, 18.43),
-        '27.9 x 18.6 mm': (27.9, 18.6),
-        '28.7 x 18.7 mm': (28.7, 18.7),
-        '28.7 x 19.1 mm': (28.7, 19.1),
-        '35.6 x 23.8 mm': (35.6, 23.8),
-        '35.7 x 23.8 mm': (35.7, 23.8),
-        '35.8 x 23.8 mm': (35.8, 23.8),
-        '35.8 x 23.9 mm': (35.8, 23.9),
-        '35.9 x 23.9 mm': (35.9, 23.9),
-        '36 x 23.9 mm': (36, 23.9),
-        '35.9 x 24 mm': (35.9, 24),
-        '36 x 24 mm': (36, 24),
-        '45 x 30 mm': (45, 30),
-        '44 x 33 mm': (44, 33),
-
-        'APS-C': (23.60, 15.60),
-        'APS-C (Canon)': (22.30, 14.90),
-        'Full frame': (36.00, 24.00),
-        '35 mm': (36.00, 24.00),
-        'Medium Format': (44.00, 33.00),
-    }
-
     _K: xp.ndarray = field(init=False, repr=False)
     _D: xp.ndarray = field(init=False, repr=False)
     _image_size: Tuple[int, int] = field(init=False, repr=False)
     _model: DistortionModel = field(init=False, repr=False)
+
+    _K_version: int = field(init=False, repr=False, default=0)
+    _D_version: int = field(init=False, repr=False, default=0)
 
     calibration_error: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -165,6 +134,7 @@ class Intrinsics(Versioned):
             calibration_error: Optional[float] = None,
             metadata: Optional[Dict[str, Any]] = None
     ):
+        self._init_lock()
         self.distortion_model = distortion_model
         self.K = K
         self.D = D
@@ -174,6 +144,7 @@ class Intrinsics(Versioned):
 
         self._touch()
 
+    @synchronized
     def __repr__(self) -> str:
         d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
         err_str = f", error={self.calibration_error:.3f}" if self.calibration_error else ""
@@ -181,7 +152,7 @@ class Intrinsics(Versioned):
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
 
         return (
-            f"Intrinsics(v={self.version}, "    # TODO: get rid of the version from the repr
+            f"Intrinsics(v={self.version}, "  # TODO: get rid of the version from the repr
             f"fx={self.fx:.1f}, fy={self.fy:.1f}{skew_str}, "
             f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
             f"dist={d_str} ({self.distortion_model}), "
@@ -192,13 +163,13 @@ class Intrinsics(Versioned):
     @classmethod
     def get_sensor_size(cls, name: str) -> Tuple[float, float]:
         """Finds sensor size by name using fuzzy matching."""
-        if name in cls._sensors:
-            return cls._sensors[name]
-        matches = difflib.get_close_matches(name, cls._sensors.keys(), n=1, cutoff=0.6)
+        if name in sensors:
+            return sensors[name]
+        matches = difflib.get_close_matches(name, sensors.keys(), n=1, cutoff=0.6)
         if matches:
-            return cls._sensors[matches[0]]
+            return sensors[matches[0]]
         raise ValueError(
-            f"Sensor '{name}' not found. Closest matches: {difflib.get_close_matches(name, cls._sensors.keys(), n=3)}")
+            f"Sensor '{name}' not found. Closest matches: {difflib.get_close_matches(name, sensors.keys(), n=3)}")
 
     @classmethod
     def from_specs(
@@ -267,10 +238,10 @@ class Intrinsics(Versioned):
             final_size = original_size
 
         K = xp.array([
-            [f_px[0],   skew, c_px[0]],
-            [   0,   f_px[1], c_px[1]],
-            [   0,     0,         1  ]
-       ], dtype=xp_float)
+            [f_px[0], skew, c_px[0]],
+            [0, f_px[1], c_px[1]],
+            [0, 0, 1]
+        ], dtype=xp_float)
 
         if metadata is None:
             metadata = {}
@@ -291,14 +262,14 @@ class Intrinsics(Versioned):
         """
         tolerance = 50.0  # in pixels
 
-        centers = self._common_resolutions / 2.0
+        centers = common_resolutions / 2.0
         principal_point = np.asarray(self.c)
 
         distances = np.linalg.norm(centers - principal_point, axis=1)
 
         best_match = np.argmin(distances)
         if distances[best_match] < tolerance:
-            res = self._common_resolutions[best_match]
+            res = common_resolutions[best_match]
             return int(res[0]), int(res[1])
 
         rounded = np.round(principal_point).astype(int) * 2
@@ -312,13 +283,13 @@ class Intrinsics(Versioned):
         arr = xp.asarray(D, dtype=xp_float).flatten() if D is not None else xp.array([0.0], dtype=xp_float)
 
         known_models = {
-            'none': 0,           # no distortion
-            'simple': 4,         # k1, k2, p1, p2
-            'standard': 5,       # k1, k2, p1, p2, k3
-            'rational': 8,       # k1, k2, p1, p2, k3, k4, k5, k6
-            'thinprism': 12,     # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
-            'tilted': 14,        # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
-            'fisheye': 4,        # k1, k2, k3, k4  (Kannala-Brandt model)
+            'none': 0,  # no distortion
+            'simple': 4,  # k1, k2, p1, p2
+            'standard': 5,  # k1, k2, p1, p2, k3
+            'rational': 8,  # k1, k2, p1, p2, k3, k4, k5, k6
+            'thinprism': 12,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
+            'tilted': 14,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
+            'fisheye': 4,  # k1, k2, k3, k4  (Kannala-Brandt model)
         }
         req_len = known_models.get(model, 5)
 
@@ -329,6 +300,7 @@ class Intrinsics(Versioned):
             return xp.asarray(arr[:req_len])
 
     @property
+    @synchronized
     def K(self) -> xp.ndarray:
         return self._K
 
@@ -342,8 +314,10 @@ class Intrinsics(Versioned):
             else:
                 raise ValueError(f"Camera matrix K must be 3x3, got {arr.shape}")
         self._K = arr
+        self._K_version += 1
 
     @property
+    @synchronized
     def D(self) -> xp.ndarray:
         return self._D
 
@@ -351,8 +325,10 @@ class Intrinsics(Versioned):
     @mutates
     def D(self, value: ArrayLike):
         self._D = self._conform_dist_coeffs(self._model, value)
+        self._D_version += 1
 
     @property
+    @synchronized
     def image_size(self) -> Tuple[int, int]:
         return self._image_size
 
@@ -365,6 +341,7 @@ class Intrinsics(Versioned):
         self._image_size = (int(arr[0]), int(arr[1]))
 
     @property
+    @synchronized
     def distortion_model(self) -> DistortionModel:
         return self._model
 
@@ -375,37 +352,45 @@ class Intrinsics(Versioned):
         if hasattr(self, '_D'):
             # re-conform D if necessary
             self._D = self._conform_dist_coeffs(self._model, self._D)
+            self._D_version += 1
 
     @property
+    @synchronized
     def skew(self) -> float:
-        return float(self.K[0, 1])
+        return float(self._K[0, 1])
 
     @skew.setter
     @mutates
     def skew(self, value: float):
         set_at(self.K, (0, 1), value)
+        self._K_version += 1
 
     @property
+    @synchronized
     def fx(self) -> float:
-        return float(self.K[0, 0])
+        return float(self._K[0, 0])
 
     @fx.setter
     @mutates
     def fx(self, value: float):
         set_at(self.K, (0, 0), value)
+        self._K_version += 1
 
     @property
+    @synchronized
     def fy(self) -> float:
-        return float(self.K[1, 1])
+        return float(self._K[1, 1])
 
     @fy.setter
     @mutates
     def fy(self, value: float):
         set_at(self.K, (1, 1), value)
+        self._K_version += 1
 
     @property
+    @synchronized
     def f(self) -> float:
-        return float(self.K.diagonal()[:2].mean())
+        return float(self._K.diagonal()[:2].mean())
 
     @f.setter
     @mutates
@@ -421,18 +406,21 @@ class Intrinsics(Versioned):
             raise ValueError(f"Focal length must be a single value or (fx, fy), got {val.size} elements.")
         self._K = set_at(self._K, (0, 0), new_fx)
         self._K = set_at(self._K, (1, 1), new_fy)
+        self._K_version += 1
 
     f_px = focal_px = f
 
     @property
+    @synchronized
     def fov(self) -> Tuple[float, float]:
         """Returns approximate (horizontal, vertical) field of view (in degrees)."""
-        fov_hv = np.degrees(2 * np.arctan(0.5 * np.array(self.image_size) / (self.fx, self.fy)))
+        fov_hv = np.degrees(2 * np.arctan(0.5 * np.array(self._image_size) / (self._K[0, 0], self._K[1, 1])))
         return fov_hv[0], fov_hv[1]
 
     field_of_view = fov
 
     @property
+    @synchronized
     def c(self) -> xp.ndarray:
         return xp.asarray(self._K[:2, 2])
 
@@ -443,30 +431,36 @@ class Intrinsics(Versioned):
             raise ValueError("Central point must be (cx, cy)")
         self.cx = value[0]
         self.cy = value[1]
+        self._K_version += 1
 
     central_point = c
 
     @property
+    @synchronized
     def cx(self) -> float:
-        return float(self.K[0, 2])
+        return float(self._K[0, 2])
 
     @cx.setter
     @mutates
     def cx(self, value: float):
         set_at(self.K, (0, 2), value)
+        self._K_version += 1
 
     @property
+    @synchronized
     def cy(self) -> float:
-        return float(self.K[1, 2])
+        return float(self._K[1, 2])
 
     @cy.setter
     @mutates
     def cy(self, value: float):
         set_at(self.K, (1, 2), value)
+        self._K_version += 1
 
     @property
+    @synchronized
     def width(self) -> int:
-        return self.image_size[0]
+        return self._image_size[0]
 
     @width.setter
     @mutates
@@ -474,43 +468,47 @@ class Intrinsics(Versioned):
         self._image_size = (int(value), self._image_size[1])
 
     @property
+    @synchronized
     def height(self) -> int:
-        return self.image_size[1]
+        return self._image_size[1]
 
     @height.setter
     @mutates
     def height(self, value):
         self._image_size = (self._image_size[0], int(value))
 
+    @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:
         """Removes lens distortion from 2D points."""
         return undistort(
             xp.asarray(points2d),
-            self.K,
-            self.D,
-            distortion_model=self.distortion_model
+            self._K,
+            self._D,
+            distortion_model=self._model
         )
 
+    @synchronized
     def distort(self, points2d: ArrayLike) -> xp.ndarray:
         """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
 
-        points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self.K)
+        points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self._K)
 
         radial, tangential = distort(
             points2d_normalised=points2d_norm,
-            dist_coeffs=self.D,
-            distortion_model=self.distortion_model
+            dist_coeffs=self._D,
+            distortion_model=self._model
         )
         xy_distorted = points2d_norm * radial + tangential
 
-        return xy_distorted * xp.stack([self.K[0, 0], self.K[1, 1]], axis=-1) + self.K[:2, 2]
+        return xy_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
 
+    @synchronized
     def to_dict(self) -> dict:
         data = {
-            'K': np.asarray(self.K).tolist(),
-            'D': np.asarray(self.D).tolist(),
-            'image_size': list(self.image_size),
-            'distortion_model': self.distortion_model,
+            'K': np.asarray(self._K).tolist(),
+            'D': np.asarray(self._D).tolist(),
+            'image_size': list(self._image_size),
+            'distortion_model': self._model,
             'metadata': self.metadata
         }
         if self.calibration_error is not None:
@@ -544,12 +542,13 @@ class Intrinsics(Versioned):
             metadata=data.get('metadata', {})
         )
 
+    @synchronized
     def copy(self) -> 'Intrinsics':
         return Intrinsics(
-            K=xp.copy(self.K),
-            D=xp.copy(self.D),
-            distortion_model=self.distortion_model,
-            image_size=self.image_size,
+            K=xp.copy(self._K),
+            D=xp.copy(self._D),
+            distortion_model=self._model,
+            image_size=self._image_size,
             calibration_error=self.calibration_error,
             metadata=self.metadata.copy()
         )
@@ -584,6 +583,7 @@ class Extrinsics(Versioned):
             convention: ExtrinsicsConvention = 'w2c',
             metadata: Optional[Dict[str, Any]] = None
     ):
+        self._init_lock()
         self.metadata = metadata if metadata is not None else {}
 
         r_input = r if r is not None else rvec
@@ -623,18 +623,20 @@ class Extrinsics(Versioned):
 
         self._touch()
 
+    @synchronized
     def __repr__(self) -> str:
         pos = self.center.flatten()
         rvec = self.rvec.flatten()
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
         return (
-            f"Extrinsics(v={self.version}, "    # TODO: remove version from repr
+            f"Extrinsics(v={self.version}, "  # TODO: remove version from repr
             f"pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}], "
             f"rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
             f"{meta_str})"
         )
 
     @property
+    @synchronized
     def T(self) -> xp.ndarray:
         """4x4 Transformation matrix (world -> camera)."""
         return self._T
@@ -648,6 +650,7 @@ class Extrinsics(Versioned):
         self._T = arr
 
     @property
+    @synchronized
     def R(self) -> xp.ndarray:
         """3x3 Rotation matrix (world -> camera)."""
         return self._T[:3, :3]
@@ -664,6 +667,7 @@ class Extrinsics(Versioned):
         self._T = set_at(self._T, (slice(3), slice(3)), arr)
 
     @property
+    @synchronized
     def tvec(self) -> xp.ndarray:
         """Translation vector (world -> camera)."""
         return self._T[:3, 3]
@@ -677,9 +681,10 @@ class Extrinsics(Versioned):
         self._T = set_at(self._T, (slice(3), 3), arr)
 
     @property
+    @synchronized
     def rvec(self) -> xp.ndarray:
         """Rotation vector (world -> camera)."""
-        return rotation_vector(self.R)
+        return rotation_vector(self._T[:3, :3])
 
     @rvec.setter
     @mutates
@@ -692,6 +697,7 @@ class Extrinsics(Versioned):
     # Camera-to-world (camera pose) properties
 
     @property
+    @synchronized
     def T_c2w(self) -> xp.ndarray:
         """4x4 Transformation matrix (camera -> world)."""
         return invert_transform(self._T)
@@ -705,9 +711,10 @@ class Extrinsics(Versioned):
         self._T = invert_transform(arr)
 
     @property
+    @synchronized
     def R_c2w(self) -> xp.ndarray:
         """3x3 Rotation matrix (camera -> world)."""
-        return self.R.T
+        return self._T[:3, :3].T
 
     @R_c2w.setter
     @mutates
@@ -721,12 +728,13 @@ class Extrinsics(Versioned):
         self.R = arr.T
 
     @property
+    @synchronized
     def tvec_c2w(self) -> xp.ndarray:
         """
         Translation vector (camera -> world).
         This represents the XYZ position of the camera center.
         """
-        return -self.R.T @ self.tvec
+        return -self._T[:3, :3].T @ self._T[:3, 3]
 
     @tvec_c2w.setter
     @mutates
@@ -737,8 +745,9 @@ class Extrinsics(Versioned):
         self.tvec = -self.R @ C
 
     @property
+    @synchronized
     def rvec_c2w(self) -> xp.ndarray:
-        return rotation_vector(self.R_c2w)
+        return rotation_vector(self._T[:3, :3].T)
 
     @rvec_c2w.setter
     @mutates
@@ -748,13 +757,15 @@ class Extrinsics(Versioned):
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self.R = rotation_matrix(arr.T)
 
+    @synchronized
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
         """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
-        return transform_points(xp.asarray(points3d), self.T)
+        return transform_points(xp.asarray(points3d), self._T)
 
+    @synchronized
     def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
         """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
-        return transform_points(xp.asarray(points3d), self.T_c2w)
+        return transform_points(xp.asarray(points3d), invert_transform(self._T))
 
     # Aliases
     tvec_w2c = t = tvec
@@ -765,21 +776,24 @@ class Extrinsics(Versioned):
     w2c = world_to_cam
     c2w = cam_to_world
 
+    @synchronized
     def copy(self) -> 'Extrinsics':
         return Extrinsics(
-            T=xp.copy(self.T),
+            T=xp.copy(self._T),
             metadata=self.metadata.copy()
         )
 
+    @synchronized
     def inverse(self) -> 'Extrinsics':
-        return Extrinsics(T=self.T_c2w, convention='w2c', metadata=self.metadata.copy())
+        return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
 
+    @synchronized
     def to_dict(self) -> dict:
         data = {
-            'T': np.array(self.T).tolist(),
-            'rvec': np.array(self.rvec).tolist(),
-            'tvec': np.array(self.tvec).tolist(),
-            'center': np.array(self.center).tolist(),  # helpful to save this too
+            'T': np.array(self._T).tolist(),
+            'rvec': np.array(rotation_vector(self._T[:3, :3])).tolist(),
+            'tvec': np.array(self._T[:3, 3]).tolist(),
+            'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),  # helpful to save this too
             'metadata': self.metadata
         }
         return data
@@ -828,8 +842,9 @@ class CameraModel(Versioned):
     _P: xp.ndarray = field(init=False, repr=False)
 
     # Cache tracking
-    _last_int_ver: int = field(init=False, repr=False, default=-1)
-    _last_ext_ver: int = field(init=False, repr=False, default=-1)
+    _last_K_ver: int = field(init=False, repr=False, default=-1)
+    _last_D_ver: int = field(init=False, repr=False, default=-1)
+    _last_T_ver: int = field(init=False, repr=False, default=-1)
 
     name: str = 'unnamed'
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -841,6 +856,7 @@ class CameraModel(Versioned):
             name: Optional[str] = 'unnamed',
             metadata: Optional[Dict[str, Any]] = None
     ):
+        self._init_lock()
         self.name = name
 
         self._intrinsics = intrinsics
@@ -850,12 +866,13 @@ class CameraModel(Versioned):
 
         self._touch()
 
+    @synchronized
     def __repr__(self) -> str:
         pos = self.center.flatten()
         rvec = self.rvec.flatten()
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
         return (
-            f"CameraModel(v={self.version}, name='{self.name}',"    # TODO: remove version from repr
+            f"CameraModel(v={self.version}, name='{self.name}',"  # TODO: remove version from repr
             f" focal={self.intrinsics.f:.2f} px,"
             f" central point=({self.intrinsics.cx:.1f}, {self.intrinsics.cy:.1f}),"
             f" pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}],"
@@ -863,244 +880,302 @@ class CameraModel(Versioned):
             f"{meta_str})"
         )
 
-    def _check_updates(self):
-        """Checks if child objects have changed. If so, updates self and touches version."""
-        curr_iv = self._intrinsics.version
-        curr_ev = self._extrinsics.version
+    def _check_updates(self) -> Tuple[bool, bool, bool]:
+        """
+        Checks if child objects have changed.
 
-        if curr_iv != self._last_int_ver or curr_ev != self._last_ext_ver:
+        Returns:
+            (K_changed, D_changed, T_changed)
+        """
+        K_changed = self._intrinsics._K_version != self._last_K_ver
+        D_changed = self._intrinsics._D_version != self._last_D_ver
+        T_changed = self._extrinsics._version != self._last_T_ver
+
+        if K_changed or T_changed:
             self._P = projection_matrix(self._intrinsics.K, self._extrinsics.T)
-            self._last_int_ver = curr_iv
-            self._last_ext_ver = curr_ev
+
+        if K_changed:
+            self._last_K_ver = self._intrinsics._K_version
+        if D_changed:
+            self._last_D_ver = self._intrinsics._D_version
+        if T_changed:
+            self._last_T_ver = self._extrinsics._version
+
+        if K_changed or D_changed or T_changed:
             self._touch()
-            return True
-        return False
+
+        return K_changed, D_changed, T_changed
 
     @property
+    @synchronized
     def P(self) -> xp.ndarray:
         """The 3x4 Projection Matrix P = K @ [R|t]."""
         self._check_updates()
         return self._P
 
     @property
+    @synchronized
     def K(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.K
+        return self._intrinsics.K
 
     @K.setter
+    @synchronized
     def K(self, value: ArrayLike):
-        self.intrinsics.K = value
+        self._intrinsics.K = value
         self._check_updates()
 
     @property
+    @synchronized
     def D(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.D
+        return self._intrinsics.D
 
     @D.setter
+    @synchronized
     def D(self, value: ArrayLike):
-        self.intrinsics.D = value
+        self._intrinsics.D = value
         self._check_updates()
 
     @property
+    @synchronized
     def f(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.f
+        return self._intrinsics.f
 
     @f.setter
+    @synchronized
     def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
-        self.intrinsics.f = value
+        self._intrinsics.f = value
         self._check_updates()
 
     @property
+    @synchronized
     def fx(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.fx
+        return self._intrinsics.fx
 
     @fx.setter
+    @synchronized
     def fx(self, value: float):
-        self.intrinsics.fx = value
+        self._intrinsics.fx = value
         self._check_updates()
 
     @property
+    @synchronized
     def fy(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.fy
+        return self._intrinsics.fy
 
     @fy.setter
+    @synchronized
     def fy(self, value: float):
-        self.intrinsics.fy = value
+        self._intrinsics.fy = value
         self._check_updates()
 
     @property
+    @synchronized
     def cx(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.cx
+        return self._intrinsics.cx
 
     @cx.setter
+    @synchronized
     def cx(self, value: float):
-        self.intrinsics.cx = value
+        self._intrinsics.cx = value
         self._check_updates()
 
     @property
+    @synchronized
     def cy(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.cy
+        return self._intrinsics.cy
 
     @cy.setter
+    @synchronized
     def cy(self, value: float):
-        self.intrinsics.cy = value
+        self._intrinsics.cy = value
         self._check_updates()
 
     @property
+    @synchronized
     def c(self) -> xp.ndarray:
         self._check_updates()
-        return self.intrinsics.c
+        return self._intrinsics.c
 
     @c.setter
+    @synchronized
     def c(self, value: Sequence[float]):
-        self.intrinsics.c = value
+        self._intrinsics.c = value
         self._check_updates()
 
     @property
+    @synchronized
     def T(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.T
+        return self._extrinsics.T
 
     @T.setter
+    @synchronized
     def T(self, value: ArrayLike):
-        self.extrinsics.T = value
+        self._extrinsics.T = value
         self._check_updates()
 
     @property
+    @synchronized
     def T_c2w(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.T_c2w
+        return self._extrinsics.T_c2w
 
     @T_c2w.setter
+    @synchronized
     def T_c2w(self, value: ArrayLike):
-        self.extrinsics.T_c2w = value
+        self._extrinsics.T_c2w = value
         self._check_updates()
 
     @property
+    @synchronized
     def R(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.R
+        return self._extrinsics.R
 
     @R.setter
+    @synchronized
     def R(self, value: ArrayLike):
-        self.extrinsics.R = value
+        self._extrinsics.R = value
         self._check_updates()
 
     @property
+    @synchronized
     def tvec(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.tvec
+        return self._extrinsics.tvec
 
     @tvec.setter
+    @synchronized
     def tvec(self, value: ArrayLike):
-        self.extrinsics.tvec = value
+        self._extrinsics.tvec = value
         self._check_updates()
 
     @property
+    @synchronized
     def tvec_c2w(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.tvec_c2w
+        return self._extrinsics.tvec_c2w
 
     @tvec_c2w.setter
+    @synchronized
     def tvec_c2w(self, value: ArrayLike):
-        self.extrinsics.tvec_c2w = value
+        self._extrinsics.tvec_c2w = value
         self._check_updates()
 
     @property
+    @synchronized
     def rvec(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.rvec
+        return self._extrinsics.rvec
 
     @rvec.setter
+    @synchronized
     def rvec(self, value: ArrayLike):
-        self.extrinsics.rvec = value
+        self._extrinsics.rvec = value
         self._check_updates()
 
     @property
+    @synchronized
     def rvec_c2w(self) -> xp.ndarray:
         self._check_updates()
-        return self.extrinsics.rvec_c2w
+        return self._extrinsics.rvec_c2w
 
     @rvec_c2w.setter
+    @synchronized
     def rvec_c2w(self, value: ArrayLike):
-        self.extrinsics.rvec_c2w = value
+        self._extrinsics.rvec_c2w = value
         self._check_updates()
 
     @property
+    @synchronized
     def intrinsics(self) -> Intrinsics:
         # Accessing the object directly might allow bypass of checks if it is modified
         # But the next time CameraModel is accessed, _check_updates will catch it.
         return self._intrinsics
 
     @intrinsics.setter
+    @synchronized
     def intrinsics(self, value: Intrinsics):
         self._intrinsics = value
         self._check_updates()
 
     @property
+    @synchronized
     def extrinsics(self) -> Extrinsics:
         return self._extrinsics
 
     @extrinsics.setter
+    @synchronized
     def extrinsics(self, value: Extrinsics):
         self._extrinsics = value
         self._check_updates()
 
     @property
+    @synchronized
     def image_size(self) -> Tuple[int, int]:
         self._check_updates()
-        return self.intrinsics.image_size
+        return self._intrinsics.image_size
 
     @image_size.setter
+    @synchronized
     def image_size(self, value: ArrayLike):
-        self.intrinsics.image_size = value
+        self._intrinsics.image_size = value
         self._check_updates()
 
     @property
+    @synchronized
     def width(self) -> int:
         self._check_updates()
-        return self.intrinsics.width
+        return self._intrinsics.width
 
     @width.setter
+    @synchronized
     def width(self, value: int):
-        self.intrinsics.width = value
+        self._intrinsics.width = value
         self._check_updates()
 
     @property
+    @synchronized
     def height(self) -> int:
         self._check_updates()
-        return self.intrinsics.height
+        return self._intrinsics.height
 
     @height.setter
+    @synchronized
     def height(self, value: int):
-        self.intrinsics.height = value
+        self._intrinsics.height = value
         self._check_updates()
 
     @property
+    @synchronized
     def distortion_model(self) -> str:
         self._check_updates()
-        return self.intrinsics.distortion_model
+        return self._intrinsics.distortion_model
 
     @distortion_model.setter
+    @synchronized
     def distortion_model(self, value: str):
-        self.intrinsics.distortion_model = value
+        self._intrinsics.distortion_model = value
         self._check_updates()
 
     # TODO: Maybe expose the other properties, but that's probably not super important
 
+    @synchronized
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
         """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
-        return self.extrinsics.world_to_cam(points3d)
+        return self._extrinsics.world_to_cam(points3d)
 
+    @synchronized
     def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
         """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
-        return self.extrinsics.cam_to_world(points3d)
+        return self._extrinsics.cam_to_world(points3d)
 
     # Aliases to the aliases...
     tvec_w2c = t = tvec
@@ -1113,16 +1188,19 @@ class CameraModel(Versioned):
     w2c = world_to_cam
     c2w = cam_to_world
 
+    @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:
         """Removes lens distortion from 2D points."""
-        return self.intrinsics.undistort(points2d)
+        return self._intrinsics.undistort(points2d)
 
+    @synchronized
     def distort(self, points2d: ArrayLike) -> xp.ndarray:
         """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
-        return self.intrinsics.distort(points2d)
+        return self._intrinsics.distort(points2d)
 
     # CameraModel exclusive methods
 
+    @synchronized
     def project(self, points3d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Projects world 3D points into this camera.
@@ -1137,6 +1215,7 @@ class CameraModel(Versioned):
             distortion_model=self.intrinsics.distortion_model
         )
 
+    @synchronized
     def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike]) -> xp.ndarray:
         """
         Back-projects image points to 3D world space at specific depth.
@@ -1152,6 +1231,7 @@ class CameraModel(Versioned):
             distortion_model=self.intrinsics.distortion_model
         )
 
+    @synchronized
     def raycast(self, points2d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Converts 2D pixel coordinates into 3D rays in 'world' coordinates.
@@ -1177,6 +1257,7 @@ class CameraModel(Versioned):
         origins_tiled = xp.broadcast_to(ray_origins, ray_dirs_world.shape)
         return origins_tiled, ray_dirs_world
 
+    @synchronized
     def triangulate_with(
             self,
             other: 'CameraModel',
@@ -1223,6 +1304,7 @@ class CameraModel(Versioned):
 
         return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
 
+    @synchronized
     def F_with(self, other: 'CameraModel') -> xp.ndarray:
         """
         Computes the Fundamental Matrix F relating this camera to another.
@@ -1243,6 +1325,7 @@ class CameraModel(Versioned):
             tvecs_w2c_pair=(self.extrinsics.tvec, other.extrinsics.tvec)
         )
 
+    @synchronized
     def to_dict(self) -> dict:
         return {
             'intrinsics': self.intrinsics.to_dict(),
@@ -1262,7 +1345,7 @@ class CameraModel(Versioned):
 
 
 @dataclass
-class CameraRig:
+class CameraRig(Versioned):
     """
     A collection of CameraModel objects.
     Automatically synchronizes internal stacked arrays when cameras are modified.
@@ -1272,7 +1355,7 @@ class CameraRig:
     _nti: Dict[str, int] = field(init=False, repr=False)
 
     # Version tracking for lazy sync
-    _camera_versions: List[int] = field(init=False, repr=False)
+    _camera_versions: List[Tuple[int, int, int]] = field(init=False, repr=False)  # (K_ver, D_ver, T_ver)
 
     _K_stack: xp.ndarray = field(init=False, repr=False)
     _T_stack: xp.ndarray = field(init=False, repr=False)
@@ -1287,6 +1370,7 @@ class CameraRig:
             cameras: Union[CameraModel, Sequence[CameraModel]],
             metadata: Optional[Dict[str, Any]] = None
     ):
+        self._init_lock()
         self.metadata = metadata if metadata is not None else {}
 
         if isinstance(cameras, CameraModel):
@@ -1307,6 +1391,7 @@ class CameraRig:
         self._cameras = tuple(final_cams)
 
         self._initialise_cache()
+        self._touch()
 
     def _ensure_unique_name(self, cam: CameraModel, existing_names: set, default_idx: int):
         """
@@ -1336,12 +1421,16 @@ class CameraRig:
         if cam.name != candidate:
             cam.name = candidate
 
+    @synchronized
     def __repr__(self) -> str:
         return f"CameraRig({len(self)} cameras: {[c.name for c in self._cameras]})"
 
     def __len__(self) -> int:
-        return len(self._cameras)
+        # Reading len of a tuple is atomic, but for consistency:
+        with self._lock:
+            return len(self._cameras)
 
+    @synchronized
     def __getitem__(self, key: Union[int, str]) -> CameraModel:
         """Access to the underlying CameraModel object."""
 
@@ -1353,6 +1442,7 @@ class CameraRig:
             raise KeyError(f"Camera '{key}' not found.")
         return self._cameras[idx]
 
+    @mutates
     def __setitem__(self, key: Union[int, str], camera: CameraModel):
         """
         Write a camera instance to a given index / key
@@ -1373,47 +1463,65 @@ class CameraRig:
         lst[idx] = camera
         self._cameras = tuple(lst)
 
-        self._update_camera_index(idx)
+        self._update_camera_index(idx, True, True, True)
 
+    @synchronized
     def __iter__(self) -> Iterator[CameraModel]:
+        # Return iterator over a snapshot to avoid issues if rig is modified during iteration
         return iter(self._cameras)
 
     def _ensure_synced(self):
-        """Checks versions of all cameras and updates stack slices if needed."""
-        dirty_indices = []
+        """
+        Checks versions of all cameras and updates stack slices if needed.
+
+        Note: Caller must hold self._lock.
+        """
         for i, cam in enumerate(self._cameras):
-            # Check if camera state (int/ext) changed -> this bumps cam.version
-            cam_changed = cam._check_updates()
-            if cam_changed or cam.version != self._camera_versions[i]:
-                dirty_indices.append(i)
+            K_ver = cam.intrinsics._K_version
+            D_ver = cam.intrinsics._D_version
+            T_ver = cam.extrinsics._version
 
-        if dirty_indices:
-            for idx in dirty_indices:
-                self._update_camera_index(idx)
+            old_K_ver, old_D_ver, old_T_ver = self._camera_versions[i]
 
-    def _update_camera_index(self, idx: int):
-        """Updates internal stacks for a specific index."""
+            K_changed = K_ver != old_K_ver
+            D_changed = D_ver != old_D_ver
+            T_changed = T_ver != old_T_ver
+
+            if K_changed or D_changed or T_changed:
+                self._update_camera_index(i, K_changed, D_changed, T_changed)
+                self._camera_versions[i] = (K_ver, D_ver, T_ver)
+
+    def _update_camera_index(self, idx: int, K_changed: bool, D_changed: bool, T_changed: bool):
+        """
+        Updates internal stacks for a specific index.
+
+        Note: Caller must hold self._lock.
+        """
         camera = self._cameras[idx]
-        self._camera_versions[idx] = camera.version
 
-        self._K_stack = set_at(self._K_stack, (idx, slice(None), slice(None)), camera.K)
-        self._T_stack = set_at(self._T_stack, (idx, slice(None), slice(None)), camera.T)
+        if K_changed:
+            self._K_stack = set_at(self._K_stack, (idx, slice(None), slice(None)), camera.K)
 
-        # Handle Distortion padding if needed
-        d_flat = camera.D.flatten()
-        if d_flat.size > self._D_stack.shape[1]:
-            self._build_distortion_stack()  # Full rebuild if size increases significantly
-        else:
-            if d_flat.size < self._D_stack.shape[1]:
-                d_flat = xp.pad(d_flat, (0, self._D_stack.shape[1] - d_flat.size), mode='constant')
-            self._D_stack = set_at(self._D_stack, (idx, slice(None)), d_flat)
+        if T_changed:
+            self._T_stack = set_at(self._T_stack, (idx, slice(None), slice(None)), camera.T)
 
-        if self._F_matrix_cache is not None:
+        if D_changed:
+            d_flat = camera.D.flatten()
+            if d_flat.size > self._D_stack.shape[1]:
+                self._build_distortion_stack()
+            else:
+                if d_flat.size < self._D_stack.shape[1]:
+                    d_flat = xp.pad(d_flat, (0, self._D_stack.shape[1] - d_flat.size), mode='constant')
+                self._D_stack = set_at(self._D_stack, (idx, slice(None)), d_flat)
+
+        if (K_changed or T_changed) and self._F_matrix_cache is not None:
             self._update_F_slices(idx, camera)
 
     def _initialise_cache(self):
         """
         Builds all internal caches.
+
+        Note: Called from __init__ before object is shared, no lock needed.
         """
 
         self._nti = {cam.name: i for i, cam in enumerate(self._cameras)}
@@ -1422,7 +1530,10 @@ class CameraRig:
         if len(self._nti) != len(self._cameras):
             raise ValueError("Duplicate camera names detected. Names must be unique.")
 
-        self._camera_versions = [c.version for c in self._cameras]
+        self._camera_versions = [
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
+            for c in self._cameras
+        ]
 
         if not self._cameras:
             self._clear_caches()
@@ -1436,13 +1547,17 @@ class CameraRig:
         self._build_distortion_stack()
 
         # Capture versions *after* stack building so they are up to date
-        self._camera_versions = [c.version for c in self._cameras]
+        self._camera_versions = [
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
+            for c in self._cameras
+        ]
 
         # Compute F matrices:
         # this calls self.rvec -> _ensure_synced but since versions now match, _ensure_synced does nothing
         self._recompute_all_F()
 
     def _clear_caches(self):
+        """Note: Caller must hold self._lock (or be in __init__)."""
         self._K_stack = xp.zeros((0, 3, 3), dtype=xp_float)
         self._T_stack = xp.zeros((0, 4, 4), dtype=xp_float)
         self._D_stack = xp.zeros((0, 1), dtype=xp_float)
@@ -1451,6 +1566,8 @@ class CameraRig:
     def _build_distortion_stack(self):
         """
         Pads distortion coeffs to max length in rig.
+
+        Note: Caller must hold self._lock.
         """
 
         d_arrays = [c.D.flatten() for c in self._cameras]
@@ -1471,6 +1588,8 @@ class CameraRig:
     def _recompute_all_F(self):
         """
         (Re)computes the NxN Fundamental matrices stack.
+
+        Note: Caller must hold self._lock.
         """
 
         self._F_matrix_cache = fundamental_matrix(
@@ -1479,6 +1598,7 @@ class CameraRig:
             tvecs_w2c_pair=(self.rvec[None, :, :], self.tvec[None, :, :])
         )
 
+    @mutates
     def add_camera(self, camera: CameraModel):
         """
         Adds a camera and updates stacks without full rebuild. Renames the camera objects in place.
@@ -1490,7 +1610,10 @@ class CameraRig:
 
         self._cameras = self._cameras + (camera,)
         self._nti[camera.name] = len(self._cameras) - 1
-        self._camera_versions.append(camera.version)
+
+        self._camera_versions.append(
+            (camera.intrinsics._K_version, camera.intrinsics._D_version, camera.extrinsics._version)
+        )
 
         self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
         self._T_stack = xp.concatenate([self._T_stack, camera.T[None, ...]], axis=0)
@@ -1508,6 +1631,7 @@ class CameraRig:
 
         self._expand_F_cache(camera)
 
+    @mutates
     def remove_camera(self, key: Union[int, str]):
         """
         Removes a camera.
@@ -1537,6 +1661,7 @@ class CameraRig:
             self._F_matrix_cache = _del(temp, axis=1)
 
     def _resolve_idx(self, key: Union[int, str]) -> int:
+        """Note: Caller must hold self._lock."""
 
         if isinstance(key, int):
             if key < 0 or key >= len(self._cameras):
@@ -1552,16 +1677,19 @@ class CameraRig:
     def _expand_F_cache(self, new_cam: CameraModel):
         """
         Linearly appends new F-matrices to the cache.
+        Note: Caller must hold self._lock.
         """
 
         if self._F_matrix_cache is None or self._F_matrix_cache.size == 0:
             self._F_matrix_cache = xp.zeros((1, 1, 3, 3), dtype=xp_float)
             return
 
-        # Exclude the just-added cam at the end
+        # Use raw stacks directly (excluding the just-added camera at the end)
+        # Do NOT use self.rvec/self.tvec as they trigger _ensure_synced
         K_all = self._K_stack[:-1]
-        r_all = self.rvec[:-1]
-        t_all = self.tvec[:-1]
+        T_all = self._T_stack[:-1]
+        r_all = rotation_vector(T_all[:, :3, :3])
+        t_all = T_all[:, :3, 3]
 
         K_new = new_cam.K[None, ...]
         r_new = new_cam.rvec[None, ...]
@@ -1588,41 +1716,53 @@ class CameraRig:
         self._F_matrix_cache = xp.concatenate([top, bot], axis=0)
 
     def _update_F_slices(self, idx: int, cam: CameraModel):
-        """Updates row `idx` and col `idx` of the F-matrix tensor."""
+        """
+        Updates row `idx` and col `idx` of the F-matrix tensor.
+
+        Note: Caller must hold self._lock.
+        """
+
+        # Extract rvec/tvec directly from T stack to avoid _ensure_synced recursion
+        r_all = rotation_vector(self._T_stack[:, :3, :3])
+        t_all = self._T_stack[:, :3, 3]
 
         # Update row (src=cam, dst=all)
         F_row = fundamental_matrix(
             (cam.K[None, None, ...], self._K_stack[None, :, ...]),
-            (cam.rvec[None, None, ...], self.rvec[None, :, ...]),
-            (cam.tvec[None, None, ...], self.tvec[None, :, ...])
+            (cam.rvec[None, None, ...], r_all[None, :, ...]),
+            (cam.tvec[None, None, ...], t_all[None, :, ...])
         )
 
-        # Update col (src=All, dst=Cam)
+        # Update col (src=all, dst=cam)
         F_col = fundamental_matrix(
             (self._K_stack[:, None, ...], cam.K[None, None, ...]),
-            (self.rvec[:, None, ...], cam.rvec[None, None, ...]),
-            (self.tvec[:, None, ...], cam.tvec[None, None, ...])
+            (r_all[:, None, ...], cam.rvec[None, None, ...]),
+            (t_all[:, None, ...], cam.tvec[None, None, ...])
         )
 
         self._F_matrix_cache = set_at(self._F_matrix_cache, (idx, slice(None)), F_row[0])
         self._F_matrix_cache = set_at(self._F_matrix_cache, (slice(None), idx), F_col[:, 0])
 
     @property
+    @synchronized
     def K(self) -> xp.ndarray:
         self._ensure_synced()
         return self._K_stack
 
     @property
+    @synchronized
     def T(self) -> xp.ndarray:
         self._ensure_synced()
         return self._T_stack
 
     @property
+    @synchronized
     def D(self) -> xp.ndarray:
         self._ensure_synced()
         return self._D_stack
 
     @property
+    @synchronized
     def F(self) -> Optional[xp.ndarray]:
         """
         Tensor of Fundamental matrices (N, N, 3, 3).
@@ -1631,21 +1771,25 @@ class CameraRig:
         return self._F_matrix_cache
 
     @property
+    @synchronized
     def R(self) -> xp.ndarray:
         self._ensure_synced()
         return self._T_stack[:, :3, :3]
 
     @property
+    @synchronized
     def tvec(self) -> xp.ndarray:
         self._ensure_synced()
         return self._T_stack[:, :3, 3]
 
     @property
+    @synchronized
     def rvec(self) -> xp.ndarray:
         self._ensure_synced()
         return rotation_vector(self.R)
 
     @property
+    @synchronized
     def centers(self) -> xp.ndarray:
         self._ensure_synced()
         R_t = xp.swapaxes(self.R, -1, -2)
@@ -1653,6 +1797,7 @@ class CameraRig:
 
     # TODO: Add more properties
 
+    @synchronized
     def to_dict(self) -> dict:
         return {
             'cameras': [cam.to_dict() for cam in self._cameras],

@@ -1,5 +1,7 @@
 from camera_parameters import Intrinsics, Extrinsics, CameraModel, CameraRig, np, xp
-
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ## Tests
 
@@ -57,8 +59,468 @@ rig = CameraRig([avocado, coconut, strawberry, banana, blueberry])
 for cam in rig:
     cam.f = 1000.0
 
-assert(avocado.f == 1000)
+assert (avocado.f == 1000 and blueberry.fy == 1000)
 
 strawberry.intrinsics = shared_intrinsics.copy()
 
-assert(rig['strawberry'].K[0, 0] != 1000)
+assert (rig['strawberry'].K[0, 0] != 1000)
+
+
+## Thread safety tests
+
+def test_concurrent_camera_modifications():
+    """Test that concurrent writes to a single CameraModel don't corrupt state."""
+
+    intrinsics = Intrinsics.from_specs(
+        image_size=(1920, 1080),
+        focal=50.0,
+        pixel_pitch=3.45,
+    )
+    extrinsics = Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 100])
+    cam = CameraModel(intrinsics, extrinsics, name='test_cam')
+
+    n_iterations = 500
+    errors = []
+
+    def writer_fx(thread_id):
+        for i in range(n_iterations):
+            try:
+                cam.fx = 500 + thread_id * 100 + i * 0.1
+            except Exception as e:
+                errors.append(f"writer_fx {thread_id}: {e}")
+
+    def writer_fy(thread_id):
+        for i in range(n_iterations):
+            try:
+                cam.fy = 600 + thread_id * 100 + i * 0.1
+            except Exception as e:
+                errors.append(f"writer_fy {thread_id}: {e}")
+
+    def writer_tvec(thread_id):
+        for i in range(n_iterations):
+            try:
+                cam.tvec = [i, thread_id, 100]
+            except Exception as e:
+                errors.append(f"writer_tvec {thread_id}: {e}")
+
+    def reader():
+        for _ in range(n_iterations):
+            try:
+                _ = cam.P  # Triggers _check_updates
+                _ = cam.K
+                _ = cam.T
+            except Exception as e:
+                errors.append(f"reader: {e}")
+
+    threads = [
+        threading.Thread(target=writer_fx, args=(0,)),
+        threading.Thread(target=writer_fx, args=(1,)),
+        threading.Thread(target=writer_fy, args=(0,)),
+        threading.Thread(target=writer_tvec, args=(0,)),
+        threading.Thread(target=reader),
+        threading.Thread(target=reader),
+    ]
+
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(errors) == 0, f"Errors during concurrent access: {errors}"
+
+    # Verify K matrix is still valid (3x3, reasonable values)
+    K = cam.K
+    assert K.shape == (3, 3)
+    assert K[2, 2] == 1.0
+
+    print("✓ test_concurrent_camera_modifications passed")
+
+
+def test_concurrent_rig_access():
+    """Test concurrent reads and writes to CameraRig."""
+
+    def make_cam(name, tx):
+        intr = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, 0, 100])
+        return CameraModel(intr, extr, name=name)
+
+    rig = CameraRig([make_cam(f'cam_{i}', i * 10) for i in range(5)])
+
+    n_iterations = 200
+    errors = []
+
+    def modifier(thread_id):
+        for i in range(n_iterations):
+            try:
+                idx = i % len(rig)
+                rig[idx].fx = 500 + thread_id + i
+            except Exception as e:
+                errors.append(f"modifier {thread_id}: {e}")
+
+    def reader(thread_id):
+        for i in range(n_iterations):
+            try:
+                _ = rig.K
+                _ = rig.T
+                _ = rig.centers
+                for cam in rig:
+                    _ = cam.name
+            except Exception as e:
+                errors.append(f"reader {thread_id}: {e}")
+
+    def adder_remover():
+        for i in range(50):
+            try:
+                new_cam = make_cam(f'dynamic_{i}', 1000 + i)
+                rig.add_camera(new_cam)
+                time.sleep(0.001)
+                rig.remove_camera(f'dynamic_{i}')
+            except Exception as e:
+                errors.append(f"adder_remover: {e}")
+
+    threads = [
+        threading.Thread(target=modifier, args=(0,)),
+        threading.Thread(target=modifier, args=(1,)),
+        threading.Thread(target=reader, args=(0,)),
+        threading.Thread(target=reader, args=(1,)),
+        threading.Thread(target=adder_remover),
+    ]
+
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(errors) == 0, f"Errors during concurrent rig access: {errors}"
+    assert len(rig) == 5  # Should be back to original count
+
+    print("✓ test_concurrent_rig_access passed")
+
+
+def test_batch_operations_with_locked():
+    """Test that the locked() context manager provides atomic batch updates."""
+
+    intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+    extrinsics = Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 100])
+    cam = CameraModel(intrinsics, extrinsics, name='batch_test')
+
+    results = []
+
+    def batch_writer():
+        with cam.locked():
+            cam.fx = 1000
+            cam.fy = 1000
+            cam.cx = 960
+            cam.cy = 540
+            time.sleep(0.01)  # Simulate some work while holding lock
+
+    def reader():
+        # Try to read multiple times during the batch write
+        for _ in range(20):
+            fx = cam.fx
+            fy = cam.fy
+            # If locked() works, we should never see fx=1000 with fy!=1000
+            if fx == 1000:
+                results.append(fy == 1000)
+            time.sleep(0.001)
+
+    t_writer = threading.Thread(target=batch_writer)
+    t_reader = threading.Thread(target=reader)
+
+    t_writer.start()
+    t_reader.start()
+
+    t_writer.join()
+    t_reader.join()
+
+    # All reads where fx==1000 should also have fy==1000 (atomic batch)
+    if results:
+        assert all(results), "Batch operation was not atomic"
+
+    print("✓ test_batch_operations_with_locked passed")
+
+
+def test_version_increments_thread_safe():
+    """Test that version increments correctly under concurrent modifications."""
+
+    intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+
+    n_threads = 4
+    n_iterations = 250
+
+    def modifier(thread_id):
+        for i in range(n_iterations):
+            intrinsics.fx = 500 + thread_id + i
+
+    initial_version = intrinsics.version
+
+    threads = [threading.Thread(target=modifier, args=(i,)) for i in range(n_threads)]
+
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    final_version = intrinsics.version
+    expected_increments = n_threads * n_iterations
+    actual_increments = final_version - initial_version
+
+    # With proper locking, we should have exactly the expected number of increments
+    assert actual_increments == expected_increments, \
+        f"Version mismatch: expected {expected_increments} increments, got {actual_increments}"
+
+    print("✓ test_version_increments_thread_safe passed")
+
+
+def test_no_deadlock_nested_access():
+    """Test that nested CameraModel -> Intrinsics/Extrinsics access doesn't deadlock."""
+
+    intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+    extrinsics = Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 100])
+    cam = CameraModel(intrinsics, extrinsics, name='deadlock_test')
+
+    completed = []
+
+    def nested_operations(thread_id):
+        for _ in range(100):
+            # These operations acquire CameraModel lock, then Intrinsics/Extrinsics lock
+            cam.fx = 500 + thread_id
+            cam.tvec = [thread_id, 0, 100]
+            _ = cam.P
+            _ = cam.intrinsics.K
+            _ = cam.extrinsics.T
+        completed.append(thread_id)
+
+    threads = [threading.Thread(target=nested_operations, args=(i,)) for i in range(4)]
+
+    for t in threads:
+        t.start()
+
+    # Use timeout to detect deadlock
+    for t in threads:
+        t.join(timeout=5.0)
+        if t.is_alive():
+            raise AssertionError("Deadlock detected - thread did not complete within timeout")
+
+    assert len(completed) == 4
+
+    print("✓ test_no_deadlock_nested_access passed")
+
+
+def test_granular_version_tracking_intrinsics():
+    """Test that Intrinsics tracks K and D versions separately."""
+
+    intrinsics = Intrinsics.from_specs(
+        image_size=(1920, 1080),
+        focal=50.0,
+        pixel_pitch=3.45,
+    )
+
+    initial_K_ver = intrinsics._K_version
+    initial_D_ver = intrinsics._D_version
+
+    # Modify K only
+    intrinsics.fx = 1000
+    assert intrinsics._K_version == initial_K_ver + 1, "_K_version should increment when fx changes"
+    assert intrinsics._D_version == initial_D_ver, "_D_version should not change when fx changes"
+
+    intrinsics.fy = 1000
+    assert intrinsics._K_version == initial_K_ver + 2, "_K_version should increment when fy changes"
+    assert intrinsics._D_version == initial_D_ver, "_D_version should not change when fy changes"
+
+    intrinsics.cx = 960
+    assert intrinsics._K_version == initial_K_ver + 3, "_K_version should increment when cx changes"
+
+    intrinsics.cy = 540
+    assert intrinsics._K_version == initial_K_ver + 4, "_K_version should increment when cy changes"
+
+    # Modify D only
+    K_ver_before_D = intrinsics._K_version
+    intrinsics.D = [0.1, 0.2, 0.0, 0.0, 0.01]
+    assert intrinsics._D_version == initial_D_ver + 1, "_D_version should increment when D changes"
+    assert intrinsics._K_version == K_ver_before_D, "_K_version should not change when D changes"
+
+    print("✓ test_granular_version_tracking_intrinsics passed")
+
+
+def test_granular_version_tracking_camera_model():
+    """Test that CameraModel detects changes correctly via version tracking."""
+
+    intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+    extrinsics = Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 100])
+    cam = CameraModel(intrinsics, extrinsics, name='test')
+
+    # Initial sync
+    _ = cam.P
+
+    # Modify K via intrinsics directly (bypasses CameraModel's auto-sync)
+    cam.intrinsics.fx = 1000
+    K_changed, D_changed, T_changed = cam._check_updates()
+    assert K_changed, "K_changed should be True after fx modification"
+    assert not D_changed, "D_changed should be False after fx modification"
+    assert not T_changed, "T_changed should be False after fx modification"
+
+    # Modify D via intrinsics directly
+    cam.intrinsics.D = [0.1, 0.2, 0.0, 0.0, 0.01]
+    K_changed, D_changed, T_changed = cam._check_updates()
+    assert not K_changed, "K_changed should be False after D modification"
+    assert D_changed, "D_changed should be True after D modification"
+    assert not T_changed, "T_changed should be False after D modification"
+
+    # Modify T via extrinsics directly
+    cam.extrinsics.tvec = [10, 20, 100]
+    K_changed, D_changed, T_changed = cam._check_updates()
+    assert not K_changed, "K_changed should be False after tvec modification"
+    assert not D_changed, "D_changed should be False after tvec modification"
+    assert T_changed, "T_changed should be True after tvec modification"
+
+    print("✓ test_granular_version_tracking_camera_model passed")
+
+
+def test_rig_selective_cache_update():
+    """Test that CameraRig only updates relevant caches when specific properties change."""
+
+    def make_cam(name, tx):
+        intr = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, 0, 100])
+        return CameraModel(intr, extr, name=name)
+
+    rig = CameraRig([make_cam(f'cam_{i}', i * 10) for i in range(3)])
+
+    # Force initial sync
+    _ = rig.K
+    _ = rig.F
+
+    # Capture initial F matrix
+    F_before = xp.copy(rig.F)
+    K_before = xp.copy(rig.K)
+    T_before = xp.copy(rig.T)
+
+    # Change only D on camera 0
+    rig[0].intrinsics.D = [0.5, -0.2, 0.0, 0.0, 0.1]
+
+    # Trigger sync
+    _ = rig.D
+
+    # F should NOT have changed (D doesn't affect F)
+    assert xp.allclose(rig.F, F_before), "F matrix should not change when only D changes"
+
+    # K should NOT have changed
+    assert xp.allclose(rig.K, K_before), "K stack should not change when only D changes"
+
+    # T should NOT have changed
+    assert xp.allclose(rig.T, T_before), "T stack should not change when only D changes"
+
+    print("✓ test_rig_selective_cache_update passed")
+
+
+def test_rig_F_updates_on_K_change():
+    """Test that F matrix updates when K changes."""
+
+    def make_cam(name, tx):
+        intr = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, 0, 100])
+        return CameraModel(intr, extr, name=name)
+
+    rig = CameraRig([make_cam(f'cam_{i}', i * 50) for i in range(3)])
+
+    # Force initial sync
+    F_before = xp.copy(rig.F)
+
+    # Change K on camera 1
+    rig[1].fx = 2000
+
+    # Trigger sync and get new F
+    F_after = rig.F
+
+    # F should have changed
+    assert not xp.allclose(F_after, F_before), "F matrix should change when K changes"
+
+    # Only rows/cols involving camera 1 should differ
+    # F[0,0] is self-relation, should still be zeros
+    assert xp.allclose(F_after[0, 0], F_before[0, 0]), "F[0,0] should not change"
+    assert xp.allclose(F_after[2, 2], F_before[2, 2]), "F[2,2] should not change"
+
+    # F[0,2] and F[2,0] don't involve camera 1, should not change
+    assert xp.allclose(F_after[0, 2], F_before[0, 2]), "F[0,2] should not change (doesn't involve cam 1)"
+    assert xp.allclose(F_after[2, 0], F_before[2, 0]), "F[2,0] should not change (doesn't involve cam 1)"
+
+    # F[1,:] and F[:,1] should have changed
+    assert not xp.allclose(F_after[1, 0], F_before[1, 0]), "F[1,0] should change"
+    assert not xp.allclose(F_after[0, 1], F_before[0, 1]), "F[0,1] should change"
+
+    print("✓ test_rig_F_updates_on_K_change passed")
+
+
+def test_rig_F_updates_on_T_change():
+    """Test that F matrix updates when T changes."""
+
+    def make_cam(name, tx):
+        intr = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, 0, 100])
+        return CameraModel(intr, extr, name=name)
+
+    rig = CameraRig([make_cam(f'cam_{i}', i * 50) for i in range(3)])
+
+    F_before = xp.copy(rig.F)
+
+    # Change T on camera 2
+    rig[2].tvec = [200, 50, 150]
+
+    F_after = rig.F
+
+    assert not xp.allclose(F_after, F_before), "F matrix should change when T changes"
+
+    # F[0,1] and F[1,0] don't involve camera 2, should not change
+    assert xp.allclose(F_after[0, 1], F_before[0, 1]), "F[0,1] should not change (doesn't involve cam 2)"
+    assert xp.allclose(F_after[1, 0], F_before[1, 0]), "F[1,0] should not change (doesn't involve cam 2)"
+
+    print("✓ test_rig_F_updates_on_T_change passed")
+
+
+def test_no_unnecessary_P_recomputation():
+    """Test that P matrix is not recomputed when only D changes."""
+
+    intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
+    extrinsics = Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 100])
+    cam = CameraModel(intrinsics, extrinsics, name='test')
+
+    # Get initial P
+    P_before = cam.P
+    P_id_before = id(cam._P)
+
+    # Change D
+    cam.intrinsics.D = [0.1, 0.2, 0.0, 0.0, 0.01]
+
+    # Access P again
+    P_after = cam.P
+    P_id_after = id(cam._P)
+
+    # P should be the exact same object (not recomputed)
+    assert P_id_before == P_id_after, "P should not be recomputed when only D changes"
+    assert xp.array_equal(P_before, P_after), "P values should be identical"
+
+    print("✓ test_no_unnecessary_P_recomputation passed")
+
+
+if __name__ == '__main__':
+    print("\nRunning thread safety tests...\n")
+
+    test_concurrent_camera_modifications()
+    test_concurrent_rig_access()
+    test_batch_operations_with_locked()
+    test_version_increments_thread_safe()
+    test_no_deadlock_nested_access()
+
+    print("\n✓ All thread safety tests passed!")
+
+    print("\nRunning granular version tracking tests...\n")
+
+    test_granular_version_tracking_intrinsics()
+    test_granular_version_tracking_camera_model()
+    test_rig_selective_cache_update()
+    test_rig_F_updates_on_K_change()
+    test_rig_F_updates_on_T_change()
+    test_no_unnecessary_P_recomputation()
+
+    print("\n✓ All granular version tracking tests passed!")
