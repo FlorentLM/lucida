@@ -59,7 +59,7 @@ class CameraModel(Versioned):
         rvec = self.rvec.flatten()
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
         return (
-            f"CameraModel(v={self.version}, name='{self.name}',"  # TODO: remove version from repr
+            f"CameraModel(name='{self.name}',"
             f" focal={self.intrinsics.f:.2f} px,"
             f" central point=({self.intrinsics.cx:.1f}, {self.intrinsics.cy:.1f}),"
             f" pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}],"

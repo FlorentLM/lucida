@@ -64,7 +64,7 @@ class Intrinsics(Versioned):
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
 
         return (
-            f"Intrinsics(v={self.version}, "  # TODO: get rid of the version from the repr
+            f"Intrinsics("
             f"fx={self.fx:.1f}, fy={self.fy:.1f}{skew_str}, "
             f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
             f"dist={d_str} ({self.distortion_model}), "
