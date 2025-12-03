@@ -21,7 +21,9 @@ class Extrinsics(Versioned, IOMixin):
         R: 3x3 Rotation matrix (world-to-camera)
         tvec (or t): 3x1 Translation vector (world-to-camera)
         rvec (or r): 3x1 Rotation vector (world-to-camera)
-        convention: Input convention used during initialization (default world-to-camera, like Opencv)
+        convention: Convention *of the input data* used during initialisation.
+                    This is not stored. Extrinsics class always stores world-to-camera convention.
+                    Default: assumes inputs to be world-to-camera as well.
         metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
     """
 
