@@ -223,9 +223,9 @@ class CameraRig(Versioned, IOMixin):
 
         # Compute F matrices
 
-        # Heuristic: if > 100 cameras, cache becomes > 36MB (float32) or 72MB (float64) and computation is N^2
+        # Heuristic: if > 1000 cameras, cache becomes > 360MB (float32) or 720MB (float64) and computation is N^2
         nb_cams = len(self._cameras)
-        if nb_cams > 100:
+        if nb_cams > 1000:
             warnings.warn(f'Rig initialised with too many ({nb_cams}) cameras. F-matrix cache is disabled.')
             self._enable_F_cache = False
 

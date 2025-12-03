@@ -1,4 +1,5 @@
 import difflib
+import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
 
@@ -207,12 +208,15 @@ class Intrinsics(Versioned, IOMixin):
         best_match = np.argmin(distances)
         if distances[best_match] < tolerance:
             res = common_resolutions[best_match]
-            return int(res[0]), int(res[1])
+            h, w = int(res[0]), int(res[1])
 
-        rounded = np.round(principal_point).astype(int) * 2
-        rounded[rounded % 2 != 0] += 1
+        else:
+            rounded = np.round(principal_point).astype(int) * 2
+            rounded[rounded % 2 != 0] += 1
 
-        return int(rounded[0]), int(rounded[1])
+            h, w = int(rounded[0]), int(rounded[1])
+        warnings.warn(f'Image dimensions were not passed. Automatically determined from (cx, cy): {h, w}.')
+        return h, w
 
     @staticmethod
     def _conform_dist_coeffs(model: DistortionModel, D: Optional[ArrayLike] = None) -> xp.ndarray:
