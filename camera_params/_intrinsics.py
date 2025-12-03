@@ -332,14 +332,21 @@ class Intrinsics(Versioned, IOMixin):
     @f.setter
     @mutates
     def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
+        """
+        Sets the focal length.
+        If only one value is passed, the aspect ratio is kept by scaling fx and fy.
+        If two values are passed, fx and fy are overwritten directly.
+        """
         val = np.array(value, dtype=np.float64).flatten()
 
         if val.size == 1:
+            # scales existing fx/fy
             current_f = self.f
             scale = float(val[0]) / current_f
             new_fx = self.fx * scale
             new_fy = self.fy * scale
         elif val.size == 2:
+            # overwrites fx/fy
             new_fx = float(val[0])
             new_fy = float(val[1])
         else:
