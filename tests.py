@@ -1,3 +1,4 @@
+import warnings
 from pathlib import Path
 import numpy as np
 from mokap.geometry.backend import xp
@@ -742,6 +743,90 @@ def test_rig_F_updates_on_T_change():
     print("✓ test_rig_F_updates_on_T_change passed")
 
 
+def test_rig_init_duplicate_instances():
+    """
+    Test that initializing a rig with the exact same object twice
+    results in a warning and the duplicate being ignored.
+    """
+    intr = Intrinsics.from_specs((100, 100), focal=10, sensor='Full frame')
+    ext = Extrinsics()
+    cam = CameraModel(intr, ext, name="unique_cam")
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+
+        # Pass the same instance twice
+        rig = CameraRig([cam, cam])
+
+        # Check that a warning was issued
+        assert len(w) > 0, "No warning issued for duplicate camera in init"
+        assert "Duplicate camera instance" in str(w[0].message)
+
+        # Check that the rig only accepted one
+        assert len(rig) == 1, f"Rig should have 1 camera, got {len(rig)}"
+        assert rig[0] is cam
+
+    print("✓ test_rig_init_duplicate_instances passed")
+
+
+def test_rig_add_duplicate_instance():
+    """
+    Test that adding a camera instance that is already in the rig
+    results in a warning and no change.
+    """
+    intr = Intrinsics.from_specs((100, 100), focal=10, sensor='Full frame')
+    ext = Extrinsics()
+    cam = CameraModel(intr, ext, name="unique_cam")
+
+    rig = CameraRig([cam])
+
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+
+        # Try to add the same instance again
+        rig.add_camera(cam)
+
+        # Check warning
+        assert len(w) > 0, "No warning issued for duplicate camera in add_camera"
+        assert "already in the rig" in str(w[0].message)
+
+        # Check length
+        assert len(rig) == 1
+
+    print("✓ test_rig_add_duplicate_instance passed")
+
+
+def test_rig_name_collision_renaming():
+    """
+    Test that distinct camera objects with the same name are automatically renamed.
+    """
+    intr = Intrinsics.from_specs((100, 100), focal=10, sensor='Full frame')
+    ext = Extrinsics()
+
+    # Two distinct objects, same name
+    c1 = CameraModel(intr.copy(), ext.copy(), name="stereo_cam")
+    c2 = CameraModel(intr.copy(), ext.copy(), name="stereo_cam")
+
+    # Test via __init__
+    rig = CameraRig([c1, c2])
+
+    assert len(rig) == 2
+    # The first one usually keeps the name, the second gets a suffix
+    assert rig[0].name == "stereo_cam"
+    assert rig[1].name != "stereo_cam"
+    assert "stereo_cam" in rig[1].name  # Should be something like stereo_cam_1
+
+    # Test via add_camera
+    c3 = CameraModel(intr.copy(), ext.copy(), name="stereo_cam")
+    rig.add_camera(c3)
+
+    assert len(rig) == 3
+    assert rig[2].name != "stereo_cam"
+    assert rig[2].name != rig[1].name  # Should ensure uniqueness against all existing
+
+    print("✓ test_rig_name_collision_renaming passed")
+
+
 def test_no_unnecessary_P_recomputation():
     """Test that P matrix is not recomputed when only D changes."""
 
@@ -964,6 +1049,9 @@ if __name__ == '__main__':
     test_extrinsics_math()
     test_coordinate_systems()
     test_resolution_scaling()
+    test_rig_init_duplicate_instances()
+    test_rig_add_duplicate_instance()
+    test_rig_name_collision_renaming()
     print("\n✓ All basic functionality tests passed!")
 
     print("\nRunning thread safety tests...\n")
