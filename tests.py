@@ -697,26 +697,198 @@ def test_io_partial_loading():
     print("✓ test_io_partial_loading passed")
 
 
-if __name__ == '__main__':
-    print("\nRunning thread safety tests...\n")
+def test_operator_matmul_extrinsics():
+    """Test @ operator for Extrinsics composition and point transformation."""
 
+    # Composition (T_total = T_2 @ T_1)
+    # T1: Shift X by 10
+    T1 = Extrinsics(tvec=[10, 0, 0])
+    # T2: Shift Y by 20
+    T2 = Extrinsics(tvec=[0, 20, 0])
+
+    T_composed = T2 @ T1
+
+    # Apply T1 (move frame right), then T2 (move frame down).
+    # In W2C logic: Point P is transformed by T1, then result transformed by T2.
+    expected_t = xp.array([10.0, 20.0, 0.0])
+    assert xp.allclose(T_composed.tvec, expected_t), "Extrinsics composition failed"
+
+    # Composition with raw matrix
+    mat_shift_z = xp.eye(4)
+    mat_shift_z[2, 3] = 50.0  # Shift Z by 50
+    T_composed_mat = T1 @ mat_shift_z
+
+    # 10 in x, 50 in z
+    assert xp.allclose(T_composed_mat.tvec, [10, 0, 50]), "Extrinsics @ Matrix failed"
+
+    # Point transformation (P_cam = T @ P_world)
+    # Camera is at x=10 (tvec = [-10, 0, 0] for W2C)
+    cam_ex = Extrinsics(tvec=[-10, 0, 0])
+
+    point_world = xp.array([10.0, 5.0, 2.0])  # at the camera's location in X
+    point_cam = cam_ex @ point_world
+
+    assert xp.allclose(point_cam, [0.0, 5.0, 2.0]), "Point transformation failed"
+
+    print("✓ test_operator_matmul_extrinsics passed")
+
+
+def test_operator_matmul_cameramodel():
+    """Test @ operator for CameraModel (Projection and Transformation)."""
+
+    K = [
+        [100.0, 0.0, 500.0],
+        [0.0, 100.0, 500.0],
+        [0.0, 0.0, 1.0]
+    ]
+    intr = Intrinsics(K=K, image_size=(1000, 1000))
+
+    # Camera at origin looking down +Z
+    cam = CameraModel(intr, Extrinsics(tvec=[0, 0, 0]))
+
+    # Projection (cam @ point)
+    # Point at (0, 0, 100). Should project to principal point (500, 500)
+    p_center = xp.array([0.0, 0.0, 100.0])
+    uv_center = cam @ p_center
+    assert xp.allclose(uv_center, [500, 500]), "Projection to center failed"
+
+    # Point at (100, 100, 100). x/z = 1. u = f*1 + cx = 100+500 = 600
+    p_corner = xp.array([100.0, 100.0, 100.0])
+    uv_corner = cam @ p_corner
+    assert xp.allclose(uv_corner, [600, 600]), "Projection to corner failed"
+
+    # NaN Masking
+    # Point behind camera (z = -100)
+    p_behind = xp.array([0.0, 0.0, -100.0])
+    uv_behind = cam @ p_behind
+    assert xp.all(xp.isnan(uv_behind)), "Points behind camera should be NaN"
+
+    # Transformation (cam @ T)
+    # Move camera to x=50
+    # If we move camera right by 50, a world point at 50 becomes local 0
+    shift = Extrinsics(tvec=[-50, 0, 0])  # w2c shift
+    moved_cam = cam @ shift
+
+    assert xp.allclose(moved_cam.tvec, [-50, 0, 0])
+
+    print("✓ test_operator_matmul_cameramodel passed")
+
+
+def test_coordinate_systems():
+    """Test OpenGL/NeRF coordinate system conversions."""
+
+    # Identity in OpenCV (X-R, Y-D, Z-F)
+    T_cv = xp.eye(4)
+    ext = Extrinsics(T=T_cv)
+
+    # Convert to OpenGL (X-R, Y-U, Z-B)
+    # This involves a 180 deg rotation around X
+    # Diagonal should become [1, -1, -1, 1]
+    T_gl = ext.to_format('opengl')
+
+    expected_diag = xp.array([1.0, -1.0, -1.0, 1.0])
+    assert xp.allclose(xp.diag(T_gl), expected_diag), "Conversion to OpenGL incorrect"
+
+    # Load from OpenGL
+    # If we load that matrix back specifying it is opengl, we should get identity internal
+    ext_loaded = Extrinsics.from_format(T_gl, source='opengl')
+    assert xp.allclose(ext_loaded.T, xp.eye(4)), "Round trip from_format(opengl) failed"
+
+    # NeRF/Blender c2w handling
+    # NeRF usually gives c2w matrices.
+    # Let's say camera is at [10, 0, 0] in World.
+    # In OpenGL c2w: R=Identity (looking down -Z), t=[10, 0, 0]
+    c2w_gl = xp.eye(4)
+    c2w_gl[0, 3] = 10.0
+
+    # Load this specifying it is 'c2w' convention
+    ext_nerf = Extrinsics.from_format(c2w_gl, source='nerf', convention='c2w')
+
+    # Internally (OpenCV w2c), this should be:
+    # 1. Invert C2W_gl -> w2c_gl. (Pos becomes [-10, 0, 0])
+    # 2. Convert w2c_gl -> w2c_cv. (Flip Y/Z axes).
+
+    # Check position: internal position (camera center) should be [10, 0, 0]
+    assert xp.allclose(ext_nerf.tvec_c2w, [10, 0, 0]), "NeRF C2W position loading failed"
+
+    # Check internal w2c matrix logic
+    # w2c_gl would be [I | -10].
+    # Flip Y/Z -> [1, -1, -1] scaling on rows.
+    # Result tvec should be [-10, 0, 0]
+    assert xp.allclose(ext_nerf.tvec, [-10, 0, 0])
+
+    # R internal should be diag(1, -1, -1) relative to identity
+    assert xp.allclose(xp.diag(ext_nerf.R), [1, -1, -1]), "NeRF C2W rotation loading failed"
+
+    print("✓ test_coordinate_systems passed")
+
+
+def test_resolution_scaling():
+    """Test scaling and resizing of intrinsics."""
+
+    # 1000x500 image, f=1000, cx=500, cy=250
+    intr = Intrinsics.from_specs((1000, 500), focal=50, sensor=(50, 25))
+    # Note: focal=50mm, sensor width=50mm -> fx = 1000px
+    assert intr.fx == 1000.0
+
+    # Scale factor (0.5)
+    scaled = intr.scale(0.5)
+
+    assert scaled.width == 500
+    assert scaled.height == 250
+    assert scaled.fx == 500.0
+    assert scaled.cx == 250.0
+    assert scaled.cy == 125.0
+    # Distortion should be identical
+    assert xp.allclose(scaled.D, intr.D)
+
+    # Resize (stretch)
+    # Resize 1000x500 -> 1000x1000 (Stretch Y by 2x)
+    resized = intr.resize((1000, 1000))
+
+    assert resized.width == 1000
+    assert resized.height == 1000
+
+    # X should be same
+    assert resized.fx == 1000.0
+    assert resized.cx == 500.0
+
+    # Y should be doubled
+    assert resized.fy == 2000.0
+    assert resized.cy == 500.0
+
+    # CameraModel wrapper
+    cam = CameraModel(intr, Extrinsics())
+    cam_small = cam.scale(0.1)
+    assert cam_small.width == 100
+
+    print("✓ test_resolution_scaling passed")
+
+
+if __name__ == '__main__':
+
+    print("\nRunning basic functionality tests...\n")
+    test_operator_matmul_extrinsics()
+    test_operator_matmul_cameramodel()
+    test_coordinate_systems()
+    test_resolution_scaling()
+    print("\n✓ All basic functionality tests passed!")
+
+    print("\nRunning thread safety tests...\n")
     test_concurrent_camera_modifications()
     test_concurrent_rig_access()
     test_batch_operations_with_locked()
     test_version_increments_thread_safe()
     test_no_deadlock_nested_access()
-
     print("\n✓ All thread safety tests passed!")
 
     print("\nRunning granular version tracking tests...\n")
-
     test_granular_version_tracking_intrinsics()
     test_granular_version_tracking_camera_model()
     test_rig_selective_cache_update()
     test_rig_F_updates_on_K_change()
     test_rig_F_updates_on_T_change()
     test_no_unnecessary_P_recomputation()
-
     print("\n✓ All granular version tracking tests passed!")
 
     print("\nRunning IO tests...\n")
@@ -725,5 +897,29 @@ if __name__ == '__main__':
     test_io_rig_full()
     test_io_rig_profiles()
     test_io_partial_loading()
+    print("\n✓ All IO tests passed!")
 
+    print("\nRunning thread safety tests...\n")
+    test_concurrent_camera_modifications()
+    test_concurrent_rig_access()
+    test_batch_operations_with_locked()
+    test_version_increments_thread_safe()
+    test_no_deadlock_nested_access()
+    print("\n✓ All thread safety tests passed!")
+
+    print("\nRunning granular version tracking tests...\n")
+    test_granular_version_tracking_intrinsics()
+    test_granular_version_tracking_camera_model()
+    test_rig_selective_cache_update()
+    test_rig_F_updates_on_K_change()
+    test_rig_F_updates_on_T_change()
+    test_no_unnecessary_P_recomputation()
+    print("\n✓ All granular version tracking tests passed!")
+
+    print("\nRunning IO tests...\n")
+    test_io_intrinsics_simple()
+    test_io_cameramodel_nested()
+    test_io_rig_full()
+    test_io_rig_profiles()
+    test_io_partial_loading()
     print("\n✓ All IO tests passed!")
