@@ -574,6 +574,14 @@ class CameraModel(Versioned, IOMixin):
         )
 
     @synchronized
+    def copy(self) -> 'CameraModel':
+        return CameraModel(
+            intrinsics= self.intrinsics.copy(),
+            extrinsics= self.extrinsics.copy(),
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
     def to_dict(self) -> dict:
         return {
             'intrinsics': self.intrinsics.to_dict(),
