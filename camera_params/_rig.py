@@ -428,15 +428,6 @@ class CameraRig(Versioned, IOMixin):
     @synchronized
     def F(self) -> Optional[xp.ndarray]:
         """
-        Tensor of Fundamental matrices (N, N, 3, 3).
-        """
-        self._ensure_synced()
-        return self._F_matrix_cache
-
-    @property
-    @synchronized
-    def F(self) -> Optional[xp.ndarray]:
-        """
         Returns cached tensor of Fundamental matrices (N, N, 3, 3),
         or computes it on demand if cache disabled.
         """
