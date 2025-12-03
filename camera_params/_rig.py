@@ -40,7 +40,6 @@ class CameraRig(Versioned):
             cameras: Union[CameraModel, Sequence[CameraModel]],
             metadata: Optional[Dict[str, Any]] = None
     ):
-        self._init_lock()
         self.metadata = metadata if metadata is not None else {}
 
         if isinstance(cameras, CameraModel):

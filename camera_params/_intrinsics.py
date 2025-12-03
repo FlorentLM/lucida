@@ -47,7 +47,6 @@ class Intrinsics(Versioned):
             calibration_error: Optional[float] = None,
             metadata: Optional[Dict[str, Any]] = None
     ):
-        self._init_lock()
         self.distortion_model = distortion_model
         self.K = K
         self.D = D

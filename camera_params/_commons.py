@@ -101,30 +101,25 @@ class Versioned:
     """Mixin to track state changes with thread-safe access."""
 
     _version: int = 0
-    _lock: threading.RLock
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
-
-    def _init_lock(self):
-        """Initialize the lock. Call this in subclass __init__."""
-        object.__setattr__(self, '_lock', threading.RLock())
 
     def _touch(self):
         self._version += 1
 
     @property
     def version(self) -> int:
-        lock = getattr(self, '_lock', None)
-        if lock:
-            with lock:
-                return self._version
-        return self._version
+        with self.lock: # using property to ensure creation
+            return self._version
 
     @property
     def lock(self) -> threading.RLock:
-        """Expose the lock for external synchronization if needed."""
+        """Expose the lock, creating it lazily if it doesn't exist."""
+        if not hasattr(self, '_lock'):
+            object.__setattr__(self, '_lock', threading.RLock())
         return self._lock
+
 
     @contextmanager
     def locked(self):
@@ -137,7 +132,7 @@ class Versioned:
                 camera.fy = 1000
                 camera.cx = 960
         """
-        with self._lock:
+        with self.lock:
             yield self
 
 
@@ -149,7 +144,7 @@ def mutates(func):
 
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
-        with self._lock:
+        with self.lock:
             result = func(self, *args, **kwargs)
             if isinstance(self, Versioned):
                 self._touch()
@@ -166,7 +161,7 @@ def synchronized(func):
 
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
-        with self._lock:
+        with self.lock:
             return func(self, *args, **kwargs)
 
     return wrapper

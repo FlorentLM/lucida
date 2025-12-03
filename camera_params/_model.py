@@ -44,7 +44,6 @@ class CameraModel(Versioned):
             name: Optional[str] = 'unnamed',
             metadata: Optional[Dict[str, Any]] = None
     ):
-        self._init_lock()
         self.name = name
 
         self._intrinsics = intrinsics

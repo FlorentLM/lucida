@@ -38,7 +38,6 @@ class Extrinsics(Versioned):
             convention: ExtrinsicsConvention = 'w2c',
             metadata: Optional[Dict[str, Any]] = None
     ):
-        self._init_lock()
         self.metadata = metadata if metadata is not None else {}
 
         r_input = r if r is not None else rvec
