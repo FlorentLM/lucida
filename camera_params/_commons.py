@@ -5,11 +5,14 @@ from pathlib import Path
 from typing import Literal, Dict, Tuple, Union
 import numpy as np
 import rtoml
+from mokap.geometry.backend import xp, xp_float
 
 
 DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']
 
 ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
+
+CoordinateSystem = Literal['opencv', 'colmap', 'openGL', 'blender', 'nerf']
 
 
 common_resolutions: np.ndarray = np.array([
@@ -323,3 +326,25 @@ class IOMixin:
             return round(data, precision)
 
         return data
+
+
+# Matrices that convert *from* mokap (= OpenCV standard) *to* CoordinateSystems target
+
+coordinate_systems: Dict[CoordinateSystem, xp.ndarray] = {
+
+    # OpenCV / Colmap: X-Right, Y-Down, Z-Forward
+  **dict.fromkeys(['opencv', 'colmap'],
+                  xp.eye(4, dtype=xp_float)
+                  ),
+
+    # OpenGL / Blender / NeRF: X-Right, Y-Up, Z-Back
+    # (= rotation of 180 deg around X-axis)
+  **dict.fromkeys(['openGL', 'blender', 'nerf'],
+                  xp.array([
+                      [1, 0, 0, 0],
+                      [0, -1, 0, 0],
+                      [0, 0, -1, 0],
+                      [0, 0, 0, 1]
+                  ], dtype=xp_float)
+                  )
+}

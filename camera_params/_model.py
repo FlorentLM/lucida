@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
 from mokap.geometry.backend import xp, ArrayLike
 
-from camera_params._commons import Versioned, IOMixin, synchronized
+from camera_params._commons import CoordinateSystem, Versioned, IOMixin, synchronized
 from camera_params import Intrinsics, Extrinsics
 
 from mokap.geometry import (
@@ -66,6 +66,40 @@ class CameraModel(Versioned, IOMixin):
             f" rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
             f"{meta_str})"
         )
+
+    @synchronized
+    def __matmul__(self, other: Union[Extrinsics, ArrayLike]) -> Union['CameraModel', xp.ndarray]:
+        """
+        Implements the @ operator.
+
+        Usage:
+            Projection: pixels = camera @ points_3d (points behind camera will be NaNs)
+            Transformation: new_cam = camera @ transform
+        """
+
+        if isinstance(other, Extrinsics):
+            return CameraModel(
+                intrinsics=self.intrinsics.copy(),
+                extrinsics=self.extrinsics @ other,
+                name=self.name,
+                metadata=self.metadata.copy()
+            )
+
+        arr = xp.asarray(other)
+
+        if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
+            return CameraModel(
+                intrinsics=self.intrinsics.copy(),
+                extrinsics=self.extrinsics @ arr,
+                name=self.name,
+                metadata=self.metadata.copy()
+            )
+
+        if arr.shape[-1] == 3:
+            points2d, valid_mask = self.project(arr)
+            return xp.where(valid_mask[..., None], points2d, xp.nan)
+
+        return NotImplemented
 
     def _check_updates(self) -> Tuple[bool, bool, bool]:
         """
@@ -374,6 +408,34 @@ class CameraModel(Versioned, IOMixin):
     central_point = c
     w2c = world_to_cam
     c2w = cam_to_world
+
+    @synchronized
+    def scale(self, scale_factor: float) -> 'CameraModel':
+        """Returns a new CameraModel with scaled resolution."""
+        return CameraModel(
+            intrinsics=self.intrinsics.scale(scale_factor),
+            extrinsics=self.extrinsics.copy(),
+            name=self.name,
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
+    def resize(self, new_size: Tuple[int, int]) -> 'CameraModel':
+        """Returns a new CameraModel with specific resolution."""
+        return CameraModel(
+            intrinsics=self.intrinsics.resize(new_size),
+            extrinsics=self.extrinsics.copy(),
+            name=self.name,
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
+    def to_format(self, convention: CoordinateSystem = 'opencv') -> xp.ndarray:
+        """
+        Returns the 4x4 world-to-camera transformation matrix converted to the
+        'target' coordinate system.
+        """
+        return self.extrinsics.to_format(convention)
 
     @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:

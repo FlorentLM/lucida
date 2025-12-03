@@ -196,13 +196,13 @@ class Intrinsics(Versioned, IOMixin):
         arr = xp.asarray(D, dtype=xp_float).flatten() if D is not None else xp.array([0.0], dtype=xp_float)
 
         known_models = {
-            'none': 0,  # no distortion
-            'simple': 4,  # k1, k2, p1, p2
-            'standard': 5,  # k1, k2, p1, p2, k3
-            'rational': 8,  # k1, k2, p1, p2, k3, k4, k5, k6
-            'thinprism': 12,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
-            'tilted': 14,  # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
-            'fisheye': 4,  # k1, k2, k3, k4  (Kannala-Brandt model)
+            'none': 0,          # no distortion
+            'simple': 4,        # k1, k2, p1, p2
+            'standard': 5,      # k1, k2, p1, p2, k3
+            'rational': 8,      # k1, k2, p1, p2, k3, k4, k5, k6
+            'thinprism': 12,    # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
+            'tilted': 14,       # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
+            'fisheye': 4,       # k1, k2, k3, k4  (Kannala-Brandt model)
         }
         req_len = known_models.get(model, 5)
 
@@ -389,6 +389,56 @@ class Intrinsics(Versioned, IOMixin):
     @mutates
     def height(self, value):
         self._image_size = (self._image_size[0], int(value))
+
+    @synchronized
+    def scale(self, scale_factor: float) -> 'Intrinsics':
+        """
+        Returns a new Intrinsics object scaled by the given factor.
+        Useful for example when working with downsampled images.
+        """
+
+        if scale_factor == 1.0:
+            return self.copy()
+
+        # Scale K elements
+        S = xp.diag(xp.array([scale_factor, scale_factor, 1.0], dtype=xp_float))
+        new_K = S @ self.K
+
+        # Scale resolution
+        new_w = int(round(self.width * scale_factor))
+        new_h = int(round(self.height * scale_factor))
+
+        return Intrinsics(
+            K=new_K,
+            D=xp.copy(self.D),  # distortion doesn't change
+            image_size=(new_w, new_h),
+            distortion_model=self.distortion_model,
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
+    def resize(self, new_size: Tuple[int, int]) -> 'Intrinsics':
+        """
+        Returns a new Intrinsics object adapted to a specific resolution (width, height).
+        Calculates the scale factors based on the current and new resolution.
+        """
+
+        target_w, target_h = new_size
+        scale_x = target_w / self.width
+        scale_y = target_h / self.height
+
+        # Note: If scale_x != scale_y, pixels become non-square (or aspect ratio changes)
+        new_K = xp.copy(self.K)
+        new_K = set_at(new_K, (0, slice(None)), new_K[0, :] * scale_x)
+        new_K = set_at(new_K, (1, slice(None)), new_K[1, :] * scale_y)
+
+        return Intrinsics(
+            K=new_K,
+            D=xp.copy(self.D),
+            image_size=(target_w, target_h),
+            distortion_model=self.distortion_model,
+            metadata=self.metadata.copy()
+        )
 
     @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:

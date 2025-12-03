@@ -1,10 +1,11 @@
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Union, cast
 
 import numpy as np
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params._commons import Versioned, IOMixin, ExtrinsicsConvention, synchronized, mutates
+from camera_params._commons import (Versioned, IOMixin, ExtrinsicsConvention, CoordinateSystem, synchronized, mutates,
+                                    coordinate_systems)
 
 from mokap.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points, project
 
@@ -88,6 +89,38 @@ class Extrinsics(Versioned, IOMixin):
             f"rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
             f"{meta_str})"
         )
+
+    @synchronized
+    def __matmul__(self, other: Union['Extrinsics', ArrayLike]) -> Union['Extrinsics', xp.ndarray]:
+        """
+        Implements the @ operator.
+
+        Usage:
+            Composition: T_combined = T_outer @ T_inner
+            Transformation: points_cam = T_w2c @ points_world
+        """
+
+        if isinstance(other, Extrinsics):
+            return Extrinsics(
+                T=self.T @ other.T,
+                convention='w2c',
+                metadata=self.metadata.copy()
+            )
+
+        arr = xp.asarray(other)
+
+
+        if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
+            return Extrinsics(
+                T=self.T @ arr,
+                convention='w2c',
+                metadata=self.metadata.copy()
+            )
+
+        if arr.shape[-1] == 3:
+            return self.world_to_cam(arr)
+
+        return NotImplemented
 
     @property
     @synchronized
@@ -240,6 +273,53 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def inverse(self) -> 'Extrinsics':
         return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
+
+    @classmethod
+    def _convert_coords(cls, T_w2c: ArrayLike, target: CoordinateSystem = 'opengl') -> xp.ndarray:
+        """
+        Converts a world-to-camera matrix from OpenCV coordinate system to a 'target' coordinate system.
+
+        Args:
+            T_w2c: A world-to-camera matrix with OpenCV coordinate system
+            target: 'opencv', 'colmap', 'openGL', 'blender', 'nerf'
+        """
+        T = xp.asarray(T_w2c, dtype=xp_float)
+        mat = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
+        if mat is None:
+            raise ValueError(f"Unknown coordinate system: {target}")
+        return mat @ T
+
+    @synchronized
+    def to_format(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
+        """
+        Returns a copy of the current Transform matrix with the axis flipped/rotated
+        for the target coordinate system.
+
+        Args:
+            target: The convention to convert to ('opencv', 'colmap', 'openGL', 'blender', 'nerf')
+        """
+        return self._convert_coords(self.T, target)
+
+    @classmethod
+    def from_format(cls, T: ArrayLike, source: CoordinateSystem, convention: ExtrinsicsConvention = 'w2c') -> 'Extrinsics':
+        """
+        Creates an Extrinsics object from a matrix in a specific format
+        (e.g. loaded from a NeRF transforms.json)
+
+        Args:
+            T: A world-to-camera matrix with 'source' coordinate system
+            source: The coordinate system of the passed Transform matrix ('opencv', 'colmap', 'openGL', 'blender', 'nerf')
+            convention: Whether input T is 'w2c' (default) or 'c2w'
+                        Note: NeRF/Blender transforms are usually 'c2w'
+        """
+        T_arr = xp.asarray(T, dtype=xp_float)
+        if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
+            T_w2c_source = invert_transform(T_arr)
+        else:
+            T_w2c_source = T_arr
+        # Apply the conversion matrix M on the left
+        T_internal = cls._convert_coords(T_w2c_source, source)
+        return cls(T=T_internal, convention='w2c')
 
     @synchronized
     def to_dict(self) -> dict:
