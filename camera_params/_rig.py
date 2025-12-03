@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
+import warnings
 
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
@@ -31,6 +32,7 @@ class CameraRig(Versioned, IOMixin):
     _T_stack: xp.ndarray = field(init=False, repr=False)
     _D_stack: xp.ndarray = field(init=False, repr=False)
 
+    _enable_F_cache: bool = True
     _F_matrix_cache: xp.ndarray = field(init=False, repr=False)
 
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -219,9 +221,19 @@ class CameraRig(Versioned, IOMixin):
             for c in self._cameras
         ]
 
-        # Compute F matrices:
-        # this calls self.rvec -> _ensure_synced but since versions now match, _ensure_synced does nothing
-        self._recompute_all_F()
+        # Compute F matrices
+
+        # Heuristic: if > 100 cameras, cache becomes > 36MB (float32) or 72MB (float64) and computation is N^2
+        nb_cams = len(self._cameras)
+        if nb_cams > 100:
+            warnings.warn(f'Rig initialised with too many ({nb_cams}) cameras. F-matrix cache is disabled.')
+            self._enable_F_cache = False
+
+        if self._enable_F_cache:
+            # this calls self.rvec -> _ensure_synced but since versions now match, _ensure_synced does nothing
+            self._recompute_all_F()
+        else:
+            self._F_matrix_cache = None
 
     def _clear_caches(self):
         """Note: Caller must hold self._lock (or be in __init__)."""
@@ -420,6 +432,25 @@ class CameraRig(Versioned, IOMixin):
         """
         self._ensure_synced()
         return self._F_matrix_cache
+
+    @property
+    @synchronized
+    def F(self) -> Optional[xp.ndarray]:
+        """
+        Returns cached tensor of Fundamental matrices (N, N, 3, 3),
+        or computes it on demand if cache disabled.
+        """
+        self._ensure_synced()
+
+        if self._enable_F_cache:
+            return self._F_matrix_cache
+
+        # If cache is disabled, users probably shouldn't be asking for the *whole* tensor...
+        warnings.warn("Computing full F-matrix tensor for large rig. This may be slow. It will not be kept in cache.")
+        return fundamental_matrix(
+            K_pair=(self._K_stack[:, None, :, :], self._K_stack[None, :, :, :]),
+            T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
+        )
 
     @property
     @synchronized
@@ -774,7 +805,9 @@ class CameraRig(Versioned, IOMixin):
         defs = data.get('definitions', {}).get('intrinsics', {})
 
         cams = []
-        for c_data in data.get('cameras', []):
+        for c_data_raw in data.get('cameras', []):
+
+            c_data = c_data_raw.copy()
 
             # Check if intrinsics is a reference string
             if isinstance(c_data.get('intrinsics'), str):

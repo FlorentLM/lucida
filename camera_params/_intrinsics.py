@@ -75,14 +75,38 @@ class Intrinsics(Versioned, IOMixin):
 
     @classmethod
     def get_sensor_size(cls, name: str) -> Tuple[float, float]:
-        """Finds sensor size by name using fuzzy matching."""
+        """
+        Finds sensor size by name using fuzzy matching.
+        Raises ValueError if the match is too ambiguous.
+        """
         if name in sensors:
             return sensors[name]
-        matches = difflib.get_close_matches(name, sensors.keys(), n=1, cutoff=0.6)
-        if matches:
-            return sensors[matches[0]]
-        raise ValueError(
-            f"Sensor '{name}' not found. Closest matches: {difflib.get_close_matches(name, sensors.keys(), n=3)}")
+
+        # Calculate similarity scores for all keys
+        candidates = []
+        for key in sensors:
+            ratio = difflib.SequenceMatcher(None, name, key).ratio()
+            if ratio > 0.6:  # Filter out garbage matches
+                candidates.append((ratio, key))
+
+        if not candidates:
+            raise ValueError(f"Sensor '{name}' not found. No similar keys.")
+
+        # Sort by score descending
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        best_score, best_key = candidates[0]
+
+        # Check for ambiguity
+        # if second is within 5% score of the winner it's unsafe to guess
+        if len(candidates) > 1:
+            second_score, second_key = candidates[1]
+            if (best_score - second_score) < 0.05:
+                raise ValueError(
+                    f"Sensor '{name}' is ambiguous. "
+                    f"Could be '{best_key}' (score {best_score:.2f}) or '{second_key}' (score {second_score:.2f})."
+                )
+
+        return sensors[best_key]
 
     @classmethod
     def from_specs(
@@ -311,7 +335,10 @@ class Intrinsics(Versioned, IOMixin):
         val = np.array(value, dtype=np.float64).flatten()
 
         if val.size == 1:
-            new_fx = new_fy = float(val[0])
+            current_f = self.f
+            scale = float(val[0]) / current_f
+            new_fx = self.fx * scale
+            new_fy = self.fy * scale
         elif val.size == 2:
             new_fx = float(val[0])
             new_fy = float(val[1])

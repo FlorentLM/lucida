@@ -17,16 +17,28 @@ def test_sensor_lookup():
     w, h = Intrinsics.get_sensor_size('Full frame')
     assert w == 36.0 and h == 24.0
 
-    # Fuzzy match (e.g., spacing or capitalization differences)
+    # Fuzzy match (clear winner)
+    # 'full frame' is very close to 'Full frame', and far from everything else
     w, h = Intrinsics.get_sensor_size('full frame')
     assert w == 36.0 and h == 24.0
 
-    # Error handling
+    # Error handling: Unknown
     try:
         Intrinsics.get_sensor_size('Nonexistent Sensor 12345')
         assert False, "Should raise ValueError for unknown sensor"
     except ValueError:
         pass
+
+    # Error handling: Ambiguous
+    # '1/2.34"' does not exist in the dict, but is extremely close to
+    # both '1/2.4"' and '1/2.3"' (which do exist).
+    try:
+        Intrinsics.get_sensor_size('1/2.34"')
+        assert False, "Should raise ValueError for ambiguous sensor match"
+    except ValueError as e:
+        assert "ambiguous" in str(e).lower()
+        # Verify the error message contains the confusing candidates
+        assert "1/2.3" in str(e) or "1/2.4" in str(e)
 
     print("✓ test_sensor_lookup passed")
 

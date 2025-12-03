@@ -109,14 +109,16 @@ class Extrinsics(Versioned, IOMixin):
 
         arr = xp.asarray(other)
 
-
+        # Transformation matrix (composition)
         if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
+            # we assume this is a Transform, not 4 points
             return Extrinsics(
                 T=self.T @ arr,
                 convention='w2c',
                 metadata=self.metadata.copy()
             )
 
+        # Points (N, 3)
         if arr.shape[-1] == 3:
             return self.world_to_cam(arr)
 
