@@ -49,13 +49,23 @@ class CameraRig(Versioned, IOMixin):
         else:
             input_cams = list(cameras)
 
-        # Track names seen *so far* during init to prevent internal duplicates in input list
+        final_cams = []
+        seen_ids = set()
         seen_names = set()
 
-        final_cams = []
         for i, cam in enumerate(input_cams):
-            # Mutates cam.name in place if needed
-            self._ensure_unique_name(cam, seen_names, default_idx=i)
+            if id(cam) in seen_ids:
+                warnings.warn(
+                    f"Duplicate camera instance detected at index {i} (name='{cam.name}'). "
+                    "This instance has already been added to the rig and will be ignored.",
+                    UserWarning
+                )
+                continue
+            seen_ids.add(id(cam))
+
+            # Ensure unique name (mutates the object in-place)
+            self._ensure_unique_name(cam, seen_names, default_idx=len(final_cams))
+
             seen_names.add(cam.name)
             final_cams.append(cam)
 
@@ -279,6 +289,15 @@ class CameraRig(Versioned, IOMixin):
         """
         Adds a camera and updates stacks without full rebuild. Renames the camera objects in place.
         """
+
+        # Prevent adding the exact same object twice
+        if any(existing_cam is camera for existing_cam in self._cameras):
+            warnings.warn(
+                f"Camera instance (name='{camera.name}') is already in the rig. "
+                "Ignoring add_camera request.",
+                UserWarning
+            )
+            return
 
         # We pass the current set of names and the current length as the default index
         current_names = set(self._nti.keys())
