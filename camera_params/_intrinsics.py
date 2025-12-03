@@ -5,14 +5,15 @@ from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
 import numpy as np
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params._commons import Versioned, DistortionModel, synchronized, sensors, common_resolutions, mutates
+from camera_params._commons import (Versioned, IOMixin, DistortionModel, synchronized, sensors, common_resolutions,
+                                    mutates)
 
 from mokap.geometry import (invert_transform, transform_points, project, unproject, undistort, distort,
                             normalize_pixel_coordinates)
 
 
 @dataclass
-class Intrinsics(Versioned):
+class Intrinsics(Versioned, IOMixin):
     """
     Intrinsic camera parameters.
 

@@ -4,13 +4,13 @@ from typing import Dict, Any, Optional
 import numpy as np
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params._commons import Versioned, ExtrinsicsConvention, synchronized, mutates
+from camera_params._commons import Versioned, IOMixin, ExtrinsicsConvention, synchronized, mutates
 
 from mokap.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points, project
 
 
 @dataclass
-class Extrinsics(Versioned):
+class Extrinsics(Versioned, IOMixin):
     """
     Extrinsic camera parameters.
     Always stores the world-to-camera (w2c) transformation T internally.

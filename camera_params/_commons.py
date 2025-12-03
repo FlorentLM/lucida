@@ -1,8 +1,10 @@
 import functools
 import threading
 from contextlib import contextmanager
-from typing import Literal, Dict, Tuple
+from pathlib import Path
+from typing import Literal, Dict, Tuple, Union
 import numpy as np
+import rtoml
 
 
 DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']
@@ -48,7 +50,7 @@ sensors: Dict[str, Tuple[float, float]] = {
     '10.82 x 7.52 mm': (10.82, 7.52),
     '1"': (13.2, 8.8),
     '14 x 9.3 mm': (14, 9.3),
-    'Four Thirds': (17.3, 13),
+    'Four thirds': (17.3, 13),
     '18.1 x 13.5 mm': (18.1, 13.5),
     '1.5"': (18.7, 14),
     '20.7 x 13.8 mm': (20.7, 13.8),
@@ -93,7 +95,7 @@ sensors: Dict[str, Tuple[float, float]] = {
     'APS-C (Canon)': (22.30, 14.90),
     'Full frame': (36.00, 24.00),
     '35 mm': (36.00, 24.00),
-    'Medium Format': (44.00, 33.00),
+    'Medium format': (44.00, 33.00),
 }
 
 
@@ -165,3 +167,159 @@ def synchronized(func):
             return func(self, *args, **kwargs)
 
     return wrapper
+
+
+class IOMixin:
+    """Adds toml save/load capabilities to camera objects."""
+
+    def save(self, path: Union[Path, str], precision: int = 6):
+        """
+        Saves the object to a TOML file.
+
+        Args:
+            path: Output file path
+            precision: Number of decimal places for floating point values
+        """
+        data = self.to_dict()
+
+        # Wrap structure based on class type
+        if self.__class__.__name__ == 'CameraRig':
+            # Rig already returns {'cameras': [...], 'metadata': ...}
+            # Just map 'cameras' to TOML array of tables
+            pass
+        if self.__class__.__name__ == 'CameraModel':
+            data = {'camera': data}
+        elif self.__class__.__name__ == 'Intrinsics':
+            data = {'intrinsics': data}
+
+        clean_data = self._sanitize_for_toml(data, precision)
+        toml_str = self._dump_formatted_toml(clean_data)
+
+        Path(path).write_text(toml_str, encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Union[Path, str], camera_name: str = None):
+
+        data = rtoml.loads(Path(path).read_text(encoding="utf-8"))
+
+        # Loading a Rig
+        if cls.__name__ == 'CameraRig':
+            if 'cameras' not in data:
+                raise ValueError("File does not contain a 'cameras' array.")
+            return cls.from_dict(data)
+
+        # Loading a specific CameraModel
+        if cls.__name__ == 'CameraModel':
+
+            # Case: Single camera file
+            if 'camera' in data:
+                return cls.from_dict(data['camera'])
+
+            # Case: Rig file, find by name
+            if 'cameras' in data:
+                if camera_name is None:
+                    # If only one camera exists return it, otherwise error
+                    if len(data['cameras']) == 1:
+                        return cls.from_dict(data['cameras'][0])
+                    raise ValueError("File contains multiple cameras. Specify 'camera_name'.")
+
+                match = next((c for c in data['cameras'] if c.get('name') == camera_name), None)
+                if match:
+                    return cls.from_dict(match)
+                raise KeyError(f"Camera '{camera_name}' not found in file.")
+
+        # Loading Intrinsics independently
+        if cls.__name__ == 'Intrinsics':
+            # Case: Direct file
+            if 'intrinsics' in data:
+                return cls.from_dict(data['intrinsics'])
+
+            # Case: Inside a 'camera' block
+            if 'camera' in data and 'intrinsics' in data['camera']:
+                return cls.from_dict(data['camera']['intrinsics'])
+
+            # Case: Deep inside a rig
+            if 'cameras' in data:
+                if camera_name is None and len(data['cameras']) > 1:
+                    raise ValueError("Specify 'camera_name' to load intrinsics from a rig file.")
+
+                target = data['cameras'][0]
+                if camera_name:
+                    target = next((c for c in data['cameras'] if c.get('name') == camera_name), None)
+                    if not target: raise KeyError(f"Camera '{camera_name}' not found.")
+
+                return cls.from_dict(target['intrinsics'])
+
+        raise ValueError(f"Could not parse {cls.__name__} from {path}")
+
+    @staticmethod
+    def _dump_formatted_toml(data: dict) -> str:
+        """
+        Dumps dict to TOML and pretty-prints matrices (2D arrays)
+        to be multi-line and vertically aligned.
+        """
+
+        # Get compact TOML (everything is one-line arrays)
+        raw_toml = rtoml.dumps(data)
+
+        lines = []
+
+        for line in raw_toml.splitlines():
+            # Find lines that look like: key = [[...]]
+            # (skip lines that are just vectors ([...]) like 'D' or 'image_size')
+            if " = [[" in line and "]]" in line:
+                try:
+                    key_part, val_part = line.split(" = ", 1)
+
+                    # Calculate indent so the matrix starts aligned under the first row
+                    # Example: "K = " is 4 chars. Indent should be 4 spaces.
+                    indent = " " * (len(key_part) + 3)  # 3 spaces for " = "
+
+                    # Replace '], [' with '],\n<indent>['
+                    # This turns: K = [[1, 0, 0], [0, 1, 0]]
+                    # Into:       K = [[1, 0, 0],
+                    #                  [0, 1, 0]]
+                    formatted_val = val_part.replace("], [", f"],\n{indent} [")
+
+                    lines.append(f"{key_part} = {formatted_val}")
+                except ValueError:
+                    # Fallback if split fails unexpectedly
+                    lines.append(line)
+            else:
+                lines.append(line)
+
+        return "\n".join(lines)
+
+    @staticmethod
+    def _sanitize_for_toml(data, precision=6):
+        """
+        Recursively converts numpy types to python types.
+        Rounds floats to avoid 16-decimal pollution.
+        """
+
+        if isinstance(data, dict):
+            return {k: IOMixin._sanitize_for_toml(v, precision) for k, v in data.items()}
+
+        elif isinstance(data, list):
+            return [IOMixin._sanitize_for_toml(v, precision) for v in data]
+
+        elif isinstance(data, (np.ndarray, np.generic)):
+            if np.issubdtype(data.dtype, np.floating):
+
+                # Convert to float and round
+                data_rounded = np.round(data, precision)
+
+                # if scalar
+                if data_rounded.ndim == 0:
+                    return float(data_rounded)
+                return data_rounded.tolist()
+
+            elif np.issubdtype(data.dtype, np.integer):
+                if data.ndim == 0:
+                    return int(data)
+                return data.tolist()
+
+        elif isinstance(data, float):
+            return round(data, precision)
+
+        return data

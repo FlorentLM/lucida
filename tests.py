@@ -1,9 +1,12 @@
+from pathlib import Path
 import numpy as np
 from mokap.geometry.backend import xp
 from camera_params import Intrinsics, Extrinsics, CameraModel, CameraRig
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import tempfile
+import os
+
 
 ## Tests
 
@@ -56,6 +59,8 @@ assert np.all(np.abs(origin.pos - [0.0, 0.0, 0.0]) < 0.05)  # 0.05 mm tol
 assert np.all(np.degrees(np.abs(origin.rvec - [0.0, 0.0, 0.0])) < 0.05)  # 0.05 degrees tol
 
 rig = CameraRig([avocado, coconut, strawberry, banana, blueberry])
+
+rig.save('example.toml')
 
 # Check sync functionality
 for cam in rig:
@@ -505,6 +510,193 @@ def test_no_unnecessary_P_recomputation():
     print("✓ test_no_unnecessary_P_recomputation passed")
 
 
+## IO Tests
+
+def test_io_intrinsics_simple():
+    """Test saving and loading a standalone Intrinsics object."""
+
+    intr = Intrinsics.from_specs(
+        image_size=(1920, 1080),
+        focal=50.0,
+        pixel_pitch=3.45,
+        metadata={'sensor': 'IMX219'}
+    )
+
+    with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        intr.save(tmp_path)
+
+        # Load back
+        loaded = Intrinsics.load(tmp_path)
+
+        assert xp.allclose(intr.K, loaded.K), "Intrinsics K mismatch after IO"
+        assert intr.width == loaded.width, "Width mismatch"
+        assert intr.height == loaded.height, "Height mismatch"
+        assert loaded.metadata['sensor'] == 'IMX219', "Metadata mismatch"
+
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    print("✓ test_io_intrinsics_simple passed")
+
+
+def test_io_cameramodel_nested():
+    """Test saving a CameraModel (which nests intrinsics/extrinsics)."""
+
+    intr = Intrinsics.from_specs(image_size=(640, 480), sensor='Full frame', focal=35.0)
+    extr = Extrinsics(rvec=[0.1, 0.2, 0.3], tvec=[10, 20, 30])
+    cam = CameraModel(intr, extr, name="io_test_cam", metadata={"type": "thermal"})
+
+    with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        cam.save(tmp_path)
+
+        loaded = CameraModel.load(tmp_path)
+
+        assert loaded.name == "io_test_cam"
+        assert xp.allclose(loaded.tvec, [10, 20, 30])
+        assert xp.allclose(loaded.rvec, [0.1, 0.2, 0.3])
+        assert loaded.width == 640
+        assert loaded.metadata['type'] == 'thermal'
+
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    print("✓ test_io_cameramodel_nested passed")
+
+
+def test_io_rig_full():
+    """Test saving and loading a full CameraRig."""
+
+    c1 = CameraModel(
+        Intrinsics.from_specs((100, 100), 10, sensor='Full frame'),
+        Extrinsics(tvec=[0, 0, 0]),
+        name="left"
+    )
+    c2 = CameraModel(
+        Intrinsics.from_specs((100, 100), 10, sensor='Full frame'),
+        Extrinsics(tvec=[10, 0, 0]),
+        name="right"
+    )
+
+    rig = CameraRig([c1, c2], metadata={"baseline": 10.0})
+
+    with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        rig.save(tmp_path)
+
+        loaded_rig = CameraRig.load(tmp_path)
+
+        assert len(loaded_rig) == 2
+        assert loaded_rig['left'].name == 'left'
+        assert loaded_rig['right'].name == 'right'
+        assert xp.allclose(loaded_rig['right'].tvec, [10, 0, 0])
+        assert loaded_rig.metadata['baseline'] == 10.0
+
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    print("✓ test_io_rig_full passed")
+
+
+def test_io_rig_profiles():
+    """Test loading a Rig that uses 'definitions' and string references (The Profile Pattern)."""
+
+    # Manually create a TOML file with profiles
+    toml_content = """
+    [definitions.intrinsics.standard_lens]
+    model = "standard"
+    image_size = [1000, 1000]
+    K = [[500.0, 0.0, 500.0], [0.0, 500.0, 500.0], [0.0, 0.0, 1.0]]
+    D = [0.0, 0.0, 0.0, 0.0, 0.0]
+    metadata = { sensor = "profile_sensor" }
+
+    [[cameras]]
+    name = "cam_A"
+    intrinsics = "standard_lens"
+    [cameras.extrinsics]
+    tvec = [0.0, 0.0, 0.0]
+    rvec = [0.0, 0.0, 0.0]
+
+    [[cameras]]
+    name = "cam_B"
+    intrinsics = "standard_lens"
+    [cameras.extrinsics]
+    tvec = [100.0, 0.0, 0.0]
+    rvec = [0.0, 0.0, 0.0]
+    """
+
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.toml', delete=False) as tmp:
+        tmp.write(toml_content)
+        tmp_path = Path(tmp.name)
+
+    try:
+        loaded_rig = CameraRig.load(tmp_path)
+
+        # Check if intrinsics were correctly expanded
+        assert loaded_rig['cam_A'].fx == 500.0
+        assert loaded_rig['cam_B'].fx == 500.0
+        assert loaded_rig['cam_A'].width == 1000
+
+        # Check if they are distinct objects (deep copied)
+        loaded_rig['cam_A'].fx = 600.0
+        assert loaded_rig['cam_B'].fx == 500.0, "Profiles should be copied, not shared by reference after load"
+
+        # Check metadata
+        assert loaded_rig['cam_B'].intrinsics.metadata['sensor'] == "profile_sensor"
+
+    finally:
+        if tmp_path.is_file():
+            os.remove(tmp_path)
+
+    print("✓ test_io_rig_profiles passed")
+
+
+def test_io_partial_loading():
+    """Test loading just one component from a full Rig file."""
+
+    c1 = CameraModel(Intrinsics.from_specs((100, 100), 10, sensor='Full frame'), Extrinsics(tvec=[0, 0, 0]), name="cam_1")
+    c2 = CameraModel(Intrinsics.from_specs((200, 200), 20, sensor='Full frame'), Extrinsics(tvec=[1, 0, 0]), name="cam_2")
+    rig = CameraRig([c1, c2])
+
+    with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        rig.save(tmp_path)
+
+        # Try loading just 'cam_2' as a CameraModel
+        cam_2 = CameraModel.load(tmp_path, camera_name="cam_2")
+        assert cam_2.name == "cam_2"
+        assert cam_2.width == 200
+
+        # Try loading just intrinsics of 'cam_2'
+        intr_2 = Intrinsics.load(tmp_path, camera_name="cam_2")
+        assert np.allclose(intr_2.fx, c2.fx)
+
+        # Error handling
+        try:
+            CameraModel.load(tmp_path, camera_name="non_existent")
+            assert False, "Should have raised KeyError"
+        except KeyError:
+            pass
+
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+    print("✓ test_io_partial_loading passed")
+
+
 if __name__ == '__main__':
     print("\nRunning thread safety tests...\n")
 
@@ -526,3 +718,12 @@ if __name__ == '__main__':
     test_no_unnecessary_P_recomputation()
 
     print("\n✓ All granular version tracking tests passed!")
+
+    print("\nRunning IO tests...\n")
+    test_io_intrinsics_simple()
+    test_io_cameramodel_nested()
+    test_io_rig_full()
+    test_io_rig_profiles()
+    test_io_partial_loading()
+
+    print("\n✓ All IO tests passed!")

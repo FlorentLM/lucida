@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
 from mokap.geometry.backend import xp, ArrayLike
 
-from camera_params._commons import Versioned, synchronized
+from camera_params._commons import Versioned, IOMixin, synchronized
 from camera_params import Intrinsics, Extrinsics
 
 from mokap.geometry import (
@@ -13,7 +13,7 @@ from mokap.geometry import (
 
 
 @dataclass
-class CameraModel(Versioned):
+class CameraModel(Versioned, IOMixin):
     """
     Represents a fully defined camera.
     Provides convenience methods for projection, back-projection and many things related.

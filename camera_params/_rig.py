@@ -3,7 +3,7 @@ from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params._commons import Versioned, synchronized, mutates
+from camera_params._commons import Versioned, IOMixin, synchronized, mutates
 from camera_params._model import CameraModel
 
 from mokap.geometry import (
@@ -15,7 +15,7 @@ from mokap.geometry import (
 
 
 @dataclass
-class CameraRig(Versioned):
+class CameraRig(Versioned, IOMixin):
     """
     A collection of CameraModel objects.
     Automatically synchronizes internal stacked arrays when cameras are modified.
@@ -769,7 +769,30 @@ class CameraRig(Versioned):
 
     @classmethod
     def from_dict(cls, data: dict) -> 'CameraRig':
-        cams = [CameraModel.from_dict(c) for c in data.get('cameras', [])]
+
+        # Extract definitions if they exist
+        defs = data.get('definitions', {}).get('intrinsics', {})
+
+        cams = []
+        for c_data in data.get('cameras', []):
+
+            # Check if intrinsics is a reference string
+            if isinstance(c_data.get('intrinsics'), str):
+                ref_key = c_data['intrinsics']
+
+                if ref_key not in defs:
+                    raise KeyError(f"Intrinsics profile '{ref_key}' not found in [definitions]")
+
+                # Copy the profile data into the camera dict
+                c_data['intrinsics'] = defs[ref_key].copy()
+
+                # Store the profile name in metadata to preserve it when saving later
+                if 'metadata' not in c_data['intrinsics']:
+                    c_data['intrinsics']['metadata'] = {}
+                c_data['intrinsics']['metadata']['profile_name'] = ref_key
+
+            cams.append(CameraModel.from_dict(c_data))
+
         return cls(
             cameras=cams,
             metadata=data.get('metadata', {})
