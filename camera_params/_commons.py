@@ -12,7 +12,7 @@ DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism',
 
 ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
 
-CoordinateSystem = Literal['opencv', 'colmap', 'openGL', 'blender', 'nerf']
+CoordinateSystem = Literal['opencv', 'colmap', 'opengl', 'blender', 'nerf']
 
 
 common_resolutions: np.ndarray = np.array([
@@ -339,7 +339,7 @@ coordinate_systems: Dict[CoordinateSystem, xp.ndarray] = {
 
     # OpenGL / Blender / NeRF: X-Right, Y-Up, Z-Back
     # (= rotation of 180 deg around X-axis)
-  **dict.fromkeys(['openGL', 'blender', 'nerf'],
+  **dict.fromkeys(['opengl', 'blender', 'nerf'],
                   xp.array([
                       [1, 0, 0, 0],
                       [0, -1, 0, 0],

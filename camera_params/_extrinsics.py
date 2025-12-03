@@ -281,7 +281,7 @@ class Extrinsics(Versioned, IOMixin):
 
         Args:
             T_w2c: A world-to-camera matrix with OpenCV coordinate system
-            target: 'opencv', 'colmap', 'openGL', 'blender', 'nerf'
+            target: 'opencv', 'colmap', 'opengl', 'blender', 'nerf'
         """
         T = xp.asarray(T_w2c, dtype=xp_float)
         mat = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
@@ -296,7 +296,7 @@ class Extrinsics(Versioned, IOMixin):
         for the target coordinate system.
 
         Args:
-            target: The convention to convert to ('opencv', 'colmap', 'openGL', 'blender', 'nerf')
+            target: The convention to convert to ('opencv', 'colmap', 'opengl', 'blender', 'nerf')
         """
         return self._convert_coords(self.T, target)
 
@@ -308,7 +308,7 @@ class Extrinsics(Versioned, IOMixin):
 
         Args:
             T: A world-to-camera matrix with 'source' coordinate system
-            source: The coordinate system of the passed Transform matrix ('opencv', 'colmap', 'openGL', 'blender', 'nerf')
+            source: The coordinate system of the passed Transform matrix ('opencv', 'colmap', 'opengl', 'blender', 'nerf')
             convention: Whether input T is 'w2c' (default) or 'c2w'
                         Note: NeRF/Blender transforms are usually 'c2w'
         """
