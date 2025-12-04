@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 import warnings
+from collections import Counter
 
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
@@ -354,6 +355,59 @@ class CameraRig(Versioned, IOMixin):
         if self._F_matrix_cache is not None:
             temp = _del(self._F_matrix_cache, axis=0)
             self._F_matrix_cache = _del(temp, axis=1)
+
+    @mutates
+    def uniformize_intrinsics(self, method: str = 'median') -> None:
+        """
+        Forces all cameras in the rig to share the same intrinsic parameters.
+        Computes the aggregate (mean or median) of K and D across all cameras
+        and applies this result to every camera.
+
+        Args:
+            method: 'median' (default) or 'mean'
+        """
+        if not self._cameras:
+            return
+
+        # Ensure models are compatible
+        models = [c.intrinsics.distortion_model for c in self._cameras]
+        if len(set(models)) > 1:
+            raise ValueError(
+                f"Cannot uniformize intrinsics: Cameras have mixed distortion models: {set(models)}. "
+                "Ensure all cameras use the same model (e.g. 'standard') before uniformizing."
+            )
+
+        all_K = self._K_stack  # (N, 3, 3)
+        all_D = self._D_stack  # (N, D_len)
+
+        if method == 'median':
+            new_K = xp.median(all_K, axis=0)
+            new_D = xp.median(all_D, axis=0)
+        elif method == 'mean':
+            new_K = xp.mean(all_K, axis=0)
+            new_D = xp.mean(all_D, axis=0)
+        else:
+            raise ValueError(f"Unknown method '{method}'. Use 'mean' or 'median'.")
+
+        # Resolution: most frequent resolution
+        resolutions = [c.intrinsics.image_size for c in self._cameras]
+        res_counts = Counter(resolutions)
+        target_res = res_counts.most_common(1)[0][0]
+
+        for i, cam in enumerate(self._cameras):
+            # Uniformize implies identical hardware obviously. If resolution mismatch then f will be wrong. Warn.
+            if cam.intrinsics.image_size != target_res:
+                warnings.warn(
+                    f"Camera '{cam.name}' resolution {cam.intrinsics.image_size} differs from "
+                    f"target {target_res}. Focal length (pixels) might be invalid after uniformization."
+                )
+
+            cam.intrinsics.K = new_K
+            cam.intrinsics.D = new_D
+            cam.intrinsics.image_size = target_res
+
+        # force sync immediately
+        self._ensure_synced()
 
     def _resolve_idx(self, key: Union[int, str]) -> int:
         """Note: Caller must hold self._lock."""
