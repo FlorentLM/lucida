@@ -309,11 +309,17 @@ class Intrinsics(Versioned, IOMixin):
     @distortion_model.setter
     @mutates
     def distortion_model(self, value: DistortionModel):
-        self._model = cast(DistortionModel, value.lower())
-        if hasattr(self, '_D'):
-            # re-conform D if necessary
-            self._D = self._conform_dist_coeffs(self._model, self._D)
-            self._D_version += 1
+        new_model = cast(DistortionModel, value.lower())
+
+        if new_model != self._model:
+            self._model = new_model
+            if hasattr(self, '_D'):
+                # re-conform the coefficients
+                self._D = self._conform_dist_coeffs(self._model, self._D)
+                self._D_version += 1
+
+                # Invalidate the covariance: previous stats no longer apply to new parameter set
+                self.covariance = None
 
     @property
     @synchronized
