@@ -930,8 +930,8 @@ class CameraRig(Versioned, IOMixin):
 
             return compute_bounds(
                 points3d=points3d,
-                all_errors=errors_dict['mre_per_point'],
-                error_threshold_px=error_threshold,
+                errors=errors_dict['mre_per_point'],
+                error_threshold=error_threshold,
                 method='iqr'
             )
 
