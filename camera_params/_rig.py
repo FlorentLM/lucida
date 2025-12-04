@@ -12,7 +12,7 @@ from mokap.geometry import (
     rotation_vector, invert_transform, unproject, undistort, distort,
     pixels_to_rays, transform_vectors, projection_matrix, fundamental_matrix,
     project_to_cameras, project_to_cameras_multi, triangulate, project_object_to_cameras,
-    reprojection_errors, intersect_rays
+    reprojection_errors, intersect_rays, compute_bounds, align_rigid
 )
 
 
@@ -869,6 +869,184 @@ class CameraRig(Versioned, IOMixin):
             D=self._D_stack,
             distortion_model=model
         )
+
+    @synchronized
+    def scene_bounds(
+            self,
+            points2d: Optional[ArrayLike] = None,
+            weights: Optional[ArrayLike] = None,
+            distortion_model: Optional[str] = None,
+            error_threshold: float = 2.0,
+            frustum_overlap_threshold: float = 0.75,
+            frustum_depth_range: Optional[Tuple[float, float]] = None
+    ) -> Dict[str, Tuple[float, float]]:
+        """
+        Estimates the bounding box of the working volume.
+
+        Two modes:
+            - If 'points2d' observations are provided, triangulates 3D points and computes
+            bounds based on valid observations. Precise, but requires sparse data.
+
+            - If no observations are provided, projects uses the volume where the frustums overlap.
+           Useful for initializing volumes (NeRF/Voxel) without sparse features.
+
+        Args:
+            points2d: Optional observations (C, N, 2): if not provided, the frustum intersection is used
+            weights: Optional weights for triangulation
+            distortion_model: Distortion model string
+            error_threshold: Max error for triangulation filtering (in pixels)
+            frustum_overlap_threshold: (0.0 to 1.0). When using frustum intersection, a point must be
+                                       seen by this fraction of cameras to be included.
+            frustum_depth_range: (min, max) depth. If None, estimated automatically from camera convergence.
+
+        Returns:
+            Dict with 'x', 'y', 'z' tuples (min, max)
+        """
+
+        # Reprojection error mode
+        if points2d is not None:
+            points3d = self.triangulate(
+                points2d=points2d,
+                weights=weights,
+                distortion_model=distortion_model
+            )
+
+            # Compute errors for filtering
+            errors_dict = self.reprojection_errors(
+                points2d_observed=points2d,
+                points3d=points3d,
+                distortion_model=distortion_model,
+                per_point=True
+            )
+
+            return compute_bounds(
+                points3d=points3d,
+                all_errors=errors_dict['mre_per_point'],
+                error_threshold_px=error_threshold,
+                method='iqr'
+            )
+
+        # Frustum intersection mode
+        else:
+            if frustum_depth_range is not None:
+                z_min, z_max = frustum_depth_range
+            else:
+                # Estimate scene center by intersecting optical axes
+                centers_2d = xp.stack([c.intrinsics.c for c in self._cameras])  # (C, 2)
+                scene_center = self.intersect_rays(centers_2d)  # (3,)
+
+                # Measure avg distance from cameras to this center
+                dists = xp.linalg.norm(self.centers - scene_center, axis=1)
+                avg_dist = xp.median(dists)
+
+                if avg_dist < 1e-3:
+                    # Cameras might be inside the object or completely divergent
+                    # Fallback to arbitrary scaling if convergence fails
+                    avg_dist = 10.0
+
+                z_min = avg_dist * 0.2
+                z_max = avg_dist * 2.0
+
+            # Cast rays from the 4 corners of every camera at various depths
+            # and verify which ones lie inside the frustums of other cameras.
+
+            candidate_points = []
+            depth_steps = xp.linspace(z_min, z_max, num=5)
+
+            for cam in self._cameras:
+                w, h = cam.width, cam.height
+                cam_points = xp.array([
+                    [0, 0], [w, 0], [w, h], [0, h],  # the 4 corners
+                    [w / 2, h / 2]  # also the center
+                ], dtype=xp_float)
+
+                # Unproject to 3D rays (origins, directions)
+                _, rays_d = cam.raycast(cam_points)  # (5, 3)
+                ray_o = cam.extrinsics.center  # (3,)
+
+                # Create 3D points along rays
+                # (5, 1, 3) + (5, 3) * (1, D, 1) -> (5, D, 3)
+                pts_along_rays = ray_o + rays_d[:, None, :] * depth_steps[None, :, None]
+                candidate_points.append(pts_along_rays.reshape(-1, 3))
+
+            all_candidates = xp.concatenate(candidate_points, axis=0) # shape (total_candidates, 3)
+
+            # Filter: which points are visible by X% of cameras?
+            _, valid_mask = self.project(all_candidates, distortion_model=distortion_model)
+            visibility_counts = xp.sum(valid_mask.astype(xp.float32), axis=0)  # (n_candidates,)
+
+            # Apply threshold
+            required_counts = len(self) * frustum_overlap_threshold
+            required_counts = max(required_counts, 2.0)  # ensure at least 2 cameras if threshold yields 0 or 1
+
+            survivors = all_candidates[visibility_counts >= required_counts]
+
+            if survivors.shape[0] == 0:
+                # Fallback: returning bounds of all candidates limited by z_range
+                survivors = all_candidates
+
+            # Compute bounds
+            mins = xp.min(survivors, axis=0)
+            maxs = xp.max(survivors, axis=0)
+
+            return {
+                'x': (float(mins[0]), float(maxs[0])),
+                'y': (float(mins[1]), float(maxs[1])),
+                'z': (float(mins[2]), float(maxs[2]))
+            }
+
+    @synchronized
+    def rig_bounds(
+            self,
+            scene_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
+            padding: float = 0.0,
+            **kwargs
+    ) -> Dict[str, Tuple[float, float]]:
+        """
+        Computes the bounding box encompassing the cameras and the scene.
+
+        If 'scene_bounds' is not passed, it generates it internally,
+        then expands that box to include the camera centers.
+
+        Args:
+            padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
+            **kwargs: Arguments passed directly to `scene_bounds()` method
+
+        Returns:
+            Dict with 'x', 'y', 'z' tuples (min, max).
+        """
+
+        sb = scene_bounds if scene_bounds is not None else self.scene_bounds(**kwargs)
+
+        scene_min = xp.array([sb['x'][0], sb['y'][0], sb['z'][0]], dtype=xp_float)
+        scene_max = xp.array([sb['x'][1], sb['y'][1], sb['z'][1]], dtype=xp_float)
+
+        cam_centers = self.centers  # (C, 3)
+
+        # Combine scene extents and camera centres
+        points_to_bound = xp.concatenate([
+            cam_centers,
+            scene_min[None, :],
+            scene_max[None, :]
+        ], axis=0)
+
+        g_min = xp.min(points_to_bound, axis=0)
+        g_max = xp.max(points_to_bound, axis=0)
+
+        # Apply padding
+        if padding > 0:
+            # Avoid zero-span issues (single point)
+            span = g_max - g_min
+            span = xp.where(span < 1e-6, 1.0, span)
+
+            g_min -= span * padding
+            g_max += span * padding
+
+        return {
+            'x': (float(g_min[0]), float(g_max[0])),
+            'y': (float(g_min[1]), float(g_max[1])),
+            'z': (float(g_min[2]), float(g_max[2]))
+        }
 
     @synchronized
     def to_dict(self) -> dict:
