@@ -739,11 +739,12 @@ class CameraRig(Versioned, IOMixin):
                      and weighted error calculation.
             visibility_mask: Optional mask (C, N)
             distortion_model: Override distortion model (default: 'standard')
-            per_view: If True, include per-view errors in output
-            per_point: If True, include per-point errors in output
+            per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
+            per_point: If True, include per-point Mean Reprojection Error in output
 
         Returns:
-            Dictionary with 'rms', 'mre', 'opencv_rms', and optionally 'mre_per_point'
+            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
+            and optional per-point ('mre_per_point') and per-view ('rms_per_view', 'mre_per_view') errors.
         """
         self._ensure_synced()
 
