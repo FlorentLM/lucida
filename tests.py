@@ -102,6 +102,8 @@ def test_basic_rig_mechanics():
     # Rig sync
     rig = CameraRig([avocado, coconut, strawberry, banana, blueberry])
 
+    rig.save('example.toml')
+
     # Save test using tempfile
     with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
         tmp_path = tmp.name

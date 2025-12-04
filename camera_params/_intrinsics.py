@@ -98,10 +98,10 @@ class Intrinsics(Versioned, IOMixin):
         best_score, best_key = candidates[0]
 
         # Check for ambiguity
-        # if second is within 5% score of the winner it's unsafe to guess
+        # if second is within 10% score of the winner it's unsafe to guess
         if len(candidates) > 1:
             second_score, second_key = candidates[1]
-            if (best_score - second_score) < 0.05:
+            if (best_score - second_score) < 0.10:
                 raise ValueError(
                     f"Sensor '{name}' is ambiguous. "
                     f"Could be '{best_key}' (score {best_score:.2f}) or '{second_key}' (score {second_score:.2f})."
