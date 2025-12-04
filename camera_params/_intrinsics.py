@@ -25,9 +25,10 @@ class Intrinsics(Versioned, IOMixin):
         D: Distortion coefficients vector (length depends on Distortion model)
         image_size: Optional image dimensions (width, height) in pixels, inferred if not passed
         distortion_model: Distortion model, defaults to 'standard'
-        covariance:
-        stats:
-        metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
+        covariance: Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]. Size depends on distortion_model.
+        stats: Optional dictionary of pose intrinsics estimation stats
+        metadata: Optional dictionary for extra info. Exemple: sensor name, sensor size, lens model,
+                calibration object used, calibration date, calibration method
     """
 
     _K: xp.ndarray = field(init=False, repr=False)

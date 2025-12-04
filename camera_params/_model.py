@@ -22,7 +22,8 @@ class CameraModel(Versioned, IOMixin):
         intrinsics: Camera intrinsics object
         extrinsics: Camera extrinsics object
         name: Identifier for the camera
-        metadata: Optional dictionary for extra info
+        metadata: Optional dictionary for extra info. Exemple: camera model, serial number,
+                  assigned color for plots, etc.
     """
 
     _intrinsics: Intrinsics = field(init=False, repr=False)

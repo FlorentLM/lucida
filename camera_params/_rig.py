@@ -21,6 +21,11 @@ class CameraRig(Versioned, IOMixin):
     """
     A collection of CameraModel objects.
     Automatically synchronizes internal stacked arrays when cameras are modified.
+
+    Attributes:
+        cameras: One or more CameraModel objects.
+        metadata: Optional dictionary for extra info. Exemple: rig name, etc.
+
     """
 
     _cameras: Tuple[CameraModel, ...] = field(init=False, repr=False)

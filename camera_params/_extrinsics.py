@@ -24,9 +24,9 @@ class Extrinsics(Versioned, IOMixin):
         convention: Convention *of the input data* used during initialisation.
                     This is not stored. Extrinsics class always stores world-to-camera convention.
                     Default: assumes inputs to be world-to-camera as well.
-        covariance: 6x6 covariance matrix (Lie algebra se3)
-        stats: Dictionary of pose estimation stats (e.g. 'pnp_error', 'inliers')
-        metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
+        covariance: Optional 6x6 covariance matrix (Lie algebra se3)
+        stats: Optional dictionary of pose estimation stats (e.g. 'pnp_error', 'inliers')
+        metadata: Optional dictionary for extra info. Exemple: world origin, units, etc.
     """
 
     _T: xp.ndarray = field(init=False, repr=False)
