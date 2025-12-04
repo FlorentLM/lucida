@@ -183,8 +183,17 @@ class Intrinsics(Versioned, IOMixin):
 
         if metadata is None:
             metadata = {}
-        if isinstance(sensor, str) and 'sensor_name' not in metadata:
-            metadata['sensor_name'] = sensor
+
+        # Metadata injection
+
+        if pixel_pitch is not None:
+            metadata.setdefault('pixel_pitch', float(pixel_pitch))
+
+        if isinstance(sensor, str):
+            metadata.setdefault('sensor_name', sensor)
+
+        # Always save the physical dimensions (calculated or passed)
+        metadata.setdefault('sensor_size', sensor_mm.tolist())
 
         return cls(
             K=K,

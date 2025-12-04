@@ -366,6 +366,14 @@ class IOMixin:
                 lines.append(f"{line} # [width, height]")
                 continue
 
+            if key == 'sensor_size':
+                lines.append(f"{line} # in mm")
+                continue
+
+            if key == 'pixel_pitch':
+                lines.append(f"{line} # in μm")
+                continue
+
             if key in ('rvec', 'tvec'):
                 lines.append(f"{line} # w2c")
                 continue
