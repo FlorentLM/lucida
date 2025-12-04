@@ -366,6 +366,14 @@ class IOMixin:
                 lines.append(f"{line} # [width, height]")
                 continue
 
+            if key in ('rvec', 'tvec'):
+                lines.append(f"{line} # w2c")
+                continue
+
+            if key == 'center':
+                lines.append(f"{line} # c2w")
+                continue
+
             lines.append(line)
 
         return "\n".join(lines)
