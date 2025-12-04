@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, Union, cast
+from typing import Dict, Any, Optional, Union, cast, Tuple
 
 import numpy as np
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
@@ -24,10 +24,19 @@ class Extrinsics(Versioned, IOMixin):
         convention: Convention *of the input data* used during initialisation.
                     This is not stored. Extrinsics class always stores world-to-camera convention.
                     Default: assumes inputs to be world-to-camera as well.
+        covariance: 6x6 covariance matrix (Lie algebra se3)
+        stats: Dictionary of pose estimation stats (e.g. 'pnp_error', 'inliers')
         metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
     """
 
     _T: xp.ndarray = field(init=False, repr=False)
+
+    # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz]
+    covariance: Optional[xp.ndarray] = None
+
+    # Stats on how this pose was computed (e.g. PnP reprojection error)
+    stats: Dict[str, float] = field(default_factory=dict)
+
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -39,8 +48,13 @@ class Extrinsics(Versioned, IOMixin):
             rvec: Optional[ArrayLike] = None,
             tvec: Optional[ArrayLike] = None,
             convention: ExtrinsicsConvention = 'w2c',
+            covariance: Optional[ArrayLike] = None,
+            stats: Optional[Dict[str, float]] = None,
             metadata: Optional[Dict[str, Any]] = None
     ):
+        self.stats = stats if stats is not None else {}
+        self.covariance = xp.asarray(covariance) if covariance is not None else None
+
         self.metadata = metadata if metadata is not None else {}
 
         r_input = r if r is not None else rvec
@@ -248,6 +262,41 @@ class Extrinsics(Versioned, IOMixin):
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self.R = rotation_matrix(arr.T)
 
+    @property
+    @synchronized
+    def rms(self) -> Optional[float]:
+        """Convenience accessor for the Euclidean RMS error (e.g. from PnP), in pixels."""
+        return self.stats.get('rms')
+
+    @rms.setter
+    @mutates
+    def rms(self, value: float):
+        self.stats['rms'] = value
+
+    @property
+    @synchronized
+    def std_err(self) -> Optional[Tuple[xp.ndarray, xp.ndarray]]:
+        """
+        Uncertainty of the pose parameters (standard deviations).
+
+        Assumes the 6x6 covariance matrix is ordered as:
+        [rot_x, rot_y, rot_z, trans_x, trans_y, trans_z]
+
+        Returns:
+            std_rot: Array of 3 floats (radians) [sigma_rx, sigma_ry, sigma_rz]
+            std_trans: Array of 3 floats (scene units) [sigma_tx, sigma_ty, sigma_tz]
+        """
+        if self.covariance is None:
+            return None
+
+        diag = xp.diag(self.covariance)
+        std = xp.sqrt(xp.abs(diag))
+
+        std_rot = std[:3]   # (3,) array
+        std_trans = std[3:] # (3,) array
+
+        return std_rot, std_trans
+
     @synchronized
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
         """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
@@ -266,13 +315,6 @@ class Extrinsics(Versioned, IOMixin):
     pos = position = centre = center = tvec_c2w
     w2c = world_to_cam
     c2w = cam_to_world
-
-    @synchronized
-    def copy(self) -> 'Extrinsics':
-        return Extrinsics(
-            T=xp.copy(self._T),
-            metadata=self.metadata.copy()
-        )
 
     @synchronized
     def inverse(self) -> 'Extrinsics':
@@ -332,8 +374,11 @@ class Extrinsics(Versioned, IOMixin):
             'rvec': np.array(rotation_vector(self._T[:3, :3])).tolist(),
             'tvec': np.array(self._T[:3, 3]).tolist(),
             'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),  # helpful to save this too
+            'stats': self.stats,
             'metadata': self.metadata
         }
+        if self.covariance is not None:
+            data['covariance'] = np.array(self.covariance).tolist()
         return data
 
     @classmethod
@@ -344,10 +389,17 @@ class Extrinsics(Versioned, IOMixin):
 
         convention = _get_val(['convention']) or 'w2c'
         meta = data.get('metadata', {})
+        stats = data.get('stats', {})
+        cov = data.get('covariance')
+
+        # Backward compatibility for loose error keys
+        loose_err_key = _get_val(['pnp_error', 'reprojection_error', 'rms', 'error', 'calibration_error'])
+        if loose_err_key is not None:
+            stats.setdefault('rms', loose_err_key)
 
         T_data = _get_val(['T', 'T_mat', 'transform'])
         if T_data is not None:
-            return cls(T=T_data, convention=convention, metadata=meta)
+            return cls(T=T_data, convention=convention, covariance=cov, stats=stats, metadata=meta)
 
         rvec = _get_val(['rvec', 'r', 'rotation_vector', 'axis_angle'])
         tvec = _get_val(['tvec', 't', 'translation_vector', 'position', 'location', 'pos'])
@@ -359,4 +411,14 @@ class Extrinsics(Versioned, IOMixin):
         if rvec is None and R is None:
             raise ValueError("Missing rotation.")
 
-        return cls(R=R, rvec=rvec, tvec=tvec, metadata=meta)
+        return cls(R=R, rvec=rvec, tvec=tvec, covariance=cov, stats=stats, metadata=meta)
+
+    @synchronized
+    def copy(self) -> 'Extrinsics':
+        obj = Extrinsics(
+            T=xp.copy(self._T),
+            metadata=self.metadata.copy(),
+            stats=self.stats.copy()
+        )
+        obj.covariance = xp.copy(self.covariance) if self.covariance is not None else None
+        return obj

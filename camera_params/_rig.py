@@ -1112,12 +1112,6 @@ class CameraRig(Versioned, IOMixin):
         return aligned_rig
 
     @synchronized
-    def copy(self) -> 'CameraRig':
-        """Returns a deep copy of the camera rig."""
-        new_cams = [cam.copy() for cam in self._cameras]
-        return CameraRig(new_cams, metadata=self.metadata.copy())
-
-    @synchronized
     def to_dict(self) -> dict:
         return {
             'cameras': [cam.to_dict() for cam in self._cameras],
@@ -1156,3 +1150,9 @@ class CameraRig(Versioned, IOMixin):
             cameras=cams,
             metadata=data.get('metadata', {})
         )
+
+    @synchronized
+    def copy(self) -> 'CameraRig':
+        """Returns a deep copy of the camera rig."""
+        new_cams = [cam.copy() for cam in self._cameras]
+        return CameraRig(new_cams, metadata=self.metadata.copy())

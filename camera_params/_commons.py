@@ -195,7 +195,11 @@ class IOMixin:
         elif self.__class__.__name__ == 'Intrinsics':
             data = {'intrinsics': data}
 
-        clean_data = self._sanitize_for_toml(data, precision)
+        special_precisions = {
+            'covariance': 12
+        }
+
+        clean_data = self._sanitize_for_toml(data, precision, special_precisions)
         toml_str = self._dump_formatted_toml(clean_data)
 
         Path(path).write_text(toml_str, encoding="utf-8")
@@ -387,17 +391,26 @@ class IOMixin:
         return "\n".join(lines)
 
     @staticmethod
-    def _sanitize_for_toml(data, precision=6):
+    def _sanitize_for_toml(data, precision=6, special_precisions=None):
         """
         Recursively converts numpy types to python types.
         Rounds floats to avoid 16-decimal pollution.
         """
+        if special_precisions is None:
+            special_precisions = {}
 
         if isinstance(data, dict):
-            return {k: IOMixin._sanitize_for_toml(v, precision) for k, v in data.items()}
+            return {
+                k: IOMixin._sanitize_for_toml(
+                    v,
+                    precision=special_precisions.get(k, precision),  # switch precision if key matches
+                    special_precisions=special_precisions
+                )
+                for k, v in data.items()
+            }
 
         elif isinstance(data, list):
-            return [IOMixin._sanitize_for_toml(v, precision) for v in data]
+            return [IOMixin._sanitize_for_toml(v, precision, special_precisions) for v in data]
 
         elif isinstance(data, (np.ndarray, np.generic)):
             if np.issubdtype(data.dtype, np.floating):

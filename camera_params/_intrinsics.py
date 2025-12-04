@@ -23,9 +23,10 @@ class Intrinsics(Versioned, IOMixin):
                              |  0 | fy | cy |
                              |  0 |  0 |  1 |
         D: Distortion coefficients vector (length depends on Distortion model)
-        distortion_model: Distortion model
         image_size: Optional image dimensions (width, height) in pixels, inferred if not passed
-        calibration_error: Optional RMS reprojection error from calibration
+        distortion_model: Distortion model, defaults to 'standard'
+        covariance:
+        stats:
         metadata: Dictionary for extra info (serial number, date, sensor name, etc.)
     """
 
@@ -37,7 +38,13 @@ class Intrinsics(Versioned, IOMixin):
     _K_version: int = field(init=False, repr=False, default=0)
     _D_version: int = field(init=False, repr=False, default=0)
 
-    calibration_error: Optional[float] = None
+    # Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]
+    # (size depends on the distortion model)
+    covariance: Optional[xp.ndarray] = None
+
+    # RMS/MRE from calibration
+    stats: Dict[str, float] = field(default_factory=dict)
+
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -46,14 +53,18 @@ class Intrinsics(Versioned, IOMixin):
             D: Optional[ArrayLike] = None,
             image_size: Optional[ArrayLike] = None,
             distortion_model: DistortionModel = 'standard',
-            calibration_error: Optional[float] = None,
+            covariance: Optional[ArrayLike] = None,
+            stats: Optional[Dict[str, float]] = None,
             metadata: Optional[Dict[str, Any]] = None
     ):
         self.distortion_model = distortion_model
         self.K = K
         self.D = D
         self.image_size = image_size if image_size is not None else self._estimate_image_size()
-        self.calibration_error = calibration_error
+
+        self.covariance = xp.asarray(covariance) if covariance is not None else None
+
+        self.stats = stats if stats is not None else {}
         self.metadata = metadata if metadata is not None else {}
 
         self._touch()
@@ -61,7 +72,6 @@ class Intrinsics(Versioned, IOMixin):
     @synchronized
     def __repr__(self) -> str:
         d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
-        err_str = f", error={self.calibration_error:.3f}" if self.calibration_error else ""
         skew_str = f", s={self.skew:.2f}" if abs(self.skew) > 1e-9 else ""
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
 
@@ -71,7 +81,7 @@ class Intrinsics(Versioned, IOMixin):
             f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
             f"dist={d_str} ({self.distortion_model}), "
             f"res={self.width}x{self.height}"
-            f"{err_str}{meta_str})"
+            f"{meta_str})"
         )
 
     @classmethod
@@ -437,6 +447,32 @@ class Intrinsics(Versioned, IOMixin):
     def height(self, value):
         self._image_size = (self._image_size[0], int(value))
 
+    @property
+    @synchronized
+    def rms(self) -> Optional[float]:
+        """Convenience accessor for the Euclidean RMS reprojection error, in pixels."""
+        return self.stats.get('rms')
+
+    @rms.setter
+    @mutates
+    def rms(self, value: float):
+        self.stats['rms'] = value
+
+    @property
+    @synchronized
+    def std_err(self) -> Optional[xp.ndarray]:
+        """
+        Standard deviation of parameters (sqrt of covariance diagonal).
+
+        Returns:
+            A 1D array of floats matching the order of params in the covariance matrix:
+            [fx, fy, cx, cy, k1, k2...]
+        """
+        if self.covariance is None:
+            return None
+        # abs just in case of tiny negative numerical errors in diagonal
+        return xp.sqrt(xp.abs(xp.diag(self.covariance)))
+
     @synchronized
     def scale(self, scale_factor: float) -> 'Intrinsics':
         """
@@ -519,10 +555,11 @@ class Intrinsics(Versioned, IOMixin):
             'D': np.asarray(self._D).tolist(),
             'image_size': list(self._image_size),
             'distortion_model': self._model,
+            'stats': self.stats,
             'metadata': self.metadata
         }
-        if self.calibration_error is not None:
-            data['calibration_error'] = self.calibration_error  # TODO: Maybe should always save this key with a 'inf'?
+        if self.covariance is not None:
+            data['covariance'] = np.array(self.covariance).tolist()
         return data
 
     @classmethod
@@ -543,22 +580,32 @@ class Intrinsics(Versioned, IOMixin):
         if img_size is not None and None in img_size:
             img_size = None
 
+        stats = data.get('stats', {})
+
+        # Backward compatibility for loose error keys
+        loose_err_key = _get_val(['calibration_error', 'reprojection_error', 'rms', 'error'])
+        if loose_err_key is not None:
+            stats.setdefault('rms', loose_err_key)
+
         return cls(
             K=k_data,
             D=d_data,
             image_size=img_size,
             distortion_model=_get_val(['distortion_model', 'model', 'dist_model']) or 'standard',
-            calibration_error=_get_val(['calibration_error', 'reprojection_error', 'rms', 'error']),
+            covariance=data.get('covariance'),
+            stats=stats,
             metadata=data.get('metadata', {})
         )
 
     @synchronized
     def copy(self) -> 'Intrinsics':
-        return Intrinsics(
+        obj = Intrinsics(
             K=xp.copy(self._K),
             D=xp.copy(self._D),
             distortion_model=self._model,
             image_size=self._image_size,
-            calibration_error=self.calibration_error,
+            stats=self.stats.copy(),
             metadata=self.metadata.copy()
         )
+        obj.covariance = xp.copy(self.covariance) if self.covariance is not None else None
+        return obj
