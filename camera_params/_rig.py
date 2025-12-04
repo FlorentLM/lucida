@@ -1049,6 +1049,65 @@ class CameraRig(Versioned, IOMixin):
         }
 
     @synchronized
+    def align_rig(
+            self,
+            other_rig: 'CameraRig',
+            points2d: ArrayLike,
+            points2d_other: ArrayLike,
+            weights: Optional[ArrayLike] = None,
+            weights_other: Optional[ArrayLike] = None
+    ) -> 'CameraRig':
+        """
+        Returns a new rig which is a copy of 'target_rig' aligned to 'self'.
+
+        It triangulates common points in both rigs to find the transformation
+        (target_world -> self_world) and applies it to the new rig.
+
+        Args:
+            other_rig: The rig to be aligned (the "moving" rig)
+            points2d: Observations in 'self' (the "reference" rig)
+            points2d_other: Observations in the other rig
+            weights: Optional weights for triangulation in reference rig
+            weights_other: Optional weights for triangulation in the other rig
+
+        Returns:
+            aligned_rig: A new CameraRig instance (copy of target_rig, transformed).
+        """
+
+        # Reconstruct scene in both coordinate systems
+        P_ref = self.triangulate(points2d, weights=weights) # 'self' world coordinates
+        P_other = other_rig.triangulate(points2d_other, weights=weights_other) # 'other' world coordinates
+
+        # We need points that successfully triangulated in *both* rigs
+        valid_ref = xp.all(xp.isfinite(P_ref), axis=-1)
+        valid_other = xp.all(xp.isfinite(P_other), axis=-1)
+        valid_both = valid_ref & valid_other
+
+        if xp.sum(valid_both.astype(xp.float32)) < 3:
+            raise ValueError("Not enough common valid 3D points to align rigs (need at least 3).")
+
+        P_ref_clean = P_ref[valid_both]
+        P_other_clean = P_other[valid_both]
+
+        # Compute rigid transform (Kabsch algorithm)
+        R_align, t_align = align_rigid(P_other_clean, P_ref_clean)
+
+        # Construct 4x4 matrix M (target -> self)
+        M = xp.eye(4, dtype=xp_float)
+        M = set_at(M, (slice(3), slice(3)), R_align)
+        M = set_at(M, (slice(3), 3), t_align)
+
+        # Create new aligned rig
+        aligned_rig = other_rig.copy()
+
+        M_inv = invert_transform(M)
+        with aligned_rig.locked():
+            for cam in aligned_rig:
+                cam.T = cam.T @ M_inv
+
+        return aligned_rig
+
+    @synchronized
     def copy(self) -> 'CameraRig':
         """Returns a deep copy of the camera rig."""
         new_cams = [cam.copy() for cam in self._cameras]
