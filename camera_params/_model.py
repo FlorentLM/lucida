@@ -8,7 +8,7 @@ from camera_params import Intrinsics, Extrinsics
 
 from mokap.geometry import (
     project, unproject, undistort, distort, pixels_to_rays, transform_vectors,
-    projection_matrix, triangulate_from_projections, fundamental_matrix
+    projection_matrix, triangulate_from_projections, fundamental_matrix, reprojection_errors
 )
 
 
@@ -552,6 +552,47 @@ class CameraModel(Versioned, IOMixin):
             weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
 
         return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
+
+    @synchronized
+    def reprojection_errors(
+            self,
+            points2d: ArrayLike,
+            points3d: ArrayLike,
+            visibility_mask: Optional[ArrayLike] = None,
+            per_point: bool = False
+    ) -> Dict[str, Union[float, xp.ndarray]]:
+        """
+        Computes reprojection errors for this specific camera.
+
+        Args:
+            points2d: Observed 2D points (N, 2)
+            points3d: 3D points to compare to (N, 3)
+            visibility_mask: Optional mask (N,)
+            per_point: If True, include per-point Mean Reprojection Error in output
+
+        Returns:
+            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
+            and optional per-point ('mre_per_point')
+        """
+        self._check_updates()
+
+        points2d = xp.asarray(points2d)
+        points3d = xp.asarray(points3d)
+
+        points2d_reprojected, valid_proj = self.project(points3d)
+
+        is_observed = xp.isfinite(points2d[..., 0])
+        final_mask = valid_proj & is_observed
+        if visibility_mask is not None:
+            final_mask = final_mask & xp.asarray(visibility_mask)
+
+        return reprojection_errors(
+            points2d_observed=points2d,
+            points2d_reprojected=points2d_reprojected,
+            visibility_mask=final_mask,
+            per_view_errors=False,
+            per_point_errors=per_point
+        )
 
     @synchronized
     def F_with(self, other: 'CameraModel') -> xp.ndarray:
