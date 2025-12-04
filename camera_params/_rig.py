@@ -721,19 +721,22 @@ class CameraRig(Versioned, IOMixin):
     @synchronized
     def reprojection_errors(
             self,
-            points3d: ArrayLike,
-            points2d_observed: ArrayLike,
+            points2d: ArrayLike,
+            points3d: Optional[ArrayLike] = None,
+            weights: Optional[ArrayLike] = None,
             visibility_mask: Optional[ArrayLike] = None,
             distortion_model: Optional[str] = None,
             per_point: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
         """
-        Computes reprojection errors between observed and projected points.
+        Computes reprojection errors.
 
         Args:
-            points3d: 3D points in world coordinates (N, 3)
-            points2d_observed: Observed 2D points (C, N, 2)
-            visibility_mask: Optional visibility mask (C, N)
+            points2d: Observed 2D points (C, N, 2)
+            points3d: Optional 3D points (N, 3). If None, they are triangulated
+            weights: Optional weights (C, N) used for both triangulation (if needed)
+                     and weighted error calculation.
+            visibility_mask: Optional mask (C, N)
             distortion_model: Override distortion model (default: 'standard')
             per_point: If True, include per-point errors in output
 
@@ -742,23 +745,35 @@ class CameraRig(Versioned, IOMixin):
         """
         self._ensure_synced()
 
-        points3d = xp.asarray(points3d)
-        points2d_observed = xp.asarray(points2d_observed)
+        points2d = xp.asarray(points2d)
         model = distortion_model or 'standard'
+
+        # Triangulate if no 3D points passed
+        if points3d is None:
+            points3d = self.triangulate(
+                points2d=points2d,
+                weights=weights,
+                distortion_model=model
+            )
+
+        points3d = xp.asarray(points3d)
 
         # Project 3D points to all cameras
         points2d_reprojected, valid_proj = self.project(points3d, distortion_model=model)
 
-        # Combine projection validity with user-provided mask
-        if visibility_mask is not None:
-            visibility_mask = xp.asarray(visibility_mask) & valid_proj
-        else:
-            visibility_mask = valid_proj
+        # Determine validity
+        # Must be geometrically valid (in front of camera) and observed in the input (not NaN)
+        is_observed = xp.isfinite(points2d[..., 0])
+        final_mask = valid_proj & is_observed
 
+        if visibility_mask is not None:
+            final_mask = final_mask & xp.asarray(visibility_mask)
+
+        # Calculate errors
         return reprojection_errors(
-            points2d_observed=points2d_observed,
+            points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
-            visibility_mask=visibility_mask,
+            visibility_mask=final_mask,
             per_point_errors=per_point
         )
 
