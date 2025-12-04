@@ -258,38 +258,115 @@ class IOMixin:
     @staticmethod
     def _dump_formatted_toml(data: dict) -> str:
         """
-        Dumps dict to TOML and pretty-prints matrices (2D arrays)
-        to be multi-line and vertically aligned.
+        Dumps dict to TOML and pretty-prints matrices (2D arrays).
         """
 
-        # Get compact TOML (everything is one-line arrays)
         raw_toml = rtoml.dumps(data)
-
         lines = []
 
+        # Context helpers
+        current_dist_model = data.get('distortion_model', 'standard')
+        if 'intrinsics' in data:
+            current_dist_model = data['intrinsics'].get('distortion_model', 'standard')
+
+        dist_coeff_names = {
+            'simple': '# [k1, k2, p1, p2]',
+            'standard': '# [k1, k2, p1, p2, k3]',
+            'rational': '# [k1, k2, p1, p2, k3, k4, k5, k6]',
+            'fisheye': '# [k1, k2, k3, k4] (Kannala-Brandt)',
+            'thinprism': '# [k1, k2, p1, p2, k3... s1, s2, s3, s4]'
+        }
+
         for line in raw_toml.splitlines():
-            # Find lines that look like: key = [[...]]
-            # (skip lines that are just vectors ([...]) like 'D' or 'image_size')
+            # Detect 2D arrays: key = [[...]]
             if " = [[" in line and "]]" in line:
                 try:
                     key_part, val_part = line.split(" = ", 1)
+                    clean_key = key_part.strip()
 
-                    # Calculate indent so the matrix starts aligned under the first row
-                    # Example: "K = " is 4 chars. Indent should be 4 spaces.
-                    indent = " " * (len(key_part) + 3)  # 3 spaces for " = "
+                    # indent aligns with the second '['
+                    indent = " " * (len(key_part) + 4)
 
-                    # Replace '], [' with '],\n<indent>['
-                    # This turns: K = [[1, 0, 0], [0, 1, 0]]
-                    # Into:       K = [[1, 0, 0],
-                    #                  [0, 1, 0]]
-                    formatted_val = val_part.replace("], [", f"],\n{indent} [")
+                    # val_part is "[[1, 2], [3, 4]]", strip outer brackets
+                    content = val_part.strip()[1:-1]
+                    rows_raw = content.replace("], [", "],[").split("],[")
 
-                    lines.append(f"{key_part} = {formatted_val}")
-                except ValueError:
-                    # Fallback if split fails unexpectedly
+                    grid = []
+                    for r in rows_raw:
+                        # Clean individual row string "[1, 2" or "3, 4]"
+                        r_clean = r.strip().lstrip("[").rstrip("]")
+                        cells = [c.strip() for c in r_clean.split(',')]
+                        grid.append(cells)
+
+                    if not grid:
+                        lines.append(line)
+                        continue
+
+                    num_cols = len(grid[0])
+                    col_widths = [0] * num_cols
+                    for row in grid:
+                        for i, cell in enumerate(row):
+                            if i < num_cols:
+                                col_widths[i] = max(col_widths[i], len(cell))
+
+                    formatted_rows = []
+                    for row in grid:
+                        padded = []
+                        for i, cell in enumerate(row):
+                            if i < num_cols:
+                                padded.append(cell.rjust(col_widths[i]))
+                        formatted_rows.append(f"[{', '.join(padded)}]")
+
+                    # Comments
+                    row_comments = []
+                    if clean_key == 'K':
+                        row_comments = [" # [fx,  s, cx]", " # [ 0, fy, cy]", " # [ 0,  0,  1]"]
+                    elif clean_key == 'T':
+                        row_comments = [" # w2c", "", "", ""]
+
+                    final_parts = []
+                    for i, row_str in enumerate(formatted_rows):
+                        # Determine separator/closer
+                        is_last = (i == len(formatted_rows) - 1)
+                        suffix = "]" if is_last else ","
+
+                        # Add Comment
+                        comment = ""
+                        if row_comments and i < len(row_comments):
+                            comment = row_comments[i]
+
+                        if i == 0:
+                            # first line: "Key = [row,"
+                            final_parts.append(f"{key_part} = [{row_str}{suffix}{comment}")
+                        else:
+                            # other lines: "       row,"
+                            final_parts.append(f"{indent}{row_str}{suffix}{comment}")
+
+                    lines.append("\n".join(final_parts))
+                    continue
+
+                except Exception:
                     lines.append(line)
-            else:
-                lines.append(line)
+                    continue
+
+            # Vector comments
+            key = line.split(" = ")[0].strip() if " = " in line else ""
+
+            if key == 'distortion_model':
+                val = line.split(" = ")[1].strip().strip("'").strip('"')
+                current_dist_model = val
+
+            if key in ('D', 'dist_coeffs'):
+                comment = dist_coeff_names.get(current_dist_model, "")
+                if comment:
+                    lines.append(f"{line} {comment}")
+                    continue
+
+            if key == 'image_size':
+                lines.append(f"{line} # [width, height]")
+                continue
+
+            lines.append(line)
 
         return "\n".join(lines)
 
