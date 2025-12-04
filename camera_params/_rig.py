@@ -726,6 +726,7 @@ class CameraRig(Versioned, IOMixin):
             weights: Optional[ArrayLike] = None,
             visibility_mask: Optional[ArrayLike] = None,
             distortion_model: Optional[str] = None,
+            per_view: bool = False,
             per_point: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
         """
@@ -738,6 +739,7 @@ class CameraRig(Versioned, IOMixin):
                      and weighted error calculation.
             visibility_mask: Optional mask (C, N)
             distortion_model: Override distortion model (default: 'standard')
+            per_view: If True, include per-view errors in output
             per_point: If True, include per-point errors in output
 
         Returns:
@@ -774,6 +776,7 @@ class CameraRig(Versioned, IOMixin):
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
             visibility_mask=final_mask,
+            per_view_errors=per_view,
             per_point_errors=per_point
         )
 
