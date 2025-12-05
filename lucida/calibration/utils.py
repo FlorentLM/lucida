@@ -1,0 +1,297 @@
+from copy import deepcopy
+import cv2
+import numpy as np
+from typing import Optional, Union
+
+
+class ChessBoard:
+
+    def __init__(
+            self,
+            rows: int,   # TODO: rows and cols should have nice default values
+            cols: int,
+            square_length: float  # in real-life units (e.g. mm)
+        ):
+
+        if rows < 2 or cols < 2:
+            raise ValueError(f"{type(self).__name__} must be least 2x2 squares.")
+
+        self.rows = rows
+        self.cols = cols
+        self.square_length = square_length
+
+        # Object points in 3D (the ones that are detected)
+        xs = np.arange(1, self.cols) * self.square_length
+        ys = np.arange(1, self.rows) * self.square_length
+        xx, yy = np.meshgrid(xs, ys)
+        self._object_points = np.stack((xx, yy, np.zeros_like(xx)), axis=-1).reshape(-1, 3).astype(np.float32)
+
+        self._N = self._object_points.shape[0]
+
+        # Board outer corners in 3D (these ones aren't detected)
+        self._corners = np.array([
+            [0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]
+        ], dtype=np.float32) * [self.cols, self.rows, 0] * self.square_length
+
+    # TODO: Nice __repr__
+
+    @property
+    def object_points(self) -> np.ndarray:
+        """Returns the 3D locations in object-local space (X, Y, Z=0) of the inner points."""
+        return self._object_points
+
+    @property
+    def corner_points(self) -> np.ndarray:
+        """Returns the 3D locations in object-local space (X, Y, Z=0) of the outer corners."""
+        return self._corners
+
+    @property
+    def nb_points(self) -> int:
+        return self._N
+
+    def to_opencv(self):
+        raise NotImplementedError()
+
+    def to_array(self, square_size_px: Optional[int] = None) -> np.ndarray:
+        s = square_size_px if square_size_px else 1
+        return ((np.indices((self.rows * s, self.cols * s)) // s).sum(axis=0) % 2).astype(np.uint8) * 255
+
+    def to_svg(self, multi_size=False, factor=2.0, dpi=1200) -> str:
+        generate_board_svg(self, multi_size=multi_size, sizes_factor=factor, dpi=dpi)
+
+    def copy(self):
+        return deepcopy(self)
+
+
+class CharucoBoard(ChessBoard):
+
+    def __init__(
+            self,
+            rows: int,
+            cols: int,
+            square_length: float, # in real-life units (e.g. mm)
+            markers_size: int = 4,
+            margin: int = 1,
+            padding: int = 1, # black margin inside the markers (i.e. OpenCV's borderBits)
+        ):
+        super().__init__(rows, cols, square_length)
+
+        self.markers_size = max(1, markers_size)
+        self.margin = max(0, margin)
+
+        self.all_dict_sizes = [50, 100, 250, 1000]
+        self.padding = padding
+
+        mk_l_bits = self.markers_size + padding * 2
+        sq_l_bits = mk_l_bits + self.margin * 2
+
+        self.marker_length = mk_l_bits / sq_l_bits * self.square_length
+
+        dict_size = next(s for s in self.all_dict_sizes if s >= self.rows * self.cols)
+        self.dict_name = f'DICT_{self.markers_size}X{self.markers_size}_{dict_size}'
+
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dict_name))
+
+    def to_opencv(self) -> cv2.aruco.CharucoBoard:
+        return cv2.aruco.CharucoBoard((self.cols, self.rows), # number of chessboard squares in x and y directions
+                                      self.square_length, # chessboard square side length (real world units)
+                                      self.marker_length, # marker side length (same unit as square_length)
+                                      self.aruco_dict)
+
+    def to_array(self, square_size_px: Optional[int] = None) -> np.ndarray:
+        side_pixels = self.markers_size + 2 * self.padding + 2 * self.margin
+        w = self.cols * side_pixels + 2 * self.margin
+        h = self.rows * side_pixels + 2 * self.margin
+        s = square_size_px if square_size_px else 1
+        return self.to_opencv().generateImage((w * s, h * s), marginSize=self.margin, borderBits=self.padding)
+
+
+##
+
+# TODO: cleanup this function
+def generate_board_svg(
+        board: Union[ChessBoard, CharucoBoard],
+        multi_size: bool = False,
+        sizes_factor: float = 2.0,
+        dpi: int = 1200
+    ) -> str:
+
+    board_rows = board.rows
+    board_cols = board.cols
+    sq_l_w = board.square_length
+
+    if isinstance(board, CharucoBoard):
+        marker_bits = board.markers_size
+        marker_length_mm = board.marker_length
+        markers_dictionary = board.aruco_dict
+
+        mk_l_bits = marker_bits + 2
+        sq_l_bits = sq_l_w / marker_length_mm * mk_l_bits
+        if not int(sq_l_bits) == sq_l_bits:
+            raise AssertionError('Error creating board svg :(') # TODO make sure this never happens :(
+        else:
+            sq_l_bits = int(sq_l_bits)
+
+        # Ratios to convert between world units and bits
+        w2bits = sq_l_bits / sq_l_w
+        margin = int((sq_l_bits - mk_l_bits) / 2)
+
+    else:
+        # For classic chessboard, no markers so 1 'bit' = 1 entire square
+        # 1 bit = 1 square = the square length in world units
+        sq_l_bits = 1
+        w2bits = 1.0 / sq_l_w # 1 mm = 1 / sq_l_w bits
+        margin = 0
+
+    chessboard_arr = (~np.indices((board_rows, board_cols)).sum(axis=0) % 2).astype(bool)
+
+    A4_mm = np.array([210, 297])
+    A4_size_bits = A4_mm * w2bits
+
+    text_h_bits = 3.0 * w2bits
+    board_s_bits = np.array([sq_l_bits * board_cols, sq_l_bits * board_rows])
+
+    if multi_size:
+
+        bleed = 15.0 * w2bits
+        spacing = 25.0 * w2bits
+        text_width = 30.0 * w2bits
+
+        # Compute the scales to generate, from 1/4 of the page width, to the theoretical smallest with current dpi
+        min_scale = 1 / dpi * 25.4 * w2bits   # Theoretical smallest marker size with visible bits
+        max_scale = A4_size_bits[1] / 8 / board_s_bits[1]
+
+        nb_scales = int(np.ceil(np.log(max_scale / min_scale) / np.log(sizes_factor)) + 1)
+
+        scales = np.array([max_scale / (sizes_factor ** i) for i in range(nb_scales)])
+
+        # Position the boards on the page
+        positions = [np.array([bleed, bleed])]
+
+        # These are used when one page width is full
+        x_ref, y_ref = positions[0]
+        scale_ref = scales[0]
+
+        for i in range(1, nb_scales):
+            x, y = positions[i-1]
+            next_x = max(x + text_width + spacing, x + board_s_bits[0] * scales[i-1] + spacing)
+            if max(next_x + text_width, next_x + board_s_bits[0] * scales[i]) < A4_size_bits[0] - bleed:
+                next_pos = np.array([next_x, y_ref])
+            else:
+                next_y = y_ref + board_s_bits[1] * scale_ref + text_h_bits * 4 + spacing
+                next_pos = np.array([x_ref, next_y])
+                x_ref, y_ref = next_pos
+                scale_ref = scales[i]
+            positions.append(next_pos)
+    else:
+        scales = [1.0]
+        positions = [A4_size_bits / 2.0 - board_s_bits / 2.0] # page centre
+
+    # Start svg content
+    svg_lines = [
+        f'<svg version="1.1" width="100%" height="100%"'
+        f' viewBox="0 0 {A4_size_bits[0]} {A4_size_bits[1]}" xmlns="http://www.w3.org/2000/svg">',
+        f' <rect id="background" x="0" y="0" width="{A4_size_bits[0]}"'
+        f' height="{A4_size_bits[1]}" fill="none" stroke="#000000" stroke-width="0.1"/>'
+    ]
+
+    for board_pos, board_scale in zip(positions, scales):
+
+        # Container group with charuco board, cutting guides and info text
+        svg_lines.append(f'  <g id="container" transform="translate({board_pos[0]}, {board_pos[1]})">')
+
+        # Add cutting guides
+        svg_lines.append(f'    <line x1="{-2 * w2bits}"'
+                   f' y1="{-2 * w2bits}"'
+                   f' x2="{-2 * w2bits}"'
+                   f' y2="{-7 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{-7 * w2bits}"'
+                   f' y1="{-2 * w2bits}"'
+                   f' x2="{-2 * w2bits}"'
+                   f' y2="{-2 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}" '
+                   f' y2="{-7 * w2bits}'
+                   f' y1="{-2 * w2bits}"'
+                   f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}""'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                   f' y1="{-2 * w2bits}"'
+                   f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
+                   f' y2="{-2 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{-2 * w2bits}" y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' x2="{-2 * w2bits}"'
+                   f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{-7 * w2bits}"'
+                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' x2="{-2 * w2bits}"'
+                   f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                   f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
+                   f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+
+        # subcontainer group with white background
+        svg_lines.append(f'    <g id="subcontainer" transform="scale({board_scale})">')
+        svg_lines.append(f'      <rect id="background" x="0" y="0"'
+                   f' width="{board_s_bits[0]}" height="{board_s_bits[1]}"'
+                   f' fill="#ffffff"/>')
+
+        # Chessboard group
+        svg_lines.append('      <g id="chessboard">')
+        cc, rr = np.where(chessboard_arr)
+        for i, rc in enumerate(zip(rr, cc)):
+            svg_lines.append(f'        <rect id="{i}" x="{rc[0] * sq_l_bits}" y="{rc[1] * sq_l_bits}"'
+                       f' width="{sq_l_bits}" height="{sq_l_bits}" fill="#000000"/>')
+        svg_lines.append('      </g>')
+
+        if isinstance(board, CharucoBoard):
+            # Aruco markers group
+            svg_lines.append('      <g id="aruco_markers">')
+            cc, rr = np.where(~chessboard_arr)
+            for i, rc in enumerate(zip(rr, cc)):
+                marker = markers_dictionary.generateImageMarker(i, mk_l_bits, mk_l_bits).astype(bool)
+                py, px = np.where(marker)
+                svg_lines.append(f'        <g id="{i}">')
+                svg_lines.append(
+                    f'          <rect x="{rc[0] * sq_l_bits + margin}" y="{rc[1] * sq_l_bits + margin}"'
+                    f' width="{mk_l_bits}" height="{mk_l_bits}" fill="#000000"/>')
+                for x, y in zip(px, py):
+                    svg_lines.append(f'          <rect x="{rc[0] * sq_l_bits + x + margin}"'
+                               f' y="{rc[1] * sq_l_bits + y + margin}"'
+                               f' width="1" height="1" fill="#ffffff"/>')
+                svg_lines.append('        </g>')
+
+            svg_lines.append('      </g>')
+        svg_lines.append('    </g>')
+
+        # Add text with sizes
+        bsize_text = f'{board_scale * sq_l_w * board_rows:.1f} x {board_scale * sq_l_w * board_cols:.1f} mm'
+        sqsize_text = f'(squares: {board_scale * sq_l_w:.3f} mm)'
+
+        if isinstance(board, CharucoBoard):
+            msize_text = f'(markers: {board_scale * marker_length_mm:.3f} mm)'
+
+        svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 4}"'
+                   f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{bsize_text}</text>')
+        svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 5}"'
+                   f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{sqsize_text}</text>')
+
+        if isinstance(board, CharucoBoard):
+            svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 6}"'
+                       f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{msize_text}</text>')
+        svg_lines.append('  </g>')
+
+    svg_lines.append('</svg>')
+
+    return '\n'.join(svg_lines)

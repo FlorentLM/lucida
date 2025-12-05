@@ -2,7 +2,7 @@ import warnings
 from pathlib import Path
 import numpy as np
 from mokap.geometry.backend import xp
-from camera_params import Intrinsics, Extrinsics, CameraModel, CameraRig
+from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
 import threading
 import time
 import tempfile

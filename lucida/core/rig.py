@@ -5,8 +5,8 @@ from collections import Counter
 
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
 
-from camera_params._commons import Versioned, IOMixin, synchronized, mutates
-from camera_params._model import CameraModel
+from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
+from lucida.core.model import CameraModel
 
 from mokap.geometry import (
     rotation_vector, invert_transform, unproject, undistort, distort,
