@@ -28,7 +28,7 @@ class Intrinsics(Versioned, IOMixin):
         covariance: Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]. Size depends on distortion_model.
         stats: Optional dictionary of pose intrinsics estimation stats
         metadata: Optional dictionary for extra info. Exemple: sensor name, sensor size, lens model,
-                calibration object used, calibration date, calibration method
+                  calibration object used, calibration date, calibration method
     """
 
     _K: xp.ndarray = field(init=False, repr=False)
@@ -310,6 +310,10 @@ class Intrinsics(Versioned, IOMixin):
     @mutates
     def distortion_model(self, value: DistortionModel):
         new_model = cast(DistortionModel, value.lower())
+
+        if not hasattr(self, '_model'):
+            self._model = new_model
+            return
 
         if new_model != self._model:
             self._model = new_model
