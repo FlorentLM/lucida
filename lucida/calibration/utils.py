@@ -33,7 +33,53 @@ class ChessBoard:
             [0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]
         ], dtype=np.float32) * [self.cols, self.rows, 0] * self.square_length
 
-    # TODO: Nice __repr__
+    def _repr_char(self, is_black: bool) -> str:
+        return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
+
+    def __repr__(self) -> str:
+
+        header = f"<{type(self).__name__} (rows={self.rows}, cols={self.cols}, square length={self.square_length})>\n"
+
+        max_r, max_c = 20, 40
+        display_rows = min(self.rows, max_r)
+        display_cols = min(self.cols, max_c)
+        truncated_c = self.cols > max_c
+        truncated_r = self.rows > max_r
+
+        grid_lines = []
+        for r in range(display_rows):
+            line_content = ""
+            for c in range(display_cols):
+                is_black = (r + c) % 2 == 0
+                line_content += self._repr_char(is_black)
+
+            if truncated_c:
+                line_content += ".."
+            grid_lines.append(line_content)
+
+        inner_width = len(grid_lines[0])
+
+        label = f"  {self.rows}x{self.cols} "
+        if len(label) + 2 <= inner_width:
+            dash_count = inner_width - len(label)
+            left_dashes = '─' * (dash_count // 2)
+            right_dashes = '─' * (dash_count - len(left_dashes))
+            top_border = f" ╭{left_dashes}{label}{right_dashes}╮"
+        else:
+            top_border = f"  {label}\n╭{'─' * inner_width}╮"
+
+        bot_border = f" ╰{'─' * inner_width}╯"
+
+        res = [top_border]
+        for line in grid_lines:
+            res.append(f" │{line}│")
+
+        if truncated_r:
+            res.append(f" │{': ' * (inner_width // 2)}│")
+            res.append(bot_border)
+        else:
+            res.append(bot_border)
+        return header + "\n".join(res)
 
     @property
     def object_points(self) -> np.ndarray:
@@ -91,6 +137,9 @@ class CharucoBoard(ChessBoard):
         self.dict_name = f'DICT_{self.markers_size}X{self.markers_size}_{dict_size}'
 
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dict_name))
+
+    def _repr_char(self, is_black: bool) -> str:
+        return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '
 
     def to_opencv(self) -> cv2.aruco.CharucoBoard:
         return cv2.aruco.CharucoBoard((self.cols, self.rows), # number of chessboard squares in x and y directions
@@ -295,3 +344,11 @@ def generate_board_svg(
     svg_lines.append('</svg>')
 
     return '\n'.join(svg_lines)
+
+
+##
+
+chessboard = ChessBoard(rows=5, cols=8, square_length=1.5)
+chuarucoboard = CharucoBoard(rows=6, cols=5, square_length=1.5, markers_size=5)
+print(chessboard)
+print(chuarucoboard)
