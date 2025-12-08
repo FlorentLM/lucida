@@ -27,10 +27,10 @@ class MonocularCalibrationTool:
                  ):
         """
         Args:
-            camera: The CameraModel instance to be optimised. It is modified in-place.
-            calibration_board: The target board definition.
-            min_samples: Minimum number of frames required to run intrinsics optimisation.
-            max_samples: Maximum size of the rolling buffer for samples.
+            camera: The CameraModel instance to be optimised (it is modified in-place)
+            calibration_board: The target board definition
+            min_samples: Minimum number of frames required to run intrinsics optimisation
+            max_samples: Maximum size of the rolling buffer for samples
         """
 
         self.camera = camera

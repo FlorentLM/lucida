@@ -1,20 +1,23 @@
 import logging
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Optional, List, Tuple
+from typing import Dict, Optional, List, Union
 import gc
 
 import numpy as np
 from mokap.geometry.backend import xp, ArrayLike, set_at
 
+from lucida.core.rig import CameraRig
+from lucida.core.intrinsics import DistortionModel
+from lucida.calibration.utils import ChessBoard, CharucoBoard
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.solvers import solve_pnp
-from lucida.core.commons import DistortionModel
+
+from mokap.utils.datatypes import DetectionPayload
 
 from mokap.geometry import (
-    project_to_cameras,
-    reprojection_errors,
     project_to_cameras_multi,
+    reprojection_errors,
     quaternion_average,
     average_qtposes,
     compute_bounds,
@@ -32,14 +35,15 @@ from mokap.geometry import (
 logger = logging.getLogger(__name__)
 
 
-# TODO: The DetectionPayload dataclass is completely redundant now
+# TODO: get rid of DetectionPayload dataclass
+
 
 @dataclass
 class SingleviewDetection:
     """
     Represents a single camera's detection of the calibration object.
     """
-    cam_idx: int
+    cam_index: int
     T_o2c: xp.ndarray       # (4, 4)
     points2D: np.ndarray    # (N, 2)
     pointsIDs: np.ndarray   # (N,)
@@ -68,6 +72,7 @@ class BundleAdjustmentConfig:
     fix_aspect_ratio: bool
     shared_intrinsics: bool
 
+    # Penalties
     radial_penalty: float
 
     # Covariance parameters
@@ -81,160 +86,100 @@ class BundleAdjustmentConfig:
 class MultiviewCalibrationTool:
     """
     Multi-camera calibration tool.
-
-    This tool processes detections of a calibration object from multiple cameras,
-    estimates camera extrinsics, and performs global bundle adjustment to refine
-    both intrinsics and extrinsics.
-
-    - Online extrinsics estimation from multi-view detections
-    - Temporal pose disambiguation using rotation history
-    - Three-stage graduated bundle adjustment
-    - Quality control based on reprojection errors
+    - Online extrinsics estimation (CameraRig is updated live)
+    - Bundle Adjustment (CameraRig is refined in batch)
     """
 
     def __init__(
             self,
-            nb_cameras: int,
-            images_sizes: ArrayLike,
-            origin_cam_idx: int,
-            K_init: ArrayLike,
-            D_init: ArrayLike,
-            object_points: ArrayLike,
-            min_detections: int = 100,
-            max_detections: int = 100,
-            angular_thresh: float = 10.0,  # in degrees
+            rig: CameraRig,
+            calibration_board: Union['ChessBoard', 'CharucoBoard'],
+            origin_cam: Optional[Union[int, str]] = None,
+            min_samples: int = 100,
+            max_samples: int = 500,
+            angular_thresh_deg: float = 10.0,
             translational_thresh: float = 10.0,  # in object_points' units
-            distortion_model: DistortionModel = 'standard'
+            distortion_model: DistortionModel = 'standard'      # TODO: Should probably get rid of this, what's the use case??
     ):
         """
-        Initialise the multiview calibration tool.
-
         Args:
-            nb_cameras: Number of cameras in the rig
-            images_sizes: Image sizes (height, width) for each camera or single size for all
-            origin_cam_idx: Index of the origin camera (fixed at identity transform)
-            K_init: Initial camera matrices (3x3) or array of matrices
-            D_init: Initial distortion coefficients or array of coefficients
-            object_points: Known 3D points on calibration object (N, 3)
-            min_detections: Minimum number of frames required for bundle adjustment
-            max_detections: Maximum number of frames to keep in buffer
-            angular_thresh: Angular threshold for pose consensus (degrees)
-            translational_thresh: Translation threshold for pose consensus (same units as object_points)
-            distortion_model: Distortion model to use
+            rig: The CameraRig instance to calibrate
+            calibration_board: The target board definition
+            origin_cam: Optional, the name or index of the camera to fix at Identity (0, 0, 0)
+            min_samples: Minimum number of frames required to run the final Bundle Adjustment
+            max_samples: Maximum size of the rolling buffer for samples
+            angular_thresh_deg:
+            translational_thresh:
+            distortion_model: Distortion model to enforce during refinement
         """
 
-        self.nb_cameras = nb_cameras
-        self.origin_cam_idx = origin_cam_idx
+        self.rig = rig
+        self._nb_cameras = len(self.rig)
+        self.origin_cam_idx = origin_cam if isinstance(origin_cam, int) else self.rig.get_index(origin_cam)
+
         self._distortion_model = distortion_model
-        self._images_sizes_hw = self._validate_image_sizes(images_sizes)
-        self._angular_thresh_rad: float = np.deg2rad(angular_thresh)
-        self._translational_thresh: float = translational_thresh
 
-        # Initialise 3D object model
-        self._object_points = xp.asarray(object_points, dtype=xp.float32)  # in object-local coordinates
+        self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
+        self._translational_thresh = translational_thresh
 
-        # Intrinsics state
-        self._K = self._validate_camera_matrices(K_init)
-        self._D = self._validate_distortion_coeffs(D_init)
+        # 3D object model (pushed to backend)
+        self._object_points = xp.asarray(calibration_board.object_points, dtype=xp.float32)
 
-        # Extrinsics state
-        self._has_extrinsics = np.zeros(nb_cameras, dtype=bool)
-        self._has_extrinsics[self.origin_cam_idx] = True  # origin camera is ths origin so it has extrinsics immediately
+        # 'Positioned' state: which cameras have been 'found' relative to the origin
+        self._is_positioned = np.zeros(self._nb_cameras, dtype=bool)
+        self._is_positioned[self.origin_cam_idx] = True
 
-        identity = xp.eye(4, dtype=xp.float32)
-        self._camera_poses = xp.repeat(identity[None, ...], nb_cameras, axis=0)   # current estimate of camera poses as T mats, in c2w
+        # Ensure origin camera is actually at Identity in the Rig
+        with self.rig.locked():
+            self.rig[self.origin_cam_idx].extrinsics.T = np.eye(4)
 
-        # Object pose tracking
+        # Object pose tracking (for 180 flip disambiguation)
         self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
-        # We only keep a short history to disambiguate 180-degree flips using temporal continuity
         self._object_poses_stack = deque(maxlen=20)
 
-        # Detection buffers
-        self._detection_buffer: List[Dict[int, SingleviewDetection]] = [{} for _ in range(nb_cameras)]
-        self._current_frame_indices = np.full(nb_cameras, -1, dtype=int)  # latest detection per camera
+        # Buffers
+        self._detection_buffer: List[Dict[int, SingleviewDetection]] = [{} for _ in range(self._nb_cameras)]
+        self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
-        # Bundle adjustment samples buffers
-        self._samples = deque(maxlen=max_detections)
-        self._min_detections = min_detections
+        # Samples for BA
+        self._samples_stack = deque(maxlen=max_samples)
+        self._min_detections = min_samples
 
-        # Refinement results
+        # Temporary attributes to run the BA
+        self._ba_points2d: Optional[xp.ndarray] = None
+        self._ba_visibility: Optional[xp.ndarray] = None
+        self._ba_object_poses: Optional[xp.ndarray] = None
+
+        # Results state
         self._is_refined = False
-
-        self._refined_intrinsics = None
-        self._refined_cam_poses_c2w = None      # T matrices (C, 4, 4)
-        self._refined_object_poses_o2w = None   # T matrices (P, 4, 4)
-
-        self._points2d_final = None
-        self._visibility_final = None
         self._volume_of_trust = None
+        self._max_frame_rms_threshold = 5.0
 
-        # Quality control thresholds
-        self._max_frame_rms_threshold = 5.0  # in pixels
+        # Store refined data for post-calibration diagnostics
+        self._refined_object_poses: Optional[xp.ndarray] = None # (P, 4, 4)
+        self._refined_points2d: Optional[xp.ndarray] = None
+        self._refined_visibility: Optional[xp.ndarray] = None
 
-    def _validate_image_sizes(self, images_sizes_hw: ArrayLike) -> np.ndarray:
-
-        images_sizes_hw = np.asarray(images_sizes_hw)
-
-        if images_sizes_hw.ndim == 2 and images_sizes_hw.shape[0] == self.nb_cameras:
-            return images_sizes_hw[:, :2]
-        elif images_sizes_hw.ndim == 1 and 2 <= images_sizes_hw.shape[0] <= 3:
-            logger.debug('Only one size passed, assuming identical image size for all cameras.')
-            return np.asarray([images_sizes_hw[:2]] * self.nb_cameras)
-        else:
-            raise AttributeError("Can't understand image size.")
-
-    def _validate_camera_matrices(self, K_init: ArrayLike) -> xp.ndarray:
-
-        K_np = np.asarray(K_init)
-
-        if K_np.ndim == 2:
-            logger.debug("A single camera matrix was provided. Broadcasting to all cameras.")
-            K = xp.asarray([K_np] * self.nb_cameras, dtype=xp.float32)
-        else:
-            K = xp.asarray(K_np, dtype=xp.float32)
-
-        if K.shape != (self.nb_cameras, 3, 3):
-            raise ValueError(f"Shape mismatch for init_cam_matrices. Expected ({self.nb_cameras}, 3, 3), got {K.shape}")
-        return K
-
-    def _validate_distortion_coeffs(self, D_init: ArrayLike) -> xp.ndarray:
-
-        D_np = np.asarray(D_init)
-
-        if D_np.ndim == 1:
-            logger.debug("A single set of distortion coeffs was provided. Broadcasting to all cameras.")
-            D = xp.asarray([D_np] * self.nb_cameras, dtype=xp.float32)
-        else:
-            D = xp.asarray(D_np, dtype=xp.float32)
-
-        if D.shape[0] != self.nb_cameras:
-            raise ValueError(f"Shape mismatch for init_dist_coeffs. Expected ({self.nb_cameras}, D), got {D.shape}")
-        return D
-
-    def register(self, cam_idx: int, detection: DetectionPayload):
+    def register_sample(self, cam_id: Union[str, int], detection: DetectionPayload):
         """
-        Register a new detection from a camera:
-        - Validates the detection (enough points, successful PnP)
-        - Stores the detection in a frame buffer
-        - Triggers frame processing when detections from multiple cameras are available
-
-        Args:
-            cam_idx: Index of the camera
-            detection: Detection payload containing points and frame number
+        Register a detection.
         """
-
         if detection.pointsIDs is None or detection.points2D is None:
             return
 
         if len(detection.pointsIDs) < 4:
             return
 
-        # Estimate object-to-camera pose
+        cam_idx = cam_id if isinstance(cam_id, int) else self.rig.get_index(cam_id)
+
+        # Fetch intrinsics from the Rig
+        cam = self.rig[cam_idx]
+
         success, T_o2c, errors_dict = solve_pnp(
             points3d=self._object_points[detection.pointsIDs],
             points2d=detection.points2D,
-            K=self._K[cam_idx],
-            D=self._D[cam_idx]
+            K=cam.K,
+            D=cam.D,
         )
 
         if not success:
@@ -242,60 +187,232 @@ class MultiviewCalibrationTool:
 
         self._current_frame_indices[cam_idx] = detection.frame_idx
 
-        # Store detection in frame buffer
-        cam_detection = SingleviewDetection(
-            cam_idx=cam_idx,
+        # Buffer
+        self._detection_buffer[cam_idx][detection.frame_idx] = SingleviewDetection(
+            cam_index=cam_idx,
             T_o2c=T_o2c,
             points2D=detection.points2D,
             pointsIDs=detection.pointsIDs
         )
-        self._detection_buffer[cam_idx][detection.frame_idx] = cam_detection
 
-        # Process any complete frames
         self._flush_frames()
 
     def _flush_frames(self):
-        """Process all stale frames that have detections from multiple cameras."""
-
+        """Process stale frames with overlap."""
         for frame_num in self._find_stale_frames():
             # Collect all cameras that detected this frame
             detections = []
-            for cam_idx in range(self.nb_cameras):
-                if frame_num in self._detection_buffer[cam_idx]:
-                    detection = self._detection_buffer[cam_idx].pop(frame_num)
-                    detections.append(detection)
+            for i in range(self._nb_cameras):
+                if frame_num in self._detection_buffer[i]:
+                    detections.append(self._detection_buffer[i].pop(frame_num))
 
-            # Only process frames with detections from at least 2 cameras
+            # Need at least 2 cameras to do stereo consensus
             if len(detections) >= 2:
                 self._process_frame(detections)
 
     def _find_stale_frames(self) -> List[int]:
-        """
-        Find frame numbers that are behind the minimum processed frame across
-        cameras that have actually seen something.
-        """
         valid_indices = self._current_frame_indices[self._current_frame_indices >= 0]
 
-        # If no camera has seen anything, nothing is stale
+        # no camera has seen anything, so nothing is stale
         if len(valid_indices) == 0:
             return []
 
         global_min = int(valid_indices.min())
 
-        # Collect all pending frame numbers
         pending_frames = set()
-        for buffer in self._detection_buffer:
-            pending_frames.update(buffer.keys())
+        for buf in self._detection_buffer:
+            pending_frames.update(buf.keys())
 
-        # Return frames that are behind the global minimum
         return [f for f in pending_frames if f < global_min]
 
-    def _consolidate_frame_data(self, detections: List[SingleviewDetection]) -> MultiviewDetection:
+    def _process_frame(self, detections: List[SingleviewDetection]):
         """
-        Convert list of single view camera detections into multi-view arrays.
+        Estimates object pose from consensus and updates CameraRig.
         """
 
-        n_C = len(detections)   # number of cameras with a detection in this frame
+        # Can't do anything if the origin is not established
+        # (but the init should have taken care of this, this just hsandles edge cases where a reset happened)
+        if not np.any(self._is_positioned):
+            self._current_object_pose = None
+            return
+
+        mv_det = self._consolidate_frame_data(detections)
+
+        # Identify which detecting cameras are already positioned in the rig
+        # (we only use 'positioned' cameras to vote for the object pose)
+        active_indices = mv_det.cam_indices
+        is_known = self._is_positioned[active_indices]  # this mask is relative to active_indices
+
+        if not xp.any(is_known):
+            return
+
+        # Get votes for object-to-world (T_o2w)
+        T_c2w_known = self.rig.T_c2w[active_indices[is_known]]
+        T_o2c_known = mv_det.T_o2c[is_known]
+
+        T_o2w_votes = T_c2w_known @ T_o2c_known
+
+        # Consensus & disambiguation
+        T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_known, T_o2c_known)
+        T_o2w = self._consensus_poses_strict(T_o2w_votes)
+
+        if T_o2w is None:
+            return
+
+        # Calculate new camera extrinsics (T_c2w) based on the agreed object pose
+        T_c2o_detected = invert_transform(mv_det.T_o2c)
+        T_c2w_detected = T_o2w @ T_c2o_detected
+
+        # Quality control
+        if not self._validate_frame_quality(mv_det, T_o2w, T_c2w_detected):
+            self._current_object_pose = None
+            return
+
+        # Update object state
+        self._current_object_pose = T_o2w
+        self._object_poses_stack.append(T_o2w)
+
+        # Update CameraRig extrinsics
+        with self.rig.locked():
+            for i, cam_idx in enumerate(active_indices):
+                if cam_idx == self.origin_cam_idx:
+                    continue    # dont update origin
+
+                # T_c2w_detected[i] is the new world position for camera cam_idx
+                self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
+                self._is_positioned[cam_idx] = True
+
+        # Store for BA
+        self._samples_stack.append(mv_det)    # TODO: Maybe only store the disambiguated poses???
+
+    def refine(self) -> bool:
+        """
+        Runs Bundle Adjustment and updates the CameraRig in-place.
+        """
+
+        if not np.all(self._is_positioned):
+            logger.error("[BA] Not all cameras are positioned yet. Keep moving the object.")
+            return False
+
+        if len(self._samples_stack) < self._min_detections:
+            logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_detections}).")
+            return False
+
+        logger.info(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
+
+        # Prepare BA Configs
+        configs = self._create_ba_stage_configs()
+
+        current_P = len(self._samples_stack)
+
+        # try loop to avoid crashes on low memory
+        while current_P >= self._min_detections:
+            try:
+                self._prepare_ba_data(current_P)
+
+                # Extract current state from Rig
+                current_K = self.rig.K
+                current_D = self.rig.D
+                current_T_c2w = self.rig.T_c2w  # BA wants poses (c2w)
+                current_obj_poses = self._ba_object_poses
+
+                img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
+
+                # Run staged BA
+                for s, config in enumerate(configs):
+                    logger.debug(f"[BA] Stage {s + 1}...")
+
+                    cov_extr, cov_intr = covariance_from_std(
+                        nb_cameras=self._nb_cameras,
+                        distortion_model=config.distortion_model,
+                        fix_aspect_ratio=config.fix_aspect_ratio,
+                        shared_intrinsics=config.shared_intrinsics,
+                        sigma_f=config.sigma_f,
+                        sigma_c=config.sigma_c,
+                        sigma_d=config.sigma_d,
+                        sigma_r=config.sigma_r,
+                        sigma_t=config.sigma_t
+                    )
+
+                    success, results = run_bundle_adjustment(
+                        K=current_K,
+                        D=current_D,
+                        cameras_poses=current_T_c2w,
+                        images_sizes_wh=img_sizes_wh,
+                        points2d_observed=self._ba_points2d,
+                        visibility_mask=self._ba_visibility,
+                        object_points=self._object_points,
+                        object_poses=current_obj_poses,
+                        origin_cam_idx=self.origin_cam_idx,
+                        distortion_model=config.distortion_model,
+                        fix_intrinsics=config.fix_intrinsics,
+                        fix_extrinsics=config.fix_extrinsics,
+                        fix_object_points=config.fix_object_points,
+                        fix_object_poses=config.fix_object_poses,
+                        fix_aspect_ratio=config.fix_aspect_ratio,
+                        shared_intrinsics=config.shared_intrinsics,
+                        covariance_intrinsics=cov_intr,
+                        covariance_extrinsics=cov_extr,
+                        radial_penalty=config.radial_penalty,
+                        stage=s + 1
+                    )
+
+                    if not success:
+                        raise RuntimeError(f"BA Stage {s} failed")
+
+                    current_K = results['K_opt']
+                    current_D = results['D_opt']
+                    current_T_c2w = results['camera_poses_opt']
+                    current_obj_poses = results['object_poses_opt']
+                    # TODO: Store covariance matrices
+
+                # Update CameraRig
+                self._apply_results_to_rig(current_K, current_D, current_T_c2w)
+
+                # Persist data used for this successful refinement
+                self._refined_object_poses = current_obj_poses
+                self._refined_points2d = self._ba_points2d
+                self._refined_visibility = self._ba_visibility
+
+                self._is_refined = True
+
+                # compute volume of trust
+                self.volume_of_trust()
+
+                # Cleanup
+                self._samples_stack.clear()
+                self._ba_points2d = None
+                self._ba_visibility = None
+                self._ba_object_poses = None
+
+                return True
+
+            except MemoryError:
+                gc.collect()
+                current_P = int(current_P * 0.9)
+            except RuntimeError as e:
+                logger.error(str(e))
+                return False
+
+        return False
+
+    def _apply_results_to_rig(self, K_stack, D_stack, T_c2w_stack):
+        """
+        Updates the CameraRig with optimised parameters.
+        """
+        with self.rig.locked():
+            for i, cam in enumerate(self.rig):
+                cam.intrinsics.K = K_stack[i]
+                cam.intrinsics.D = D_stack[i]
+                cam.extrinsics.T_c2w = T_c2w_stack[i]   # BA returns c2w
+
+                # Update distortion model string if changed # TODO: Not sure I want to keep this possibility
+                if self._distortion_model != cam.distortion_model:
+                    cam.distortion_model = self._distortion_model
+
+    def _consolidate_frame_data(self, detections: List[SingleviewDetection]) -> MultiviewDetection:
+
+        n_C = len(detections)
         N = self._object_points.shape[0]
 
         cam_indices = np.zeros(n_C, dtype=np.int32)
@@ -304,283 +421,140 @@ class MultiviewCalibrationTool:
         visibility_mask = np.zeros((n_C, N), dtype=bool)
 
         for i, det in enumerate(detections):
-            cam_indices[i] = det.cam_idx
+            cam_indices[i] = det.cam_index
             T_o2c[i, :, :] = det.T_o2c
             points2d[i, det.pointsIDs, :] = det.points2D
             visibility_mask[i, det.pointsIDs] = True
 
-        return MultiviewDetection(
-            cam_indices=cam_indices,
-            T_o2c=T_o2c,
-            points2D=points2d,
-            visibility_mask=visibility_mask
-        )
+        return MultiviewDetection(cam_indices, T_o2c, points2d, visibility_mask)
 
-    def _process_frame(self, detections: List[SingleviewDetection]):
-        """
-        Process a complete frame with detections from multiple cameras.
-            - Estimates the object pose in world coordinates
-            - Disambiguates 180-degree PnP ambiguities using pose history
-            - Validates pose consensus across views
-            - Updates camera extrinsics
-            - Does quality control based on reprojection error
+    def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
 
-        Args:
-            detections: List of SingleviewDetection objects from different cameras
-        """
-        if not any(self._has_extrinsics):
-            self._current_object_pose = None
-            return
-
-        mv_detection = self._consolidate_frame_data(detections)
-
-        # Check which cameras in this detection have known extrinsics
-        active_and_known = xp.array([self._has_extrinsics[cam_idx] for cam_idx in mv_detection.cam_indices])
-
-        if not xp.any(active_and_known):
-            return
-
-        # Extract object-to-camera transforms
-        T_c2w_ank = self._camera_poses[mv_detection.cam_indices[active_and_known]]
-        T_o2c_ank = mv_detection.T_o2c[active_and_known]
-
-        # Generates the object-to-world votes
-        T_o2w_votes = T_c2w_ank @ T_o2c_ank
-
-        # Disambiguate using pose history if available, and find a consensus
-        T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_ank, T_o2c_ank)
-        T_o2w = self._consensus_poses_strict(T_o2w_votes)   # uses the strict one online estimation
-        if T_o2w is None:
-            return
-
-        # Calculate new camera extrinsics for the currently active (and known) cameras
-        T_c2o_detected = invert_transform(mv_detection.T_o2c)
-        T_c2w_detected = T_o2w @ T_c2o_detected
-
-        # Quality control
-        if not self._validate_frame_quality(mv_detection, T_o2w, T_c2w_detected):
-            # Frame rejected
-            self._current_object_pose = None
-            return
-
-        # Append new agreed uppon object pose
-        self._current_object_pose = T_o2w
-        self._object_poses_stack.append(T_o2w)
-
-        # Update extrinsics with new estimate
-        for i, cam_idx in enumerate(mv_detection.cam_indices):
-
-            if cam_idx != self.origin_cam_idx:  # never update origin camera
-                self._camera_poses = set_at(self._camera_poses, cam_idx, T_c2w_detected[i])
-                self._has_extrinsics[cam_idx] = True
-
-        # Store the accepted sample for bundle adjustment
-        self._samples.append(mv_detection)
-
-    def _disambiguate_poses(
-            self,
-            T_o2w_votes: xp.ndarray,
-            T_c2w_known: xp.ndarray,
-            T_o2c_known: xp.ndarray
-    ) -> xp.ndarray:
-        """
-        Resolve 180-degree PnP ambiguities using pose history.
-
-        PnP can have a 180-degree rotation ambiguity. This method uses the
-        recent pose history to determine which solution is more consistent.
-
-        Args:
-            T_o2w_votes: Initial object-to-world transforms (N, 4, 4)
-            T_c2w_known: Camera-to-world transforms for cameras with known extrinsics
-            T_o2c_known: Object-to-camera transforms for those cameras
-
-        Returns:
-            Disambiguated object-to-world transforms
-        """
         if len(self._object_poses_stack) == 0:
             return T_o2w_votes
 
-        # Compute reference rotation from history
-        history_transforms = xp.stack(list(self._object_poses_stack))
-        history_quats = quaternion_from_matrix(history_transforms)
-        q_ref = quaternion_average(history_quats)
+        # Get consensus from history
+        q_ref = quaternion_average(quaternion_from_matrix(xp.stack(list(self._object_poses_stack))))
 
-        # Get alternative PnP solutions (180-degree flip)
+        # Calculate flipped alternatives
         T_o2c_alt = flip_transform_180(T_o2c_known)
-        T_o2w_votes_alt = T_c2w_known @ T_o2c_alt
+        T_o2w_alt = T_c2w_known @ T_o2c_alt
 
-        # Compare distances to reference
-        q_votes = quaternion_from_matrix(T_o2w_votes)
-        q_votes_alt = quaternion_from_matrix(T_o2w_votes_alt)
+        # Distances
+        d_orig = quaternion_distance(quaternion_from_matrix(T_o2w_votes), q_ref)
+        d_alt = quaternion_distance(quaternion_from_matrix(T_o2w_alt), q_ref)
 
-        dist_original = quaternion_distance(q_votes, q_ref)
-        dist_alt = quaternion_distance(q_votes_alt, q_ref)
+        mask = xp.expand_dims(d_alt < d_orig, axis=(-1, -2))  # expand for (N, 1, 1) to match (N, 4, 4)
 
-        # Select closer solution
-        use_alt_mask = dist_alt < dist_original
-        T_o2w_votes = xp.where(use_alt_mask[:, None, None], T_o2w_votes_alt, T_o2w_votes)
-
-        nb_corrected = xp.sum(use_alt_mask)
-        if nb_corrected > 0:
-            logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
-
-        return T_o2w_votes
+        return xp.where(mask, T_o2w_alt, T_o2w_votes)
 
     def _consensus_poses_lenient(self, T_o2w_votes: xp.ndarray) -> xp.ndarray:
-        """
-        Find consensus object pose from multiple camera views using a more
-        lenient average method (Markley's method, no outlier filtering).
-        """
 
-        # Decompose transforms for q and t
-        r_stack, t_stack = decompose_transform_matrix(T_o2w_votes)
-        q_stack = quaternion_from_vector(r_stack)
-        q_avg = quaternion_average(q_stack)
-        t_avg = xp.median(t_stack, axis=0)
+        r, t = decompose_transform_matrix(T_o2w_votes)
+        q_stack = quaternion_from_vector(r)
 
-        # Re compose final transform
+        # Rough reference (median for T, eigen mean for Q)
+        t_ref = xp.median(t, axis=0)
+        q_ref = quaternion_average(q_stack)
+
+        d_trans = xp.linalg.norm(t - t_ref, axis=1)
+        d_rot = quaternion_distance(q_stack, q_ref)
+
+        # Bit larger thresholds
+        is_inlier = (d_trans < self._translational_thresh * 1.5) & (d_rot < self._angular_thresh_rad * 1.5)
+
+        # Re-calculate average using only inliers
+        if xp.sum(is_inlier) >= 2:
+            q_avg = quaternion_average(q_stack[is_inlier])
+            t_avg = xp.mean(t[is_inlier], axis=0) # mean is more precise than median for clean data
+        else:
+            # Fallback: data is noisy, just return the rough estimate
+            q_avg = q_ref
+            t_avg = t_ref
+
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
     def _consensus_poses_strict(self, T_o2w_votes: xp.ndarray) -> Optional[xp.ndarray]:
-        """
-        Find consensus object pose from multiple camera views using strict thresholds.
-        Uses IRLS-style outlier rejection.
-        """
 
-        # Decompose transforms for q and t
-        r_stack, t_stack = decompose_transform_matrix(T_o2w_votes)
-        q_stack = quaternion_from_vector(r_stack)
-        qt_stack = xp.concatenate([q_stack, t_stack], axis=1)
+        r, t = decompose_transform_matrix(T_o2w_votes)
+        qt = xp.concatenate([quaternion_from_vector(r), t], axis=1)
 
-        # IRLS-style filtering of the poses with multiple iterations
         q_avg, t_avg, success = average_qtposes(
-            qt_stack=qt_stack,
+            qt,
             thresh_radians=self._angular_thresh_rad,
             thresh_distance=self._translational_thresh,
             iters=3
         )
 
         if not success:
-            logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
-                         f" object pose among {qt_stack.shape[0]} views.")
             return None
-
-        # Re compose final transform
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
-    def _validate_frame_quality(
-            self,
-            frame_data: MultiviewDetection,
-            T_o2w: xp.ndarray,
-            T_c2w_new: xp.ndarray
-    ) -> bool:
+    def _validate_frame_quality(self, frame_data: MultiviewDetection, T_o2w: xp.ndarray, T_c2w_new: xp.ndarray) -> bool:
         """
-        Validate frame quality using reprojection error.
-
-        Args:
-            frame_data: Vectorized frame data
-            T_o2w: Object-to-world transform
-            T_c2w_new: New camera-to-world transforms
-
-        Returns:
-            True if frame passes quality check, False otherwise
+        Validates the frame by projecting the object (at estimated T_o2w) into the cameras (at inferred T_c2w_new).
         """
-        # Transform object points to world
+
         world_pts = transform_points(self._object_points, T_o2w)
 
-        # Project to cameras
+        # Subset of cameras involved
+        cams = frame_data.cam_indices
+        K_subset = self.rig.K[cams]
+        D_subset = self.rig.D[cams]
+
         T_w2c_new = invert_transform(T_c2w_new)
-        K_batch = self._K[frame_data.cam_indices]
-        D_batch = self._D[frame_data.cam_indices]
 
-        reproj_pts, reproj_mask = project_to_cameras(
-            points3d=world_pts,
-            T_w2c=T_w2c_new,
-            K=K_batch,
-            D=D_batch,
-            distortion_model=self._distortion_model
+        # TODO: use rig's first camera model?
+        model = self._distortion_model
+
+        reproj, mask = project_to_cameras_multi(
+            world_pts[None, ...],     # (1, N, 3)
+            T_w2c_new[:, None, ...],  # (C, 1, 4, 4)
+            K_subset,
+            D_subset,
+            distortion_model=model
+        )
+        # result is (C, 1, N, 2) -> flatten to (C, N, 2)
+        reproj = reproj[:, 0, :, :]
+        mask = mask[:, 0, :]
+
+        errs = reprojection_errors(
+            frame_data.points2D,
+            reproj,
+            visibility_mask=frame_data.visibility_mask * mask
         )
 
-        # Calculate reprojection error
-        effective_visibility = frame_data.visibility_mask * reproj_mask
+        return errs['rms_euclidean'] <= self._max_frame_rms_threshold
 
-        errors_dict = reprojection_errors(
-            points2d_observed=frame_data.points2D,
-            points2d_reprojected=reproj_pts,
-            visibility_mask=effective_visibility
-        )
+    def _prepare_ba_data(self, P):
+        """Unpacks sample deque into dense arrays for backend."""
+        C = self._nb_cameras
+        N = self._object_points.shape[0]
+        samples = list(self._samples_stack)[-P:]
 
-        frame_rms = errors_dict['rms_euclidean']
+        pts = np.zeros((C, P, N, 2), dtype=np.float32)
+        vis = np.zeros((C, P, N), dtype=bool)
+        poses = []
 
-        if frame_rms > self._max_frame_rms_threshold:
-            logger.debug(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
-            return False
+        for p, det in enumerate(samples):
+            # Fill padded arrays
+            for i, c_idx in enumerate(det.cam_indices):
+                pts[c_idx, p, :, :] = det.points2D[i]
+                vis[c_idx, p, :] = det.visibility_mask[i]
 
-        logger.debug(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
-        return True
+            # Initial guess for object pose
+            T_c2w = self.rig.T_c2w[det.cam_indices]
+            votes = T_c2w @ det.T_o2c
+            avg_pose = self._consensus_poses_lenient(votes)
 
+            poses.append(avg_pose)
 
-    def refine(self) -> bool:
-        """
-        Perform global three-stage bundle adjustment over all collected samples.
-
-        This implements a graduated non-convexity approach:
-        - Stage 1: Establish stable geometry with shared intrinsics and no distortion
-        - Stage 2: Refine per-camera intrinsics with simple distortion model
-        - Stage 3: Final polish with full distortion model
-
-        Handles memory constraints by reducing sample count if MemoryError occurs.
-
-        Returns:
-            True if bundle adjustment succeeded, False otherwise
-        """
-        if not all(self._has_extrinsics):
-            logger.error("[BA] Initial extrinsics have not been estimated yet.")
-            return False
-
-        P = self.sample_count
-        if P < self._min_detections:
-            logger.error(f"[BA] Not enough samples. Have {P}, need {self._min_detections}.")
-            return False
-
-        logger.debug(f"[BA] Starting 3-Stage Bundle Adjustment with {P} samples.")
-
-        ba_configs = self._create_ba_stage_configs()
-
-        current_P = P
-        while current_P >= self._min_detections:
-            try:
-                logger.info(f"[BA] Attempting Bundle Adjustment with {current_P} samples.")
-
-                self._prepare_ba_data(current_P)
-                final_results = self._run_multistage_ba(ba_configs)
-                self._store_ba_results(final_results)
-                logger.info(f"Bundle adjustment complete using {current_P} samples.")
-                return True
-
-            except MemoryError:
-                gc.collect()
-                logger.warning(f"[BA] Memory error with {current_P} samples. Reducing and retrying.")
-                current_P = int(current_P * 0.9)
-
-            except RuntimeError as e:
-                logger.error(f"[BA] {e}. Could not converge even with {current_P} samples. Aborting.")
-                return False
-
-        logger.error(f"[BA] Failed to complete bundle adjustment.")
-        return False
+        self._ba_points2d = xp.asarray(pts)
+        self._ba_visibility = xp.asarray(vis)
+        self._ba_object_poses = xp.stack(poses)
 
     def _create_ba_stage_configs(self) -> List[BundleAdjustmentConfig]:
-        """
-        Create configuration for all three stages of bundle adjustment.
-
-        Stage 1: Anchor to datasheet specs with shared intrinsics
-        Stage 2: Per-camera intrinsics with simple distortion
-        Stage 3: Full refinement with complete distortion model
-        """
-
         return [
-            # Stage 1: Global geometry with shared intrinsics, no distortion
             BundleAdjustmentConfig(
                 distortion_model='none',
                 fix_intrinsics=False,
@@ -590,13 +564,12 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=True,
                 radial_penalty=0.0,
-                sigma_f=10.0,  # Allow 10px deviation from datasheet
-                sigma_c=0.2,  # Lock principal point to center
-                sigma_d=1.0,  # Unused (distortion 'none')
-                sigma_r=10.0,  # Loose extrinsics (finding the pose)
-                sigma_t=1000.0,  # Loose translation
+                sigma_f=10.0,
+                sigma_c=0.2,
+                sigma_d=1.0,
+                sigma_r=10.0,
+                sigma_t=1000.0
             ),
-            # Stage 2: Per-camera intrinsics with simple distortion
             BundleAdjustmentConfig(
                 distortion_model='simple',
                 fix_intrinsics=False,
@@ -606,13 +579,12 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=False,
                 radial_penalty=2.0,
-                sigma_f=1.0,  # Keep close to global average from Stage 1
-                sigma_c=1.0,  # Allow slight PP shift per camera
-                sigma_d=0.1,  # Allow small distortion (prevent overfitting)
-                sigma_r=1.0,  # Allow extrinsics to adjust
-                sigma_t=50.0,
+                sigma_f=1.0,
+                sigma_c=1.0,
+                sigma_d=0.1,
+                sigma_r=1.0,
+                sigma_t=50.0
             ),
-            # Stage 3: Final polish with full distortion model
             BundleAdjustmentConfig(
                 distortion_model=self._distortion_model,
                 fix_intrinsics=False,
@@ -624,230 +596,68 @@ class MultiviewCalibrationTool:
                 radial_penalty=4.0,
                 sigma_f=1.0,
                 sigma_c=1.0,
-                sigma_d=0.05,  # Tighten distortion further
-                sigma_r=0.05,  # Approx 2.8 degrees
-                sigma_t=10.0,
+                sigma_d=0.05,
+                sigma_r=0.05,
+                sigma_t=10.0
             )
         ]
 
-    def _prepare_ba_data(self, P: int) -> None:
-        """Prepare data buffers for bundle adjustment."""
-
-        C = self.nb_cameras
-        N = self._object_points.shape[0]
-
-        # Get most recent samples
-        current_samples: List[MultiviewDetection] = list(self._samples)[-P:]
-
-        # Init buffers
-        pts2d_buf = np.zeros((C, P, N, 2), dtype=np.float32)
-        vis_buf = np.zeros((C, P, N), dtype=bool)
-        T_object_w_buf = []
-
-        for sample_idx, mv_detection in enumerate(current_samples):
-
-            cams_in_sample = mv_detection.cam_indices
-
-            # Fill buffers
-            for i, cam_idx in enumerate(cams_in_sample):
-                pts2d_buf[cam_idx, sample_idx, :, :] = mv_detection.points2D[i]
-                vis_buf[cam_idx, sample_idx, :] = mv_detection.visibility_mask[i]
-
-            # Estimate initial object poses for BA initialisation
-            T_o2c = mv_detection.T_o2c
-            T_c2w = self._camera_poses[cams_in_sample]
-            T_o2w_votes = T_c2w @ T_o2c
-
-            T_object_w_buf.append(self._consensus_poses_lenient(T_o2w_votes))
-
-        # Store as xp arrays
-        self._ba_points2d = xp.asarray(pts2d_buf)
-        self._ba_visibility = xp.asarray(vis_buf)
-        self._ba_object_poses = xp.stack(T_object_w_buf)
-        self._ba_num_samples = P
-
-
-    def _run_multistage_ba(self, configs: List[BundleAdjustmentConfig]) -> Dict:
-        """Run three-stage bundle adjustment."""
-
-        current_K = self._K
-        current_D = self._D
-        current_camera_poses = self._camera_poses
-        current_object_poses = self._ba_object_poses
-
-        results = None
-        stage_names = ["Anchoring to specs", "Per-camera refinement", "Final polish"]
-
-        for s, config in enumerate(configs):
-
-            logger.debug(f"[BA] >>> STAGE {s + 1}: {stage_names[s]} ({self._ba_num_samples} frames)")
-
-            # Create covariance matrices for this stage
-            cov_extr, cov_intr = covariance_from_std(
-                nb_cameras=self.nb_cameras,
-                distortion_model=config.distortion_model,
-                fix_aspect_ratio=config.fix_aspect_ratio,
-                shared_intrinsics=config.shared_intrinsics,
-                sigma_f=config.sigma_f,
-                sigma_c=config.sigma_c,
-                sigma_d=config.sigma_d,
-                sigma_r=config.sigma_r,
-                sigma_t=config.sigma_t
-            )
-
-            # Run bundle adjustment for this stage
-            success, results = run_bundle_adjustment(
-                K=current_K,
-                D=current_D,
-                cameras_poses=current_camera_poses,
-                images_sizes_hw=self._images_sizes_hw,
-                points2d_observed=self._ba_points2d,
-                visibility_mask=self._ba_visibility,
-                object_points=self._object_points,
-                object_poses=current_object_poses,
-                origin_cam_idx=self.origin_cam_idx,
-                distortion_model=config.distortion_model,
-                fix_intrinsics=config.fix_intrinsics,
-                fix_extrinsics=config.fix_extrinsics,
-                fix_object_points=config.fix_object_points,
-                fix_object_poses=config.fix_object_poses,
-                fix_aspect_ratio=config.fix_aspect_ratio,
-                shared_intrinsics=config.shared_intrinsics,
-                covariance_intrinsics=cov_intr,
-                covariance_extrinsics=cov_extr,
-                radial_penalty=config.radial_penalty,
-                stage=s+1
-            )
-
-            if not success:
-                raise RuntimeError(f"BA Stage {s} failed.")
-
-            # Use results as input for next stage
-            current_K = results['K_opt']
-            current_D = results['D_opt']
-            current_camera_poses = results['camera_poses_opt']
-            current_object_poses = results['object_poses_opt']
-
-        return results
-
-    def _store_ba_results(self, results: Dict) -> None:
-
-        self._refined_intrinsics = (results['K_opt'], results['D_opt'])
-        self._refined_cam_poses_c2w = results['camera_poses_opt']  # (C, 4, 4)
-        self._refined_object_poses_o2w = results['object_poses_opt']   # (P, 4, 4)
-
-        self._points2d_final = self._ba_points2d
-        self._visibility_final = self._ba_visibility
-
-        self._is_refined = True
-        self.volume_of_trust()
-        self._samples.clear()
-
-        # Clean up BA buffers
-        self._ba_points2d = None
-        self._ba_visibility = None
-        self._ba_object_poses = None
-
-    def volume_of_trust(
-            self,
-            threshold: float = 1.0,
-            iqr_factor: float = 1.5
-    ) -> Optional[Dict[str, Tuple[float, float]]]:
+    def volume_of_trust(self, threshold: float = 1.0, iqr: float = 1.5):
         """
-        Calculate the "volume of trust" - the 3D region with reliable reprojection.
-
-        This computes the bounding box of points with low reprojection error,
-        indicating the spatial region where the calibration is most accurate.
-
-        Args:
-            threshold: Error threshold in pixels
-            iqr_factor: IQR factor for outlier detection
-
-        Returns:
-            Dictionary with 'x', 'y', 'z' keys containing (min, max) tuples
+        Computes the volume where calibration is reliable.
         """
-
         if not self._is_refined:
             return None
 
-        # Transform all object poses to world coordinates
-        object_points_world = transform_points(self._object_points, self._refined_object_poses_o2w)
+        # Object points in world frame (P, N, 3)
+        obj_world = transform_points(self._object_points[None, ...], self._refined_object_poses)
 
-        # Invert all camera poses to world-to-camera
-        T_cam_w2c = invert_transform(self._refined_cam_poses_c2w)  # (C, 4, 4)
+        reproj, mask = self.rig.project(obj_world, distortion_model=self._distortion_model)
 
-        # Project all 3D points into all cameras
-        reprojected_pts, valid_depth_mask = project_to_cameras_multi(
-            object_points_world,
-            T_cam_w2c,
-            *self._refined_intrinsics,
-            distortion_model=self._distortion_model
-        )
+        vis = self._refined_visibility * mask
 
-        # Get reprojection errors
-        effective_visibility = self._visibility_final * valid_depth_mask
-
-        errors_dict = reprojection_errors(
-            self._points2d_final,
-            reprojected_pts,
-            effective_visibility,
+        errs = reprojection_errors(
+            self._ba_points2d,
+            reproj,
+            visibility_mask=vis,
             per_point_errors=True
         )
-        points_errors = errors_dict['mre_per_point']
 
-        # Compute reliable bounding box
-        volume = compute_bounds(
-            object_points_world,
-            points_errors,
-            error_threshold=threshold,
-            iqr_factor=iqr_factor
-        )
-        volume = {k: (float(v[0]), float(v[1])) for k, v in volume.items()}
-        if volume:
-            print("[ Volume of Trust ]")
-            print(f"X range: {volume['x'][0]:.2f} to {volume['x'][1]:.2f} mm")
-            print(f"Y range: {volume['y'][0]:.2f} to {volume['y'][1]:.2f} mm")
-            print(f"Z range: {volume['z'][0]:.2f} to {volume['z'][1]:.2f} mm")
-
-            self._volume_of_trust = volume
+        # Compute bounds based on low-error points
+        vol = compute_bounds(obj_world.reshape(-1, 3), errs['mre_per_point'], threshold, iqr)
+        self._volume_of_trust = {k: (float(v[0]), float(v[1])) for k, v in vol.items()}
 
         return self._volume_of_trust
 
     @property
     def sample_count(self) -> int:
-        """Number of samples currently stored for bundle adjustment."""
-        return len(self._samples)
+        return len(self._samples_stack)
 
     @property
-    def intrinsics(self) -> Tuple[xp.ndarray, xp.ndarray]:
-        if self._is_refined:
-            return self._refined_intrinsics
-        else:
-            return self._K, self._D
-
-    @property
-    def camera_poses(self) -> Optional[xp.ndarray]:
-        if self._is_refined:
-            return self._refined_cam_poses_c2w
-        elif all(self._has_extrinsics):
-            return self._camera_poses
-        else:
-            return None
+    def current_object_pose(self) -> Optional[xp.ndarray]:
+        """Most recent object pose in world coordinates."""
+        return self._current_object_pose
 
     @property
     def object_poses(self) -> Optional[xp.ndarray]:
         """
-        Get object poses.
-        Returns refined poses after BA, or the current pose history otherwise.
+        Returns object poses history.
+        If refined, returns the full BA optimised history.
+        If not, returns the recent online stack.
         """
-        if self._is_refined:
-            return self._refined_object_poses_o2w
-        elif len(self._object_poses_stack) > 0:
+        if self._is_refined and self._refined_object_poses is not None:
+            return self._refined_object_poses
+
+        if len(self._object_poses_stack) > 0:
             return xp.stack(list(self._object_poses_stack))
-        else:
-            return None
+
+        return None
 
     @property
-    def curent_object_pose(self) -> Optional[xp.ndarray]:
-        """Most recent object pose in world coordinates."""
-        return self._current_object_pose
+    def camera_poses(self) -> xp.ndarray:
+        """Returns the current world-to-camera transforms of the rig."""
+        return self.rig.T_w2c
+
+    @property
+    def refined(self) -> bool:
+        return self._is_refined

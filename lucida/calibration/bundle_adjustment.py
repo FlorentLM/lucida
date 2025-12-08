@@ -508,7 +508,7 @@ def _get_parameter_spec(
     return spec
 
 
-def _get_parameter_scales(spec, initial_params, images_sizes_hw):
+def _get_parameter_scales(spec, initial_params, images_sizes_wh):
     """Pure NumPy. Computes characteristic scales for optimiser."""
 
     cfg = spec['config']
@@ -526,7 +526,7 @@ def _get_parameter_scales(spec, initial_params, images_sizes_hw):
 
         for i in range(nb_intr_sets):
             cam_idx = 0 if is_shared else i
-            h, w = images_sizes_hw[cam_idx]
+            w, h = images_sizes_wh[cam_idx]
             offset = info['offset'] + i * size_per_set
             f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 1000.0
             f_scale = max(100.0, float(f_val))
@@ -558,7 +558,7 @@ def _get_parameter_scales(spec, initial_params, images_sizes_hw):
     return scales
 
 
-def _get_bounds(spec, images_sizes_hw):
+def _get_bounds(spec, images_sizes_wh):
     """
     Pure NumPy. Computes bounds for optimiser.
     """
@@ -574,7 +574,7 @@ def _get_bounds(spec, images_sizes_hw):
 
         for i in range(nb_sets):
             offset = info['offset'] + i * size_per_set
-            h, w = images_sizes_hw[0 if is_shared else i]
+            w, h = images_sizes_wh[0 if is_shared else i]
 
             # Intrinsic bounds (fx, fy, cx, cy)
             if cfg['fix_aspect_ratio']:
@@ -1196,7 +1196,7 @@ def run_bundle_adjustment(
         K: jnp.ndarray,
         D: jnp.ndarray,
         cameras_poses: jnp.ndarray,
-        images_sizes_hw: ArrayLike,
+        images_sizes_wh: ArrayLike,
         points2d_observed: jnp.ndarray,
         visibility_mask: jnp.ndarray,
         object_points: Optional[jnp.ndarray] = None,
@@ -1223,7 +1223,7 @@ def run_bundle_adjustment(
         K: Initial camera matrices (C, 3, 3)
         D: Initial distortion coefficients (C, nb_dist_coeffs)
         cameras_poses: Initial camera poses as T matrices (C, 4, 4)
-        images_sizes_hw: Image sizes (C, 2) or (2,) if shared
+        images_sizes_wh: Image sizes (C, 2) or (2,) if shared
         points2d_observed: Observed 2D points (C, P, N, 2)
         visibility_mask: Visibility mask (C, P, N)
         object_points: Initial 3D points (N, 3), or None
@@ -1307,12 +1307,12 @@ def run_bundle_adjustment(
     scales = _get_parameter_scales(
         spec=spec,
         initial_params=initial_params,
-        images_sizes_hw=images_sizes_hw
+        images_sizes_wh=images_sizes_wh
     )
 
     lb, ub = _get_bounds(
         spec=spec,
-        images_sizes_hw=images_sizes_hw
+        images_sizes_wh=images_sizes_wh
     )
     x0 = np.clip(x0, lb, ub)
 
