@@ -43,6 +43,7 @@ class SingleviewDetection:
     """
     Represents a single camera's detection of the calibration object.
     """
+    frame_idx: int
     cam_index: int
     T_o2c: xp.ndarray       # (4, 4)
     points2d: np.ndarray    # (N, 2)
@@ -54,6 +55,7 @@ class MultiviewDetection:
     """
     Represents a multi-camera detection of the calibration object.
     """
+    frame_idx: int
     cam_indices: xp.ndarray     # (n_C,)
     T_o2c: xp.ndarray           # (n_C, 4, 4)
     points2d: xp.ndarray        # (n_C, N, 2)
@@ -194,6 +196,7 @@ class MultiviewCalibrationTool:
 
         # Buffer
         self._detection_buffer[cam_idx][frame_idx] = SingleviewDetection(
+            frame_idx=frame_idx,
             cam_index=cam_idx,
             T_o2c=T_o2c,
             points2d=points_2d,
@@ -420,18 +423,28 @@ class MultiviewCalibrationTool:
         n_C = len(detections)
         N = self._object_points.shape[0]
 
+        frame_indices = np.zeros(n_C, dtype=np.int32)
         cam_indices = np.zeros(n_C, dtype=np.int32)
         T_o2c = np.zeros((n_C, 4, 4), dtype=np.float32)
         points2d = np.zeros((n_C, N, 2), dtype=np.float32)
         visibility_mask = np.zeros((n_C, N), dtype=bool)
 
         for i, det in enumerate(detections):
+            frame_indices[i] = det.frame_idx
             cam_indices[i] = det.cam_index
             T_o2c[i, :, :] = det.T_o2c
             points2d[i, det.points_ids, :] = det.points2d
             visibility_mask[i, det.points_ids] = True
 
-        return MultiviewDetection(cam_indices, T_o2c, points2d, visibility_mask)
+        assert np.all(frame_indices == frame_indices[0])
+
+        return MultiviewDetection(
+            frame_idx=frame_indices[0],
+            cam_indices=cam_indices,
+            T_o2c=T_o2c,
+            points2d=points2d,
+            visibility_mask=visibility_mask
+        )
 
     def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
 
@@ -539,11 +552,11 @@ class MultiviewCalibrationTool:
 
         if frame_rms > self._max_frame_rms_threshold:
             # logger.debug(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
-            print(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
+            print(f"[QUALITY_REJECT] Frame {frame_data.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
             return False
 
         # logger.debug(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
-        print(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
+        print(f"[ACCEPTED] Frame {frame_data.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
         return True
 
     def _prepare_ba_data(self, P):
