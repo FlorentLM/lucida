@@ -242,13 +242,11 @@ class MultiviewCalibrationTool:
             return
 
         mv_det = self._consolidate_frame_data(detections)
-        # print(f"[DEBUG] Frame has {len(detections)} detections, positioned cameras: {self._is_positioned}")
 
         # Identify which detecting cameras are already positioned in the rig
         # (we only use 'positioned' cameras to vote for the object pose)
         active_indices = mv_det.cam_indices
         is_known = self._is_positioned[active_indices]  # this mask is relative to active_indices
-        # print(f"[DEBUG] active={active_indices.tolist()}, is_known={is_known.tolist()}, sum={is_known.sum()}")
 
         if not xp.any(is_known):
             return
