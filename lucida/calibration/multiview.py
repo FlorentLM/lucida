@@ -137,7 +137,7 @@ class MultiviewCalibrationTool:
 
         # Object pose tracking (for 180 flip disambiguation)
         self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
-        self._object_poses_stack = deque(maxlen=20)
+        self._object_poses_stack = deque(maxlen=10)
 
         # Buffers
         self._detection_buffer: List[Dict[int, SingleviewDetection]] = [{} for _ in range(self._nb_cameras)]
@@ -187,6 +187,7 @@ class MultiviewCalibrationTool:
             points2d=points_2d,
             K=cam.K,
             D=cam.D,
+            refine_method='VVS'
         )
 
         if not success:

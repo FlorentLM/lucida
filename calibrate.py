@@ -20,6 +20,7 @@ from mokap.utils.datatypes import DetectionPayload
 # ──────────────────────────────────────────────────── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_BOARD = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
+DEFAULT_DIST_MODEL = 'simple'  # or even none? Basler lenses are pretty linear
 
 
 # TODO: get rid of this once debug done
@@ -39,7 +40,7 @@ DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),
     focal=65.0,
     pixel_pitch=3.45,
-    distortion_model="standard"
+    distortion_model=DEFAULT_DIST_MODEL
 )
 
 
@@ -65,13 +66,13 @@ def get_video_files(folder: Path) -> Tuple[List[Path], List[str], Path]:
     if not video_paths:
         raise FileNotFoundError(f"No .mp4 files found in {folder} or {out_dir}")
 
-    # cam_names = []
-    # for vp in video_paths:
-    #     parts = vp.stem.split("_")
-    #     if len(parts) >= 2:
-    #         cam_names.append(parts[-1] if len(parts[-1]) > 2 else parts[-2])
-    #     else:
-    #         cam_names.append(vp.stem)
+    cam_names = []
+    for vp in video_paths:
+        parts = vp.stem.split("_")
+        if len(parts) >= 2:
+            cam_names.append(parts[-2])
+        else:
+            cam_names.append(vp.stem)
 
     cam_names = ['avocado', 'coconut', 'banana', 'strawberry', 'blueberry']  # TODO: proper matching
 
@@ -154,14 +155,15 @@ def run_intrinsics(folder: Path,
         cameras.append(cam)
 
         # probably safer to use the simple model during online estimation
-        cam.distortion_model = 'simple'
+        cam.distortion_model = DEFAULT_DIST_MODEL
 
     tools = [
         MonocularCalibrationTool(
             camera=cam,
             calibration_board=DEFAULT_BOARD,
             min_samples=min_samples,
-            max_samples=min_samples * 2
+            max_samples=min_samples * 2,
+            distortion_model=DEFAULT_DIST_MODEL
         ) for cam in cameras
     ]
 
@@ -183,6 +185,7 @@ def run_intrinsics(folder: Path,
                 print("\n[Video End] Reached end of stream.")
                 break
 
+            # Skip redundant frames if requested
             if frame_idx % step != 0:
                 frame_idx += 1
                 continue
@@ -191,14 +194,14 @@ def run_intrinsics(folder: Path,
             any_refining = False
 
             for i, m in enumerate(tools):
+                # Always detect and try to register novel samples
                 m.detect(frames[i])
                 m.register_sample(min_area=0.1)
 
                 # State machine
                 if not refining[i]:
-                    system_stable = False
-                    # Check if we are ready to start optimising
-                    if m.coverage >= min_coverage and m.sample_count >= min_samples:
+                    system_stable = False  # not stable if still collecting
+                    if m.pct_coverage >= min_coverage and m.sample_count >= min_samples:
                         refining[i] = True
                         print(f"\n[Cam {cameras[i].name}] Target coverage reached. Starting refinement.")
                 else:
@@ -207,22 +210,29 @@ def run_intrinsics(folder: Path,
 
                     # Attempt re-calibration every 25 processed frames
                     if (frame_idx // step) % 25 == 0:
-                        success = m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
+                        success = m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True,
+                                                       distortion_model=DEFAULT_DIST_MODEL)
 
                         if success:
                             curr_err = np.nanmean(m.intrinsics_rmse_per_view)
+
                             if curr_err < best_errors[i]:
                                 frames_no_imp[i] = 0
                                 best_errors[i] = curr_err
                             else:
+                                # if individual cam hasn't improved in X frames it contributes to stability
                                 if frames_no_imp[i] < stabilize_frames:
                                     system_stable = False
                         else:
                             system_stable = False
 
-            # Termination condition
+            # Check stability
+            # System is stable if everyone who is refining has stopped improving,
+            # and everyone is refining (or we decided to stop waiting for laggards?)
+            # if all active cameras are stable, we quit.
             if system_stable and any_refining:
-                print(f"\n[Stable] No improvement for {stabilize_frames} frames.")
+                # don't exit if some cameras are lagging significantly in collection unless video is ending
+                print(f"[Stable] No improvement for {stabilize_frames} frames.")
                 break
 
             # Print status line
@@ -243,7 +253,7 @@ def run_intrinsics(folder: Path,
         for c in caps: c.release()
 
     # Final polish
-    print("\n\nFinalizing Intrinsics (Standard Model)...")
+    print("\n\nFinalizing Intrinsics")
     results = {}
 
     for i, m in enumerate(tools):
@@ -311,7 +321,7 @@ def run_extrinsics(folder: Path,
         else:
             try:
                 K, D = load_old_intrinsics(work_dir, name)
-                intrinsics = Intrinsics(K=K, D=D, distortion_model='standard', image_size=(1440, 1080))
+                intrinsics = Intrinsics(K=K, D=D, distortion_model=DEFAULT_DIST_MODEL, image_size=(1440, 1080))
                 cam = CameraModel(
                     intrinsics=intrinsics,
                     extrinsics=Extrinsics(),
@@ -346,7 +356,7 @@ def run_extrinsics(folder: Path,
         origin_cam=origin_cam,
         min_samples=min_samples,
         max_samples=min_samples * 2,
-        distortion_model='standard'
+        distortion_model=DEFAULT_DIST_MODEL
     )
 
     caps = open_cameras(video_paths)
@@ -362,58 +372,64 @@ def run_extrinsics(folder: Path,
                 frames.append(fr if ret else None)
 
             if any(f is None for f in frames):
-                break
+                break  # Video ended
 
             if frame_idx % step != 0:
                 frame_idx += 1
                 continue
 
-            # Detect and track coverage
-            detections = [(None, None)] * C
-            for i, m in enumerate(mono_tools):
-                m.detect(frames[i])
+            # Detect
+            detections = [None] * C
+            for i, img in enumerate(frames):
+                mono_tools[i].detect(img)
+                if mono_tools[i].has_detection:
+                    detections[i] = mono_tools[i].detection
 
-                # Registering the sample to update coverage
-                if m.has_detection:
-                    m.register_sample(min_area=0.1)
-                    detections[i] = m.detection  # (points2d, points_ids)
+            # Register decision (coverage hunt + buffer fill)
+            should_add = False
 
-            # Decision: send to Multiview Tool?
-
-            # Do we have enough cameras seeing the board?
-            active_views = sum(1 for d in detections if d[0] is not None)
-
-            if active_views >= 2:
-                # is the rig full?
-                if mv_tool.sample_count < mv_tool._min_samples * 2:
-
-                    for i, det in enumerate(detections):
-                        pts, ids = det
-                        if pts is not None:
-                            payload = DetectionPayload(
-                                frame_idx=frame_idx,
-                                points2D=pts,
-                                pointsIDs=ids
-                            )
-                            # Register with MV tool
-                            mv_tool.register_sample(cam_id=i, detection=payload)
-
-            # All cameras should have decent coverage
+            # Are all cameras covered enough?
             all_covered = all(m.coverage >= min_coverage for m in mono_tools)
 
+            if not all_covered:
+                # Add if it helps a camera that needs coverage
+                for i, m in enumerate(mono_tools):
+                    if m.coverage < min_coverage and detections[i]:
+                        if m.register_sample(min_area=0.1):
+                            should_add = True
+                            break
+            elif mv_tool.sample_count < min_samples:
+                # Coverage done, just filling the BA buffer
+                should_add = True
+
+            # Add to MultiView tool
+            if should_add:
+                # Must have at least 2 views for useful extrinsics
+                views = sum(1 for d in detections if d is not None)
+                if views >= 2:
+                    for i, det in enumerate(detections):
+                        if det:
+                            payload = DetectionPayload(
+                                frame_idx=frame_idx,
+                                points2D=det[0],
+                                pointsIDs=det[1]
+                            )
+                            mv_tool.register_sample(i, payload)
+
+            # Check termination
             if all_covered and mv_tool.sample_count >= min_samples:
-                print("\n[Ready] Sufficient coverage and BA samples collected.")
+                print("[Ready] Sufficient coverage and BA samples collected.")
                 break
 
             # Status
             if frame_idx > 0 and (frame_idx // step) % 10 == 0:
-                cov_str = ", ".join([f"{m.coverage:.0f}%".rjust(3) for m in mono_tools])
+                cov_str = ", ".join([f"{m.coverage:.0f}%".rjust(4) for m in mono_tools])
                 print(f"\rFrame {frame_idx} | BA Samples: {mv_tool.sample_count} | Coverage: [{cov_str}]", end="")
 
             frame_idx += 1
 
     except KeyboardInterrupt:
-        print("\n[Interrupt] Stopping collection.")
+        print("[Interrupt] Stopping collection.")
     finally:
         for c in caps: c.release()
 
