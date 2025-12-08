@@ -10,10 +10,9 @@ from mokap.geometry.backend import xp, ArrayLike, set_at
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.utils import ChessBoard, CharucoBoard
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.solvers import solve_pnp
-
-from mokap.utils.datatypes import DetectionPayload
 
 from mokap.geometry import (
     project_to_cameras,
@@ -33,9 +32,6 @@ from mokap.geometry import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-# TODO: get rid of DetectionPayload dataclass
 
 
 @dataclass
@@ -98,7 +94,7 @@ class MultiviewCalibrationTool:
             calibration_board: Union['ChessBoard', 'CharucoBoard'],
             origin_cam: Optional[Union[int, str]] = None,
             min_samples: int = 100,
-            max_samples: int = 500,
+            max_samples: int = 300,
             angular_thresh_deg: float = 10.0,
             translational_thresh: float = 10.0,  # in object_points' units
             distortion_model: DistortionModel = 'standard'      # TODO: Should probably get rid of this, what's the use case??
@@ -118,6 +114,12 @@ class MultiviewCalibrationTool:
         self.rig = rig
         self._nb_cameras = len(self.rig)
         self.origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
+
+        self.calibration_board = calibration_board
+        if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
+            self.detectors = [ChessboardDetector(calibration_board, track_coverage=True) for _ in range(self._nb_cameras)]
+        else:
+            self.detectors = [CharucoDetector(calibration_board, track_coverage=True) for _ in range(self._nb_cameras)]
 
         self._distortion_model = distortion_model
 
@@ -161,16 +163,28 @@ class MultiviewCalibrationTool:
         self._refined_points2d: Optional[xp.ndarray] = None
         self._refined_visibility: Optional[xp.ndarray] = None
 
-    def register_sample(self, cam_id: Union[str, int], detection: DetectionPayload):
+    def process_frame(self, cam_idx: Union[str, int], frame_idx: int, frame: ArrayLike) -> bool:
+        """
+        Detects board in frame, updates coverage, and registers sample if valid.
+        """
+        det = self.detectors[cam_idx]
+        cam = self.rig[cam_idx]
+
+        points2d, ids = det.detect(frame, K=cam.K, D=cam.D)
+
+        if points2d is None:
+            return False
+
+        self._register_sample(cam_idx, frame_idx, points2d, ids)
+
+        return True
+
+    def _register_sample(self, cam_id: Union[str, int], frame_idx: int, points2d: np.ndarray, points_ids: np.ndarray):
         """
         Register a detection.
         """
 
-        frame_idx = detection.frame_idx
-        points_2d = detection.points2D
-        points_ids = detection.pointsIDs
-
-        if points_2d is None or points_ids is None:
+        if points2d is None or points_ids is None:
             return
 
         if len(points_ids) < 4:
@@ -183,7 +197,7 @@ class MultiviewCalibrationTool:
 
         success, T_o2c, errors_dict = solve_pnp(
             points3d=self._object_points[points_ids],
-            points2d=points_2d,
+            points2d=points2d,
             K=cam.K,
             D=cam.D,
             refine_method='VVS'
@@ -199,7 +213,7 @@ class MultiviewCalibrationTool:
             frame_idx=frame_idx,
             cam_index=cam_idx,
             T_o2c=T_o2c,
-            points2d=points_2d,
+            points2d=points2d,
             points_ids=points_ids
         )
 
@@ -216,7 +230,7 @@ class MultiviewCalibrationTool:
 
             # Need at least 2 cameras to do stereo consensus
             if len(detections) >= 2:
-                self._process_frame(detections)
+                self._estimate_poses(detections)
 
     def _find_stale_frames(self) -> List[int]:
         valid_indices = self._current_frame_indices[self._current_frame_indices >= 0]
@@ -233,7 +247,7 @@ class MultiviewCalibrationTool:
 
         return [f for f in pending_frames if f < global_min]
 
-    def _process_frame(self, detections: List[SingleviewDetection]):
+    def _estimate_poses(self, detections: List[SingleviewDetection]):
         """
         Estimates object pose from consensus and updates CameraRig.
         """
@@ -665,6 +679,11 @@ class MultiviewCalibrationTool:
 
         return self._volume_of_trust
 
+    def clear_samples(self):
+        [d.coverage_monitor.clear_grid() for d in self.detectors]
+        self._samples_stack.clear()
+        self._object_poses_stack.clear()
+
     @property
     def sample_count(self) -> int:
         return len(self._samples_stack)
@@ -697,3 +716,7 @@ class MultiviewCalibrationTool:
     @property
     def refined(self) -> bool:
         return self._is_refined
+
+    @property
+    def coverage(self) -> List[float]:
+        return [d.current_coverage for d in self.detectors]

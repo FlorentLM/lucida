@@ -10,11 +10,111 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class CoverageMonitor:
+    """
+    Tracks distribution of detected points across the image plane using a grid.
+    # TODO: Reimplement the old area (non-grid) based monitor, which would still be useful for well behaved lenses
+    """
+
+    def __init__(self, grid_cells: int = 15, gamma: float = 2.0):
+
+        self._nb_grid_cells = grid_cells
+        self._cells_gamma = gamma
+
+        self._img_size: Optional[np.ndarray] = None
+
+        self._grid_shape: Optional[np.ndarray] = None
+        self._cumul_grid: Optional[np.ndarray] = None
+        self._temp_grid: Optional[np.ndarray] = None
+        self._grid_weights: Optional[np.ndarray] = None
+
+    def update(self, points: np.ndarray, image_size: Tuple[int, int]) -> float:
+        """
+        Updates the coverage grid with new points.
+        Returns the percentage of *new* weighted area covered by this frame.
+        """
+        h, w = image_size
+
+        # Initialise or resize grid if resolution changes
+        if self._img_size != image_size:
+            self._reset_grid(image_size)
+
+        if len(points) == 0:
+            return 0.0
+
+        # Map points to grid coordinates
+        scale = self._grid_shape / (h, w)  # (grid_h/h, grid_w/w)
+        cells_indices = (points * np.flip(scale)).astype(np.int32)
+        cells_indices = np.clip(cells_indices, [0, 0], self._grid_shape - 1)
+
+        # Mark transient grid
+        rows, cols = cells_indices[:, 1], cells_indices[:, 0]
+        self._temp_grid.fill(False)
+        self._temp_grid[rows, cols] = True
+
+        # Calculate weight of NEW cells only
+        novel_cells = self._temp_grid & (~self._cumul_grid)
+        novel_weight = self._grid_weights[novel_cells].sum()
+        total_weight = self._grid_weights.sum()
+
+        # Update cumulative state
+        self._cumul_grid |= self._temp_grid
+
+        return float(novel_weight / total_weight) * 100.0
+
+    @property
+    def coverage_percentage(self) -> float:
+
+        if self._cumul_grid is None:
+            return 0.0
+
+        return float(np.sum(self._cumul_grid) / self._cumul_grid.size) * 100.0
+
+    def _reset_grid(self, image_size):
+        h, w = image_size
+        self._img_size = image_size
+
+        # Aspect ratio aware grid
+        self._grid_shape = np.array(
+            [self._nb_grid_cells, int(np.round((w / h) * self._nb_grid_cells))],
+            dtype=np.int32
+        )
+
+        self._cumul_grid = np.zeros(self._grid_shape, dtype=bool)
+        self._temp_grid = np.zeros(self._grid_shape, dtype=bool)
+
+        # Precompute radial weights (center is less valuable than corners)
+        grid_h, grid_w = self._grid_shape
+
+        ys, xs = np.meshgrid(
+            (np.arange(grid_h) + 0.5) / grid_h,
+            (np.arange(grid_w) + 0.5) / grid_w,
+            indexing='ij'
+        )
+
+        # Distance from center (0.5, 0.5)
+        dist = np.sqrt((xs - 0.5) ** 2 + (ys - 0.5) ** 2)
+        max_dist = np.sqrt(0.5 ** 2 + 0.5 ** 2)
+        norm_dist = dist / max_dist
+
+        # Simple weighting
+        min_weight = 0.25
+        self._grid_weights = min_weight + (1 - min_weight) * (norm_dist ** self._cells_gamma)
+
+    def clear_grid(self):
+        if self._cumul_grid is not None:
+            self._cumul_grid.fill(False)
+        if self._temp_grid is not None:
+            self._temp_grid.fill(False)
+
+
+
 class ChessboardDetector:
 
     def __init__(self,
                  board: 'ChessBoard',
-                 downsample_size: int = 480
+                 downsample_size: int = 480,
+                 track_coverage: bool = False
                  ):
 
         self._board = board
@@ -43,6 +143,10 @@ class ChessboardDetector:
             20,  # max iterations
             0.1  # epsilon is the minimum allowed movement (in pixels) of a point from one iteration to the next
         )
+
+        self.coverage_monitor = CoverageMonitor() if track_coverage else None
+        self._last_frame_coverage_gain = 0.0
+
 
     def detect(
             self,
@@ -92,19 +196,34 @@ class ChessboardDetector:
         # we want (N, 2)
         points2d_coords = chessboard_points.reshape(-1, 2).astype(np.float32)
 
+        if self.coverage_monitor and points2d_coords is not None:
+            self._last_frame_coverage_gain = self.coverage_monitor.update(
+                points=points2d_coords,
+                image_size=(h_full, w_full)
+            )
+
         return points2d_coords, self._points2d_ids
 
     @property
     def board(self) -> 'ChessBoard':
         return self._board
 
+    @property
+    def current_coverage(self) -> float:
+        return self.coverage_monitor.coverage_percentage if self.coverage_monitor else 0.0
+
+    @property
+    def last_gain(self) -> float:
+        return self._last_frame_coverage_gain
+
 
 class CharucoDetector(ChessboardDetector):
 
     def __init__(self,
-                 board: 'CharucoBoard'
+                 board: 'CharucoBoard',
+                 track_coverage: bool = False
                  ):
-        super().__init__(board)
+        super().__init__(board, track_coverage=track_coverage)
 
         self._board = board
 
@@ -193,8 +312,15 @@ class CharucoDetector(ChessboardDetector):
             except cv2.error as e:
                 logger.error(e)
 
+        if self.coverage_monitor and chessboard_points is not None:
+            h, w = frame.shape[:2]
+            self._last_frame_coverage_gain = self.coverage_monitor.update(
+                points=chessboard_points[:, 0, :],
+                image_size=(h, w)
+            )
+
         return chessboard_points[:, 0, :], chessboard_points_ids[:, 0]
 
     @property
-    def board(self) -> 'ChessBoard':
+    def board(self) -> 'CharucoBoard':
         return self._board

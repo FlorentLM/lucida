@@ -37,9 +37,9 @@ class MonocularCalibrationTool:
         self.calibration_board = calibration_board
 
         if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
-            self.detector = ChessboardDetector(self.calibration_board)
+            self.detector = ChessboardDetector(self.calibration_board, track_coverage=True)
         else:
-            self.detector = CharucoDetector(self.calibration_board)
+            self.detector = CharucoDetector(self.calibration_board, track_coverage=True)
 
         self._min_pts = 6
         self._min_samples = min_samples
@@ -65,71 +65,6 @@ class MonocularCalibrationTool:
         # Deques to store all samples
         self._points2d_stack: deque = deque(maxlen=self._max_samples)
         self._points_ids_stack: deque = deque(maxlen=self._max_samples)
-
-        # Grid coverage logic
-        self._grid_shape = None
-        self._cumul_grid = None
-        self._temp_grid = None
-        self._grid_weights = None
-
-        # Initialise grid if the camera already has a resolution
-        if self.camera.width > 0 and self.camera.height > 0:
-            self._update_grid((self.camera.height, self.camera.width))
-
-    def _update_grid(self, imsize_hw):
-        """Internal method to update grid coverage arrays."""
-        h, w = imsize_hw
-
-        if self.camera.height != h or self.camera.width != w:
-            self.camera.image_size = (w, h)
-
-        self._grid_shape = np.array(
-            [self._nb_grid_cells, int(np.round((w / h) * self._nb_grid_cells))],
-            dtype=np.uint32)
-
-        self._cumul_grid = np.zeros(self._grid_shape, dtype=bool)
-        self._temp_grid = np.zeros(self._grid_shape, dtype=bool)
-
-        # Weight based on distance from center
-        grid_h, grid_w = self._grid_shape
-        cell_h = h / grid_h
-        cell_w = w / grid_w
-
-        xs = (np.arange(grid_w) + 0.5) * cell_w
-        ys = (np.arange(grid_h) + 0.5) * cell_h
-        grid_x, grid_y = np.meshgrid(xs, ys)
-
-        center_x, center_y = w / 2, h / 2
-        distances = np.sqrt((grid_x - center_x) ** 2 + (grid_y - center_y) ** 2)
-        max_distance = np.sqrt(center_x ** 2 + center_y ** 2)
-        norm_dist = distances / max_distance
-
-        self._grid_weights = self._min_cells_weight + (1 - self._min_cells_weight) * (norm_dist ** self._cells_gamma)
-
-    def _compute_new_area(self) -> float:
-        """Calculates the percentage of new area covered by the current sample."""
-        if not self.has_detection or self._grid_shape is None:
-            return 0.0
-
-        scale = self._grid_shape / (self.camera.height, self.camera.width)
-
-        # Convert and clip pixel coords to grid coords
-        cells_indices = (self._points2d * np.flip(scale)).astype(np.int32)
-        cells_indices = np.clip(cells_indices, [0, 0], self._grid_shape - 1)
-
-        rows = cells_indices[:, 1]
-        cols = cells_indices[:, 0]
-
-        self._temp_grid[rows, cols] = True
-
-        novel_cells = self._temp_grid & (~self._cumul_grid)
-        novel_weight = self._grid_weights[novel_cells].sum()
-        total_weight = self._grid_weights.sum()
-
-        self._cumul_grid |= self._temp_grid
-        self._temp_grid.fill(False)
-
-        return float(novel_weight / total_weight) * 100
 
     def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
         """
@@ -219,16 +154,6 @@ class MonocularCalibrationTool:
         return len(self._points2d_stack)
 
     @property
-    def grid(self) -> np.ndarray:
-        return self._cumul_grid
-
-    @property
-    def coverage(self) -> float:
-        if self._cumul_grid is None:
-            return 0.0
-        return float(np.sum(self._cumul_grid) / self._cumul_grid.size) * 100.0
-
-    @property
     def pose_rmse(self) -> float:
         """RMSE for the pose estimation in the current frame."""
         if not self._pose_valid:
@@ -243,42 +168,29 @@ class MonocularCalibrationTool:
             return np.atleast_1d([np.inf])
         return np.atleast_1d(val)
 
-    def detect(self, frame: ArrayLike) -> bool:
+    def process_frame(self, frame: ArrayLike, min_area: float = -1.0) -> bool:
         """
         Runs the detector on the frame and updates internal state.
         """
 
         frame = np.asarray(frame)
-        h, w = frame.shape[:2]
-
-        # Update resolution if changed
-        if self.camera.width != w or self.camera.height != h or self._grid_shape is None:
-            self._update_grid((h, w))
 
         # passing K and D (if we have them) helps Charuco refinement (ignored for Chessboards)
         self._points2d, self._points_ids = self.detector.detect(
-            frame,
+            frame=frame,
             K=self.camera.K if self._has_initial_guess else None,
             D=self.camera.D if self._has_initial_guess else None,
             refine_markers=True,
             refine_points=True
         )
-        success = self._points2d is not None
 
         # Invalidate pose until recomputed
         self._pose_valid = False
 
-        return success
-
-    def register_sample(self, min_area: float = 2.0) -> bool:
-        """
-        Adds the current detection to the calibration stack if it adds enough coverage.
-        """
-
-        if not self.has_detection:
+        if self._points2d is None:
             return False
 
-        if min_area <= 0 or self._compute_new_area() > min_area:
+        if min_area <= 0 or self.detector.last_gain > min_area:
             self._points2d_stack.append(self._points2d[np.newaxis, ...])
             self._points_ids_stack.append(self._points_ids[np.newaxis, ...])
             return True
@@ -381,13 +293,7 @@ class MonocularCalibrationTool:
         """Resets intrinsics to the initial state (e.g. estimated from specs)."""
         self.camera.intrinsics = self._initial_intrinsics.copy()
 
-    def clear_grid(self):
-        if self._cumul_grid is not None:
-            self._cumul_grid.fill(False)
-        if self._temp_grid is not None:
-            self._temp_grid.fill(False)
-
     def clear_samples(self):
-        self.clear_grid()
+        self.detector.coverage_monitor.clear_grid()
         self._points2d_stack.clear()
         self._points_ids_stack.clear()

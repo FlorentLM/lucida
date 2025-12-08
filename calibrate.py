@@ -11,16 +11,14 @@ from lucida.core.model import CameraModel
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
-
 from lucida.calibration.monocular import MonocularCalibrationTool
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.utils import CharucoBoard
-from mokap.utils.datatypes import DetectionPayload
 
 # ──────────────────────────────────────────────────── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_BOARD = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
-DEFAULT_DIST_MODEL = 'simple'  # or even none? Basler lenses are pretty linear
+DEFAULT_DIST_MODEL = 'standard'  # or even none? Basler lenses are pretty linear
 
 
 # TODO: get rid of this once debug done
@@ -93,12 +91,10 @@ def print_report(errors: Dict[str, float], title: str = "Report"):
     print("────────────────────────────────")
 
 
-def print_intrinsics_details(names: List[str], tools: List[MonocularCalibrationTool]):
+def print_intrinsics_details(cameras: List[CameraModel]):
     """Prints detailed intrinsic parameters."""
     print("\n─── Intrinsics ───")
-    for name, tool in zip(names, tools):
-        # We access the camera model inside the tool
-        cam = tool.camera
+    for cam in cameras:
 
         K = cam.K
         D = cam.D
@@ -108,7 +104,7 @@ def print_intrinsics_details(names: List[str], tools: List[MonocularCalibrationT
         # Flatten and format distortion coeffs
         d_str = ", ".join([f"{x:.3f}" for x in D.flatten()])
 
-        print(f"[{name}]")
+        print(f"[{cam.name}]")
         if np.isclose(fx, fy, rtol=0.01):
             print(f"  Focal:   f={fx:.2f}")
         else:
@@ -195,13 +191,12 @@ def run_intrinsics(folder: Path,
 
             for i, m in enumerate(tools):
                 # Always detect and try to register novel samples
-                m.detect(frames[i])
-                m.register_sample(min_area=0.1)
+                m.process_frame(frames[i], min_area=-1)
 
                 # State machine
                 if not refining[i]:
                     system_stable = False  # not stable if still collecting
-                    if m.pct_coverage >= min_coverage and m.sample_count >= min_samples:
+                    if m.detector.current_coverage >= min_coverage and m.sample_count >= min_samples:
                         refining[i] = True
                         print(f"\n[Cam {cameras[i].name}] Target coverage reached. Starting refinement.")
                 else:
@@ -210,8 +205,7 @@ def run_intrinsics(folder: Path,
 
                     # Attempt re-calibration every 25 processed frames
                     if (frame_idx // step) % 25 == 0:
-                        success = m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True,
-                                                       distortion_model=DEFAULT_DIST_MODEL)
+                        success = m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
 
                         if success:
                             curr_err = np.nanmean(m.intrinsics_rmse_per_view)
@@ -241,7 +235,7 @@ def run_intrinsics(folder: Path,
                 for i in range(C):
                     state = "Refining" if refining[i] else "Collecting"
                     err_s = f"{best_errors[i]:.3f}" if best_errors[i] != np.inf else "-"
-                    cov_s = f"{tools[i].coverage:.0f}%"
+                    cov_s = f"{tools[i].detector.current_coverage:.0f}%"
                     stats.append(f"{cameras[i].name}: {state} ({cov_s}, {err_s} px)")
                 print(f"\rFrame {frame_idx} | " + " | ".join(stats), end="")
 
@@ -269,7 +263,7 @@ def run_intrinsics(folder: Path,
             print(f"  Skipping '{name}': Not enough samples.")
 
     print_report(results, "Final Intrinsic RMSE")
-    print_intrinsics_details(cam_names, tools)
+    print_intrinsics_details(cameras)
 
     if confirm_save("Overwrite intrinsic files in calibration folder?"):
         for cam in cameras:
@@ -339,28 +333,16 @@ def run_extrinsics(folder: Path,
                 cameras.append(cam)
 
     # Setup tools
-
     rig = CameraRig(cameras)
-
-    # Monocular tools are still needed for detection and coverage tracking
-    mono_tools = [
-        MonocularCalibrationTool(
-            camera=cam,
-            calibration_board=DEFAULT_BOARD
-        ) for cam in rig
-    ]
 
     mv_tool = MultiviewCalibrationTool(
         rig=rig,
         calibration_board=DEFAULT_BOARD,
         origin_cam=origin_cam,
         min_samples=min_samples,
-        max_samples=min_samples * 2,
         distortion_model=DEFAULT_DIST_MODEL
     )
-
     caps = open_cameras(video_paths)
-    C = len(caps)
     frame_idx = 0
 
     try:
@@ -372,58 +354,33 @@ def run_extrinsics(folder: Path,
                 frames.append(fr if ret else None)
 
             if any(f is None for f in frames):
-                break  # Video ended
+                break
 
             if frame_idx % step != 0:
                 frame_idx += 1
                 continue
 
-            # Detect
-            detections = [None] * C
-            for i, img in enumerate(frames):
-                mono_tools[i].detect(img)
-                if mono_tools[i].has_detection:
-                    detections[i] = mono_tools[i].detection
+            detections_count = 0
 
-            # Register decision (coverage hunt + buffer fill)
-            should_add = False
+            for i, frame in enumerate(frames):
+                if frame is not None:
+                    found = mv_tool.process_frame(i, frame_idx, frame)
+                    if found:
+                        detections_count += 1
 
-            # Are all cameras covered enough?
-            all_covered = all(m.coverage >= min_coverage for m in mono_tools)
+            cov = [det.current_coverage for det in mv_tool.detectors]
 
-            if not all_covered:
-                # Add if it helps a camera that needs coverage
-                for i, m in enumerate(mono_tools):
-                    if m.coverage < min_coverage and detections[i]:
-                        if m.register_sample(min_area=0.1):
-                            should_add = True
-                            break
-            elif mv_tool.sample_count < min_samples:
-                # Coverage done, just filling the BA buffer
-                should_add = True
+            # We assume coverage is good if all cameras meet the threshold
+            all_covered = all(c >= min_coverage for c in cov)
 
-            # Add to MultiView tool
-            if should_add:
-                # Must have at least 2 views for useful extrinsics
-                views = sum(1 for d in detections if d is not None)
-                if views >= 2:
-                    for i, det in enumerate(detections):
-                        if det:
-                            payload = DetectionPayload(
-                                frame_idx=frame_idx,
-                                points2D=det[0],
-                                pointsIDs=det[1]
-                            )
-                            mv_tool.register_sample(i, payload)
-
-            # Check termination
+            # 3. Termination Check
             if all_covered and mv_tool.sample_count >= min_samples:
                 print("[Ready] Sufficient coverage and BA samples collected.")
                 break
 
             # Status
             if frame_idx > 0 and (frame_idx // step) % 10 == 0:
-                cov_str = ", ".join([f"{m.coverage:.0f}%".rjust(4) for m in mono_tools])
+                cov_str = ", ".join([f"{c:.0f}%".rjust(4) for c in cov])
                 print(f"\rFrame {frame_idx} | BA Samples: {mv_tool.sample_count} | Coverage: [{cov_str}]", end="")
 
             frame_idx += 1
@@ -431,7 +388,8 @@ def run_extrinsics(folder: Path,
     except KeyboardInterrupt:
         print("[Interrupt] Stopping collection.")
     finally:
-        for c in caps: c.release()
+        for c in caps:
+            c.release()
 
     if mv_tool.sample_count < 10:
         print("[Error] Not enough common samples found for Bundle Adjustment.")
@@ -455,7 +413,7 @@ def run_extrinsics(folder: Path,
         pos = cam.extrinsics.position
         print(f"[{cam.name}] Pos: [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}]")
 
-    print_intrinsics_details(cam_names, mono_tools)
+    print_intrinsics_details(cameras)
 
     if confirm_save("Save Rig (Extrinsics + Refined Intrinsics)?"):
 
