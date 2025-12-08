@@ -405,8 +405,6 @@ class MultiviewCalibrationTool:
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]   # BA returns c2w
-
-                # Update distortion model string if changed # TODO: Not sure I want to keep this possibility
                 if self._distortion_model != cam.distortion_model:
                     cam.distortion_model = self._distortion_model
 
