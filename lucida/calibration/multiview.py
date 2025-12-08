@@ -3,15 +3,14 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Dict, Optional, List, Tuple
 import gc
-import psutil
 
 import numpy as np
 from mokap.geometry.backend import xp, ArrayLike, set_at
 
-from mokap.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
-from mokap.calibration.common import solve_pnp_robust
+from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
+from lucida.calibration.solvers import solve_pnp
+from lucida.core.commons import DistortionModel
 
-from mokap.utils.datatypes import DetectionPayload, DistortionModel
 from mokap.geometry import (
     project_to_cameras,
     reprojection_errors,
@@ -231,7 +230,7 @@ class MultiviewCalibrationTool:
             return
 
         # Estimate object-to-camera pose
-        success, T_o2c, errors_dict = solve_pnp_robust(
+        success, T_o2c, errors_dict = solve_pnp(
             points3d=self._object_points[detection.pointsIDs],
             points2d=detection.points2D,
             K=self._K[cam_idx],
