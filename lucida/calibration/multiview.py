@@ -617,7 +617,7 @@ class MultiviewCalibrationTool:
         vis = self._refined_visibility * mask
 
         errs = reprojection_errors(
-            self._ba_points2d,
+            self._refined_points2d,
             reproj,
             visibility_mask=vis,
             per_point_errors=True
