@@ -4,7 +4,8 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 from mokap.geometry.backend import xp, ArrayLike
 
 from lucida.core.commons import CoordinateSystem, Versioned, IOMixin, synchronized
-from core import Intrinsics, Extrinsics
+from lucida.core.intrinsics import Intrinsics
+from lucida.core.extrinsics import Extrinsics
 
 from mokap.geometry import (
     project, unproject, undistort, distort, pixels_to_rays, transform_vectors,

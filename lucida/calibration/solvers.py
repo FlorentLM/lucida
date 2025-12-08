@@ -1,4 +1,3 @@
-import logging
 from itertools import repeat
 from typing import Tuple, Optional, Literal, Union, Sequence
 from dataclasses import dataclass, field
@@ -16,10 +15,8 @@ from mokap.geometry import (
     flip_rotation_180
 )
 
-from lucida.calibration import ChessBoard, CharucoBoard
+from lucida.calibration.utils import ChessBoard, CharucoBoard
 from lucida.core.commons import DistortionModel
-
-# logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -28,8 +25,8 @@ class CalibrateCameraResult:
 
     success: bool
 
-    K_new: Optional[np.ndarray] = None
-    D_new: Optional[np.ndarray] = None
+    K: Optional[np.ndarray] = None
+    D: Optional[np.ndarray] = None
     poses: Optional[np.ndarray] = None  # Transform matrices (N, 4, 4)
 
     rms_euclidean: float = np.inf
@@ -209,8 +206,8 @@ def solve_pnp(
 
 def calibrate_camera(
         board: Union[ChessBoard, CharucoBoard],
-        image_points_stack: Sequence[np.ndarray],
-        image_points_ids_stack: Sequence[np.ndarray],
+        image_points_samples: Sequence[np.ndarray],
+        image_points_ids_samples: Sequence[np.ndarray],
         image_size_wh: Sequence[int],
         K: Optional[ArrayLike] = None,
         D: Optional[ArrayLike] = None,
@@ -243,8 +240,8 @@ def calibrate_camera(
         if isinstance(board, CharucoBoard):
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.aruco.calibrateCameraCharucoExtended(
-                charucoCorners=image_points_stack,
-                charucoIds=image_points_ids_stack,
+                charucoCorners=image_points_samples,
+                charucoIds=image_points_ids_samples,
                 board=board.to_opencv(),
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
@@ -254,12 +251,12 @@ def calibrate_camera(
 
         if isinstance(board, ChessBoard):
             # Regular chessboard needs the points tiled
-            object_points_stack = list(repeat(board.object_points, len(image_points_stack)))
+            object_points_stack = list(repeat(board.object_points, len(image_points_samples)))
 
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
                 objectPoints=object_points_stack,
-                imagePoints=image_points_stack,
+                imagePoints=image_points_samples,
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
                 distCoeffs=K.copy() if K is not None else None,
@@ -324,8 +321,8 @@ def calibrate_camera(
 
         return CalibrateCameraResult(
             success=True,
-            K_new=K_new.squeeze(),
-            D_new=D_new.squeeze(),
+            K=K_new.squeeze(),
+            D=D_new.squeeze(),
             poses=poses_stack,
             rms_euclidean=rms_euclidean,
             rms_per_view=rms_euclidean_per_view,

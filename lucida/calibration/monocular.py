@@ -2,178 +2,213 @@ import logging
 from collections import deque
 from typing import Union, Optional, Tuple, Sequence
 import cv2
-
 import numpy as np
+
 from mokap.geometry.backend import xp, ArrayLike
 
-from scipy import stats as stats
-from mokap.calibration.common import solve_pnp_robust, calibrate_camera_robust
-from mokap.calibration.detectors import ChessboardDetector, CharucoDetector
-from mokap.utils.datatypes import ChessBoard, CharucoBoard, DistortionModel
-from mokap.utils import SENSOR_SIZES, estimate_camera_matrix
+from scipy import stats
 
-from mokap.geometry import project, decompose_transform_matrix
+from lucida.core.model import CameraModel
+from lucida.calibration.utils import ChessBoard, CharucoBoard
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
+from lucida.calibration.solvers import solve_pnp, calibrate_camera
+
 
 logger = logging.getLogger(__name__)
 
 
 class MonocularCalibrationTool:
-    """
-    This object is stateful for the intrinsics *only*
-    """
 
     def __init__(self,
-                 calibration_board: Union[ChessBoard, CharucoBoard],
-                 imsize_hw: Optional[Sequence[int]] = None,  # OpenCV order (height, width)
-                 min_stack: int = 15,
-                 max_stack: int = 100,
-                 focal_mm: Optional[int] = None,
-                 sensor_size: Optional[Union[Tuple[float], str]] = None,
-                 distortion_model: Optional[DistortionModel] = 'standard',
+                 camera: CameraModel,
+                 calibration_board: Union['ChessBoard', 'CharucoBoard'],
+                 min_samples: int = 15,
+                 max_samples: int = 100
                  ):
+        """
+        Args:
+            camera: The CameraModel instance to be optimised. It is modified in-place.
+            calibration_board: The target board definition.
+            min_samples: Minimum number of frames required to run intrinsics optimisation.
+            max_samples: Maximum size of the rolling buffer for samples.
+        """
 
-        if calibration_board.type == 'chessboard':
-            self.detector: ChessboardDetector = ChessboardDetector(calibration_board)
-        else:
-            self.detector: CharucoDetector = CharucoDetector(calibration_board)
-
+        self.camera = camera
         self.calibration_board = calibration_board
 
-        self._distortion_model = distortion_model if distortion_model else 'standard'
+        if isinstance(calibration_board, ChessBoard):
+            self.detector = ChessboardDetector(self.calibration_board)
+        else:
+            self.detector = CharucoDetector(self.calibration_board)
 
-        # TODO: grid parameters should be configurable from the config file
+        self._min_pts = 6
+        self._min_samples = min_samples
+        self._max_samples = max_samples
+
+        # Grid settings
         self._nb_grid_cells: int = 15
         self._cells_gamma: float = 2.0
-        self._min_cells_weight: float = 0.25  # cells at centre get ~ min weight and cells at the edge get ~ 1.0
+        self._min_cells_weight: float = 0.25
 
-        self._min_pts = 6  # DLT algorithm in calibrateCamera fails if less than 6 points
-        self._min_stack: int = min_stack
-        self._max_stack: int = max_stack
+        # Snapshot for resetting (deep copy to ensure we don't modify this backup)
+        self._initial_intrinsics = self.camera.intrinsics.copy()
 
-        self._img_h, self._img_w = (imsize_hw[0], imsize_hw[1]) if imsize_hw is not None else (0, 0)
-
-        # TODO: Error normalisation factor: we want to use image diagonal to normalise the errors
-        self._err_norm = 1
-
-        self._points2d = None
-        self._pointsIDs = None
-
-        # Object points in 3D and their reprojection
-        self._points3d = np.concatenate([np.asarray(self.calibration_board.object_points),
+        # Keep the object points here to reproject quickly
+        self._points3d = xp.concatenate([np.asarray(self.calibration_board.object_points),
                                          np.asarray(self.calibration_board.corner_points)])
 
-        # This won't change so we can push to GPU now if needed
-        self._points3d_xp = xp.asarray(self._points3d)
+        # Current frame state
+        self._points2d: Optional[np.ndarray] = None
+        self._points_ids: Optional[np.ndarray] = None
+        self._pose_valid: bool = False
 
-        self._reprojected_points_xp = xp.full((self._points3d.shape[0], 2), xp.nan, dtype=xp.float32)
+        # Deques to store all samples
+        self._points2d_stack: deque = deque(maxlen=self._max_samples)
+        self._points_ids_stack: deque = deque(maxlen=self._max_samples)
 
-        # Samples stack
-        self.stack_points2d: deque = deque(maxlen=self._max_stack)
-        self.stack_pointsIDs: deque = deque(maxlen=self._max_stack)
+        # Grid coverage logic
+        self._grid_shape = None
+        self._cumul_grid = None
+        self._temp_grid = None
+        self._grid_weights = None
 
-        # Error metrics:
-        # Euclidean RMS (standard geometric distance)
-        self._rms_per_view: np.ndarray = np.array([np.inf])
-        # Per-view Euclidean RMS
-        self._rms_euclidean: float = np.nan
-
-        self._K: Optional[np.ndarray] = None
-        self._D: Optional[np.ndarray] = None
-
-        # Current estimated board-to-camera transform (for a given frame)
-        self._curr_T_b2c: Union[xp.ndarray, None] = None
-
-        if imsize_hw is not None:
-            self._update_grid(imsize_hw)
-            # otherwise grid-related things will be initialised on the first detection
-
-        # Process sensor size input
-        self._cam_sensor_size = None
-
-        if isinstance(sensor_size, str):
-            self._cam_sensor_size = np.array(SENSOR_SIZES.get(f'''{sensor_size.strip('"')}"''', [0.0, 0.0]))
-
-        elif isinstance(sensor_size, Sequence) and len(sensor_size) == 2:
-            self._cam_sensor_size = np.array(sensor_size)
-
-        # Estimate K if possible (this helps the first intrinsics estimation)
-        self._D_zero = np.zeros(8, dtype=np.float32)
-        self._K_est: Optional[np.ndarray] = None
-
-        if None not in (focal_mm, self._img_w, self._img_h) and self._cam_sensor_size is not None:
-            K_est = estimate_camera_matrix(
-                f_mm=focal_mm,
-                image_wh_px=(self._img_w, self._img_h),
-                sensor_wh_mm=self._cam_sensor_size,
-                pixel_pitch_um=None  # TODO: probably better to use this instead of sensor size
-            )
-
-            self._K_est = np.asarray(K_est)
-            self._K = self._K_est.copy()
-            self._D = self._D_zero.copy()
+        # Initialise grid if the camera already has a resolution
+        if self.camera.width > 0 and self.camera.height > 0:
+            self._update_grid((self.camera.height, self.camera.width))
 
     def _update_grid(self, imsize_hw):
-        """ Internal method to set or update arrays related to image size """
+        """Internal method to update grid coverage arrays."""
+        h, w = imsize_hw
 
-        self._img_h, self._img_w = imsize_hw[:2]
+        if self.camera.height != h or self.camera.width != w:
+            self.camera.image_size = (w, h)
 
         self._grid_shape = np.array(
-            [self._nb_grid_cells, int(np.round((self._img_w / self._img_h) * self._nb_grid_cells))],
+            [self._nb_grid_cells, int(np.round((w / h) * self._nb_grid_cells))],
             dtype=np.uint32)
 
-        self._cumul_grid = np.zeros(self._grid_shape, dtype=bool)  # Keeps the total covered area
-        self._temp_grid = np.zeros(self._grid_shape, dtype=bool)  # buffer reset at each new sample
+        self._cumul_grid = np.zeros(self._grid_shape, dtype=bool)
+        self._temp_grid = np.zeros(self._grid_shape, dtype=bool)
 
-        # we want to weight the cells based on distance from the image centre (to avoid oversampling the centre)
+        # Weight based on distance from center
         grid_h, grid_w = self._grid_shape
-        cell_h = self._img_h / grid_h
-        cell_w = self._img_w / grid_w
+        cell_h = h / grid_h
+        cell_w = w / grid_w
 
-        # cell centers
         xs = (np.arange(grid_w) + 0.5) * cell_w
         ys = (np.arange(grid_h) + 0.5) * cell_h
         grid_x, grid_y = np.meshgrid(xs, ys)
 
-        # distance from centre of the image
-        center_x, center_y = self._img_w / 2, self._img_h / 2
+        center_x, center_y = w / 2, h / 2
         distances = np.sqrt((grid_x - center_x) ** 2 + (grid_y - center_y) ** 2)
-        max_distance = np.sqrt(center_x ** 2 + center_y ** 2)  # max dist is from the centre to one of the corners
+        max_distance = np.sqrt(center_x ** 2 + center_y ** 2)
         norm_dist = distances / max_distance
 
-        # cells near centre (norm_dist ~ 0) get near min weight, and cells at the edge get near 1.0
         self._grid_weights = self._min_cells_weight + (1 - self._min_cells_weight) * (norm_dist ** self._cells_gamma)
+
+    def _compute_new_area(self) -> float:
+        """Calculates the percentage of new area covered by the current sample."""
+        if not self.has_detection or self._grid_shape is None:
+            return 0.0
+
+        scale = self._grid_shape / (self.camera.height, self.camera.width)
+
+        # Convert and clip pixel coords to grid coords
+        cells_indices = (self._points2d * np.flip(scale)).astype(np.int32)
+        cells_indices = np.clip(cells_indices, [0, 0], self._grid_shape - 1)
+
+        rows = cells_indices[:, 1]
+        cols = cells_indices[:, 0]
+
+        self._temp_grid[rows, cols] = True
+
+        novel_cells = self._temp_grid & (~self._cumul_grid)
+        novel_weight = self._grid_weights[novel_cells].sum()
+        total_weight = self._grid_weights.sum()
+
+        self._cumul_grid |= self._temp_grid
+        self._temp_grid.fill(False)
+
+        return float(novel_weight / total_weight) * 100
+
+    def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
+        """
+        Tests if the new calibration errors are significantly better.
+        """
+
+        rmse_new = np.atleast_1d(rmse_per_view)
+        rmse_curr = self.intrinsics_rmse_per_view
+
+        # if current is infinite (uninitialised), new is for sure better
+        if np.isinf(rmse_curr).any():
+            return True
+
+        mean_new, se_new, l_new = np.mean(rmse_new), stats.sem(rmse_new), len(rmse_new)
+        mean_prev, se_prev, l_prev = np.mean(rmse_curr), stats.sem(rmse_curr), len(rmse_curr)
+
+        # Cumulative scores: index 0 = new, index 1 = current
+        scores = np.zeros(2, dtype=np.uint8)
+
+        # T-test to compare means (accuracy)
+        t_stat, p_value = stats.ttest_ind(rmse_new, rmse_curr, equal_var=False)
+
+        if mean_new < mean_prev:
+            scores[0] += 1
+        else:
+            scores[1] += 1
+
+        # If means are significantly different (p < 0.05), take smallest, done
+        if p_value < p_thresh:
+            return scores[0] > scores[1]
+
+        # Standard error (stability)
+        if se_new < se_prev:
+            scores[0] += 1
+        else:
+            scores[1] += 1
+
+        # Confidence interval (consistency)
+        ci_new = stats.t.interval(ci_thresh, l_new - 1, loc=mean_new, scale=se_new)
+        ci_prev = stats.t.interval(ci_thresh, l_prev - 1, loc=mean_prev, scale=se_prev)
+
+        ci_new_spread = ci_new[1] - ci_new[0]
+        ci_prev_spread = ci_prev[1] - ci_prev[0]
+
+        # Check overlap
+        overlapping = not (ci_new[1] < ci_prev[0] or ci_prev[1] < ci_new[0])
+
+        if overlapping:
+            # If they overlap, pick the tighter spread
+            if ci_new_spread < ci_prev_spread:
+                scores[0] += 1
+            else:
+                scores[1] += 1
+        else:
+            # If they don't overlap, pick the lower upper-bound
+            if ci_new[1] < ci_prev[0]:
+                scores[0] += 1
+            else:
+                scores[1] += 1
+
+        return scores[0] > scores[1]
+
+    @property
+    def _has_initial_guess(self) -> bool:
+        # Simple heuristic: if fx > 1.0 it is probably initialised
+        return self.camera.fx > 1.0
 
     @property
     def detection(self) -> Tuple[np.ndarray, np.ndarray]:
-        return self._points2d, self._pointsIDs
-
-    @property
-    def intrinsics(self) -> Tuple[np.ndarray, np.ndarray]:
-        return self._K, self._D
-
-    @property
-    def extrinsics(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
-        if self._curr_T_b2c is None:
-            return None, None
-
-        rvec, tvec = decompose_transform_matrix(self._curr_T_b2c)
-        # have to copy (the jax versions are read only)
-        # TODO: Can't we return xp directly here?
-        return np.asarray(rvec).copy(), np.asarray(tvec).copy()
-
-        # TODO: There is no reason anymore to return separate rvec and tvec
+        """Returns the raw points and IDs from the detector for the current frame."""
+        return self._points2d, self._points_ids # TODO: Maybe always return the fixed shape array with nans for undetected
 
     @property
     def has_detection(self) -> bool:
-        return all(x is not None for x in self.detection) and len(self._points2d) >= self._min_pts
+        return self._points2d is not None and len(self._points2d) >= self._min_pts
 
     @property
-    def has_intrinsics(self) -> bool:
-        return all(x is not None for x in self.intrinsics)
-
-    @property
-    def has_extrinsics(self) -> bool:
-        return self._curr_T_b2c is not None
+    def pose_valid(self) -> bool:
+        return self._pose_valid
 
     @property
     def points_count(self) -> int:
@@ -181,275 +216,170 @@ class MonocularCalibrationTool:
 
     @property
     def sample_count(self) -> int:
-        return len(self.stack_points2d)
+        return len(self._points2d_stack)
 
     @property
     def grid(self) -> np.ndarray:
         return self._cumul_grid
 
     @property
-    def pct_coverage(self) -> float:
-        return float(np.sum(self._cumul_grid) / self._cumul_grid.size) * 100
-
-    @property
-    def reprojected_points2d(self) -> ArrayLike:
-        return self._reprojected_points_xp
-
-    @property
-    def current_rmse(self) -> float:
-        """
-        The Euclidean RMS error of the PnP solve for the *current* frame.
-        Returns NaN if no detection.
-        """
-        return self._rms_euclidean
-
-    @property
-    def calibration_rmse_perview(self) -> np.ndarray:
-        """Returns the Euclidean RMS error per view for the current intrinsics."""
-        return self._rms_per_view
-
-    @property
-    def focal(self) -> float:
-
-        if not self.has_intrinsics:
+    def coverage(self) -> float:
+        if self._cumul_grid is None:
             return 0.0
+        return float(np.sum(self._cumul_grid) / self._cumul_grid.size) * 100.0
 
-        f_px = np.sum(self._K[np.diag_indices(2)]) / 2.0
-        return float(f_px)
+    @property
+    def pose_rmse(self) -> float:
+        """RMSE for the pose estimation in the current frame."""
+        if not self._pose_valid:
+            return np.nan
+        return self.camera.extrinsics.rms or np.nan
 
-    def set_intrinsics(self, K: ArrayLike, D: ArrayLike, rms_per_view: Optional[ArrayLike] = None):
+    @property
+    def intrinsics_rmse_per_view(self) -> np.ndarray:
+        """RMSE per view from the last intrinsics optimisation."""
+        val = self.camera.intrinsics.stats.get('rms_per_view')
+        if val is None:
+            return np.atleast_1d([np.inf])
+        return np.atleast_1d(val)
 
-        self._K = np.asarray(K)
-        self._D = np.asarray(np.pad(D, (0, max(0, 8 - len(D))), 'constant', constant_values=0.0))
-
-        if rms_per_view is not None:
-            self._rms_per_view = np.asarray(rms_per_view)
-        else:
-            self._rms_per_view = np.array([np.inf])
-
-    def clear_intrinsics(self):
-
-        if self._K_est is not None:
-            self._K = self._K_est.copy()
-            self._D = self._D_zero.copy()
-
-        else:
-            self._K = None
-            self._D = None
-
-        self._rms_per_view = np.array([np.inf])
-
-    @staticmethod
-    def _check_new_errors(rms_new: ArrayLike, rms_current: ArrayLike, p_val=0.05, confidence_lvl=0.95):
+    def detect(self, frame: ArrayLike) -> bool:
         """
-        Statistical test to check if the new calibration errors are significantly better
-        or at least 'statistically distinguishable' from the previous ones.
+        Runs the detector on the frame and updates internal state.
         """
-
-        mean_new, se_new, l_new = np.mean(rms_new), stats.sem(rms_new), len(np.atleast_1d(rms_new))
-        mean_prev, se_prev, l_prev = np.mean(rms_current), stats.sem(rms_current), len(np.atleast_1d(rms_current))
-
-        # Cumulative scores and return choice
-        scores = np.zeros(2, dtype=np.uint8)
-        ret = (True, False)
-
-        # T-test to compare means
-        t_stat, p_value = stats.ttest_ind(rms_new, rms_current, equal_var=False)
-        if mean_new < mean_prev:
-            scores[0] += 1
-        else:
-            scores[1] += 1
-
-        if p_value < p_val:  # If the means are significantly different, go with the smallest one and move on
-            return ret[np.argmax(scores)]
-
-        # If the means are close to each other, keep the fight going
-        if se_new < se_prev:
-            scores[0] += 1
-        else:
-            scores[1] += 1
-
-        ci_new = stats.t.interval(confidence_lvl, l_new - 1, loc=mean_new, scale=se_new)
-        ci_prev = stats.t.interval(confidence_lvl, l_prev - 1, loc=mean_prev, scale=se_prev)
-        ci_new_spread = ci_new[1] - ci_new[0]
-        ci_prev_spread = ci_prev[1] - ci_prev[0]
-
-        overlapping = not (ci_new[1] < ci_prev[0] or ci_prev[1] < ci_new[0])
-
-        if overlapping:
-            if ci_new_spread < ci_prev_spread:
-                scores[0] += 1
-            else:
-                scores[1] += 1
-        else:
-            if ci_new[1] < ci_prev[0]:
-                scores[0] += 1
-            else:
-                scores[1] += 1
-
-        return ret[np.argmax(scores)]
-
-    def _compute_new_area(self) -> float:
-
-        if not self.has_detection:
-            return 0.0
-
-        cells_indices = np.fliplr(
-            np.clip((self._points2d // ((self._img_h, self._img_w) / self._grid_shape)).astype(np.int32), [0, 0],
-                    np.flip(self._grid_shape - 1)))
-
-        rows, cols = cells_indices.T
-        self._temp_grid[rows, cols] = True
-
-        # Novel area = cells that are in the current grid but not in the cumulative grid
-        novel_cells = self._temp_grid & (~self._cumul_grid)
-        novel_weight = self._grid_weights[novel_cells].sum()
-        total_weight = self._grid_weights.sum()
-
-        # update cumulative coverage and clear current temporary grid
-        self._cumul_grid |= self._temp_grid
-        self._temp_grid.fill(False)
-
-        return float(novel_weight / total_weight) * 100
-
-    def detect(self, frame: ArrayLike):
-
-        # TODO: Detector could be taken out completely from the monocular tool
 
         frame = np.asarray(frame)
+        h, w = frame.shape[:2]
 
-        # initialise or update the internal arrays to match frame size if needed
-        if self._img_h == 0 or self._img_w == 0 or self._img_h != frame.shape[0] or self._img_w != frame.shape[1]:
-            self._update_grid(frame.shape)
+        # Update resolution if changed
+        if self.camera.width != w or self.camera.height != h or self._grid_shape is None:
+            self._update_grid((h, w))
 
-        # Detect
-        if type(self.detector) is ChessboardDetector:
-            self._points2d, self._pointsIDs = self.detector.detect(
-                frame,
-                refine_points=True
-            )
+        # passing K and D (if we have them) helps Charuco refinement (ignored for Chessboards)
+        self._points2d, self._points_ids = self.detector.detect(
+            frame,
+            K=self.camera.K if self._has_initial_guess else None,
+            D=self.camera.D if self._has_initial_guess else None,
+            refine_markers=True,
+            refine_points=True
+        )
+        success = self._points2d is not None
 
-        else:
-            self._points2d, self._pointsIDs = self.detector.detect(
-                frame,
-                K=self._K,
-                D=self._D,
-                refine_markers=True,
-                refine_points=True
-            )
+        # Invalidate pose until recomputed
+        self._pose_valid = False
 
-    def register_sample(self, min_new_area: float = 0.2) -> bool:
-        """ Registers a sample if the new area is above threshold """
+        return success
 
-        if not self.has_detection or self.points_count < self._min_pts:
+    def register_sample(self, min_area: float = 2.0) -> bool:
+        """
+        Adds the current detection to the calibration stack if it adds enough coverage.
+        """
+
+        if not self.has_detection:
             return False
 
-        # if no threshold, or if the new area is above thrshold
-        if min_new_area <= 0 or self._compute_new_area() > min_new_area:
-            self.stack_points2d.append(self._points2d[np.newaxis, ...])
-            self.stack_pointsIDs.append(self._pointsIDs[np.newaxis, ...])
+        if min_area <= 0 or self._compute_new_area() > min_area:
+            self._points2d_stack.append(self._points2d[np.newaxis, ...])
+            self._points_ids_stack.append(self._points_ids[np.newaxis, ...])
             return True
 
         return False
 
-    def compute_intrinsics(
-            self,
-            fix_aspect_ratio: bool = True,
-            distortion_model: Optional[Union[DistortionModel, str]] = 'standard',  # Optional override
-            keep_stacks: bool = False
-        ) -> bool:
-        """Compute the camera intrinsics using the accumulated samples."""
+    def compute_intrinsics(self, fix_aspect_ratio: bool = True, keep_samples: bool = False) -> bool:
+        """
+        Runs the calibration optimisation using accumulated samples.
+        """
 
-        if len(self.stack_points2d) < self._min_stack:
+        if len(self._points2d_stack) < self._min_samples:
             return False
 
-        calib_results = calibrate_camera_robust(
+        calib_results = calibrate_camera(
             board=self.calibration_board,
-            image_points_stack=self.stack_points2d,
-            pointsIDs_stack=self.stack_pointsIDs,
-            image_size_wh=(self._img_w, self._img_h),
-            initial_K=self._K,
-            initial_D=self._D,
-            distortion_model=distortion_model if distortion_model else self._distortion_model,
-            fix_aspect_ratio=fix_aspect_ratio and (self._K is not None)
+            image_points_samples=self._points2d_stack,
+            image_points_ids_samples=self._points_ids_stack,
+            image_size_wh=self.camera.image_size,
+            K=self.camera.K if self._has_initial_guess else None,
+            D=self.camera.D if self._has_initial_guess else None,
+            distortion_model=self.camera.distortion_model,
+            fix_aspect_ratio=fix_aspect_ratio and self._has_initial_guess
         )
 
         if not calib_results.success:
             return False
 
-        # We don't have intrinsics yet
-        if not self.has_intrinsics or np.inf in self._rms_per_view:
+        new_rms_per_view = calib_results.rms_per_view
 
-            self.set_intrinsics(calib_results.K_new,
-                                calib_results.D_new,
-                                calib_results.rms_per_view)
+        update = False
 
-            logger.info(f"[MonocularCalibrationTool] Computed intrinsics.")
+        # If we don't have a valid calibration yet, take it
+        if not self._has_initial_guess or np.isinf(self.intrinsics_rmse_per_view).any():
+            update = True
+            logger.info("[MonocularCalibrationTool] Computed initial intrinsics.")
 
-        # Decide whether to accept the new intrinsics or not by comparing errors
-        elif self._check_new_errors(calib_results.rms_per_view, self._rms_per_view):
+        # Or if the new result is better
+        elif self._check_new_rmse(new_rms_per_view):
+            update = True
+            logger.info("[MonocularCalibrationTool] Updated intrinsics.")
 
-            self.set_intrinsics(calib_results.K_new,
-                                calib_results.D_new,
-                                calib_results.rms_per_view)
+        if update:
+            with self.camera.intrinsics.locked():
+                self.camera.intrinsics.K = calib_results.K
+                self.camera.intrinsics.D = calib_results.D
+                self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
+                self.camera.intrinsics.stats['rms_per_view'] = new_rms_per_view.tolist()
 
-            logger.info(f"[MonocularCalibrationTool] Updated intrinsics.")
+        if not keep_samples:
+            self.clear_samples()
 
-        if calib_results.success and not keep_stacks:
-            self.clear_stacks()
-
-        # if failure, keep stacks
         return True
 
-    def compute_extrinsics(self, refine: bool = True) -> bool:
-        """ Estimates (monocularly) the camera's pose relative to the board, in the current frame """
+    def estimate_pose(self, refine: bool = True) -> bool:
+        """Estimates camera pose for the current frame."""
 
-        # we need a detection and to have intrinsics to be able to compute extrinsics
-        if not self.has_detection or not self.has_intrinsics:
-            self._curr_T_b2c = None
-            self._rms_euclidean = np.nan
+        if not self.has_detection or not self._has_initial_guess:
+            self._pose_valid = False
             return False
 
-        if self.calibration_board.type == 'charuco':
-            # TODO: Check collinearity for classic chessboards too?
-
-            # if the points are collinear, extrinsics estimation is garbage, so abort
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._pointsIDs):
-                self._curr_T_b2c = None
-                self._rms_euclidean = np.nan
+        if isinstance(self.calibration_board, CharucoBoard):
+            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._points_ids):
+                self._pose_valid = False
                 return False
 
-        object_points_subset = self.calibration_board.object_points[self._pointsIDs]
+        object_points_subset = self.calibration_board.object_points[self._points_ids]
 
-        success, T_b2c, errors_dict = solve_pnp_robust(
+        success, T_b2c, errors_dict = solve_pnp(
             points3d=object_points_subset,
             points2d=self._points2d,
-            K=self._K,
-            D=self._D,
+            K=self.camera.K,
+            D=self.camera.D,
             refine_method='VVS' if refine else None
         )
 
-        if not success:
-            self._curr_T_b2c = None
-            self._rms_euclidean = np.nan
+        if success:
+            with self.camera.extrinsics.locked():
+                self.camera.extrinsics.T = T_b2c
+                self.camera.extrinsics.rms = errors_dict.get('rms_euclidean')
+            self._pose_valid = True
+            return True
+        else:
+            self._pose_valid = False
             return False
 
-        self._curr_T_b2c = T_b2c
-        self._rms_euclidean = errors_dict['rms_euclidean']
-
-        return True
-
     def reproject(self) -> Optional[ArrayLike]:
-        """ Reprojects board points to the image plane for visualisation """
+        """
+        Reprojects the calibration board points onto the current frame
+        using the current CameraModel state.
+        """
 
-        if not self.has_intrinsics or not self.has_extrinsics:
+        if not self._has_initial_guess or not self._pose_valid:
             return None
 
-        # project() is the only call in this that *might* use JAX in this class
-        K_xp = xp.asarray(self._K)
-        D_xp = xp.asarray(self._D)
-        self._reprojected_points_xp, _ = project(self._points3d_xp, self._curr_T_b2c, K_xp, D_xp)
-        # TODO: store the validity mask maybe?
+        proj_points, valid_mask = self.camera.project(self._points3d)
+        return proj_points  # TODO: Maybe apply mask to nan-ify points?
+
+    def clear_intrinsics(self):
+        """Resets intrinsics to the initial state (e.g. estimated from specs)."""
+        self.camera.intrinsics = self._initial_intrinsics.copy()
 
     def clear_grid(self):
         if self._cumul_grid is not None:
@@ -457,7 +387,7 @@ class MonocularCalibrationTool:
         if self._temp_grid is not None:
             self._temp_grid.fill(False)
 
-    def clear_stacks(self):
+    def clear_samples(self):
         self.clear_grid()
-        self.stack_points2d.clear()
-        self.stack_pointsIDs.clear()
+        self._points2d_stack.clear()
+        self._points_ids_stack.clear()

@@ -1,12 +1,10 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Union, cast, Tuple
 
+from lucida.core.commons import Versioned, IOMixin, ExtrinsicsConvention, CoordinateSystem, synchronized, mutates, coordinate_systems
+
 import numpy as np
 from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
-
-from lucida.core.commons import (Versioned, IOMixin, ExtrinsicsConvention, CoordinateSystem, synchronized, mutates,
-                                 coordinate_systems)
-
 from mokap.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points, project
 
 

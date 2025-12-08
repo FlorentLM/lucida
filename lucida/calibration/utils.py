@@ -103,7 +103,7 @@ class ChessBoard:
         return ((np.indices((self.rows * s, self.cols * s)) // s).sum(axis=0) % 2).astype(np.uint8) * 255
 
     def to_svg(self, multi_size=False, factor=2.0, dpi=1200) -> str:
-        generate_board_svg(self, multi_size=multi_size, sizes_factor=factor, dpi=dpi)
+        return generate_board_svg(self, multi_size=multi_size, sizes_factor=factor, dpi=dpi)
 
     def copy(self):
         return deepcopy(self)
@@ -116,13 +116,13 @@ class CharucoBoard(ChessBoard):
             rows: int,
             cols: int,
             square_length: float, # in real-life units (e.g. mm)
-            markers_size: int = 4,
+            marker_size: int = 4,
             margin: int = 1,
             padding: int = 1, # black margin inside the markers (i.e. OpenCV's borderBits)
         ):
         super().__init__(rows, cols, square_length)
 
-        self.markers_size = max(1, markers_size)
+        self.markers_size = max(1, marker_size)
         self.margin = max(0, margin)
 
         self.all_dict_sizes = [50, 100, 250, 1000]
@@ -347,8 +347,3 @@ def generate_board_svg(
 
 
 ##
-
-chessboard = ChessBoard(rows=5, cols=8, square_length=1.5)
-chuarucoboard = CharucoBoard(rows=6, cols=5, square_length=1.5, markers_size=5)
-print(chessboard)
-print(chuarucoboard)
