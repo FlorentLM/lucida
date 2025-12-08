@@ -373,7 +373,6 @@ def run_extrinsics(folder: Path,
             # We assume coverage is good if all cameras meet the threshold
             all_covered = all(c >= min_coverage for c in cov)
 
-            # 3. Termination Check
             if all_covered and mv_tool.sample_count >= min_samples:
                 print("[Ready] Sufficient coverage and BA samples collected.")
                 break
@@ -402,20 +401,20 @@ def run_extrinsics(folder: Path,
     success = mv_tool.refine()
 
     if not success:
-        print("Bundle Adjustment Failed.")
+        print("Bundle Adjustment failed.")
         return False
 
-    print("\nCalibration Refinement Complete.")
+    print("\nCalibration refinement complete.")
 
     # Print results
-    print("\n─── Extrinsics (World-to-Camera) ───")
+    print("\n─── Extrinsics (world-to-camera) ───")
     for cam in rig:
         pos = cam.extrinsics.position
         print(f"[{cam.name}] Pos: [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}]")
 
     print_intrinsics_details(cameras)
 
-    if confirm_save("Save Rig (Extrinsics + Refined Intrinsics)?"):
+    if confirm_save("Save Rig (extrinsics + refined intrinsics)?"):
 
         # Save the full rig
         rig_path = work_dir / "rig.toml"
