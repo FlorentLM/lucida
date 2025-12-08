@@ -16,7 +16,7 @@ from lucida.calibration.solvers import solve_pnp
 from mokap.utils.datatypes import DetectionPayload
 
 from mokap.geometry import (
-    project_to_cameras_multi,
+    project_to_cameras,
     reprojection_errors,
     quaternion_average,
     average_qtposes,
@@ -33,8 +33,7 @@ from mokap.geometry import (
 )
 
 logger = logging.getLogger(__name__)
-logger.setLevel('DEBUG')
-# logger.setLevel('INFO')
+
 
 # TODO: get rid of DetectionPayload dataclass
 
@@ -243,11 +242,13 @@ class MultiviewCalibrationTool:
             return
 
         mv_det = self._consolidate_frame_data(detections)
+        # print(f"[DEBUG] Frame has {len(detections)} detections, positioned cameras: {self._is_positioned}")
 
         # Identify which detecting cameras are already positioned in the rig
         # (we only use 'positioned' cameras to vote for the object pose)
         active_indices = mv_det.cam_indices
         is_known = self._is_positioned[active_indices]  # this mask is relative to active_indices
+        # print(f"[DEBUG] active={active_indices.tolist()}, is_known={is_known.tolist()}, sum={is_known.sum()}")
 
         if not xp.any(is_known):
             return
@@ -523,16 +524,13 @@ class MultiviewCalibrationTool:
         # TODO: use rig's first camera model?
         model = self._distortion_model
 
-        reproj, mask = project_to_cameras_multi(
-            world_pts[None, ...],     # (1, N, 3)
-            T_w2c_new[:, None, ...],  # (C, 1, 4, 4)
-            K_subset,
-            D_subset,
+        reproj, mask = project_to_cameras(
+            points3d=world_pts,
+            T_w2c=T_w2c_new,
+            K=K_subset,
+            D=D_subset,
             distortion_model=model
         )
-        # result is (C, 1, N, 2) -> flatten to (C, N, 2)
-        reproj = reproj[:, 0, :, :]
-        mask = mask[:, 0, :]
 
         errors_dict = reprojection_errors(
             frame_data.points2d,

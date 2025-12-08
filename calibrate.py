@@ -21,10 +21,23 @@ from mokap.utils.datatypes import DetectionPayload
 
 DEFAULT_BOARD = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
 
+
+# TODO: get rid of this once debug done
+def load_old_intrinsics(work_dir: Path, cam_name: str) -> Tuple[np.ndarray, np.ndarray]:
+    toml_path = work_dir / f"parameters.toml"
+    if toml_path.exists():
+        data = toml.load(toml_path)[cam_name]
+        if "camera_matrix" in data and "dist_coeffs" in data:
+            K = np.array(data["camera_matrix"], dtype=np.float64)
+            D = np.array(data["dist_coeffs"], dtype=np.float64).flatten()
+            return K, D
+    raise FileNotFoundError(f"No old-format intrinsics found for {cam_name}")
+
+
 # Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses, 10 mm extension rings
 DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),
-    focal=60.0,
+    focal=65.0,
     pixel_pitch=3.45,
     distortion_model="standard"
 )
@@ -296,13 +309,24 @@ def run_extrinsics(folder: Path,
                 )
                 cameras.append(cam)
         else:
-            print(f"Warning: No intrinsics found for {name}. Using default intrinsics.")
-            cam = CameraModel(
-                intrinsics=DEFAULT_INTRINSICS.copy(),
-                extrinsics=Extrinsics(),
-                name=name
-            )
-            cameras.append(cam)
+            try:
+                K, D = load_old_intrinsics(work_dir, name)
+                intrinsics = Intrinsics(K=K, D=D, distortion_model='standard', image_size=(1440, 1080))
+                cam = CameraModel(
+                    intrinsics=intrinsics,
+                    extrinsics=Extrinsics(),
+                    name=name
+                )
+                print(f"Loaded old-format intrinsics for {name}: fx={cam.fx:.1f}")
+                cameras.append(cam)
+            except FileNotFoundError:
+                print(f"Warning: No intrinsics found for {name}. Using default intrinsics.")
+                cam = CameraModel(
+                    intrinsics=DEFAULT_INTRINSICS.copy(),
+                    extrinsics=Extrinsics(),
+                    name=name
+                )
+                cameras.append(cam)
 
     # Setup tools
 

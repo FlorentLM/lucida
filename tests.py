@@ -51,7 +51,7 @@ def test_basic_rig_mechanics():
 
     shared_intrinsics = Intrinsics.from_specs(
         image_size=(1440, 1080),
-        focal=65.0,
+        focal=60.0,
         pixel_pitch=3.45,
         distortion_model="standard"
     )
@@ -104,6 +104,11 @@ def test_basic_rig_mechanics():
 
     rig.save('example.toml')
 
+    # Round trip of camera name / index
+    idx = rig.get_index('avocado')
+
+    assert(rig.get_name(idx) == 'avocado' and rig[idx].name == 'avocado')
+
     # Save test using tempfile
     with tempfile.NamedTemporaryFile(suffix='.toml', delete=False) as tmp:
         tmp_path = tmp.name
@@ -127,7 +132,7 @@ def test_basic_rig_mechanics():
     assert (rig['strawberry'].K[0, 0] == 1000.0)
 
     # The clone should have the new value
-    assert (strawberry_clone.K[0, 0] > 18000.0)
+    assert (strawberry_clone.K[0, 0] > 17000.0)
 
     # Now modifying a camera directly *should* update the rig
     strawberry.intrinsics = shared_intrinsics.copy()

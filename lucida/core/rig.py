@@ -131,14 +131,14 @@ class CameraRig(Versioned, IOMixin):
         return self._cameras[key].name
 
     @synchronized
-    def __getitem__(self, key: Union[int, str]) -> CameraModel:
+    def __getitem__(self, key: Union[int, str, slice]) -> CameraModel:
         """Access to the underlying CameraModel object."""
 
-        if isinstance(key, int):
+        if isinstance(key, str):
+            idx = self.get_index(key)
+            return self._cameras[idx]
+        else:
             return self._cameras[key]
-
-        idx = self.get_index(key)
-        return self._cameras[idx]
 
     @mutates
     def __setitem__(self, key: Union[int, str], camera: CameraModel):
