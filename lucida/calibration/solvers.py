@@ -245,7 +245,7 @@ def calibrate_camera(
                 board=board.to_opencv(),
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
-                distCoeffs=K.copy() if K is not None else None,
+                distCoeffs=D.copy() if D is not None else None,
                 flags=calib_flags
             )
 
@@ -259,7 +259,7 @@ def calibrate_camera(
                 imagePoints=image_points_samples,
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
-                distCoeffs=K.copy() if K is not None else None,
+                distCoeffs=D.copy() if D is not None else None,
                 flags=calib_flags
             )
         else:
