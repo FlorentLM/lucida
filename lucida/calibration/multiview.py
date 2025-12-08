@@ -33,7 +33,8 @@ from mokap.geometry import (
 )
 
 logger = logging.getLogger(__name__)
-
+logger.setLevel('DEBUG')
+# logger.setLevel('INFO')
 
 # TODO: get rid of DetectionPayload dataclass
 
@@ -143,7 +144,7 @@ class MultiviewCalibrationTool:
 
         # Samples for BA
         self._samples_stack = deque(maxlen=max_samples)
-        self._min_detections = min_samples
+        self._min_samples = min_samples
 
         # Temporary attributes to run the BA
         self._ba_points2d: Optional[xp.ndarray] = None
@@ -164,10 +165,15 @@ class MultiviewCalibrationTool:
         """
         Register a detection.
         """
-        if detection.points_ids is None or detection.points2d is None:
+
+        frame_idx = detection.frame_idx
+        points_2d = detection.points2D
+        points_ids = detection.pointsIDs
+
+        if points_2d is None or points_ids is None:
             return
 
-        if len(detection.points_ids) < 4:
+        if len(points_ids) < 4:
             return
 
         cam_idx = cam_id if isinstance(cam_id, int) else self.rig.get_index(cam_id)
@@ -176,8 +182,8 @@ class MultiviewCalibrationTool:
         cam = self.rig[cam_idx]
 
         success, T_o2c, errors_dict = solve_pnp(
-            points3d=self._object_points[detection.points_ids],
-            points2d=detection.points2d,
+            points3d=self._object_points[points_ids],
+            points2d=points_2d,
             K=cam.K,
             D=cam.D,
         )
@@ -185,14 +191,14 @@ class MultiviewCalibrationTool:
         if not success:
             return
 
-        self._current_frame_indices[cam_idx] = detection.frame_idx
+        self._current_frame_indices[cam_idx] = frame_idx
 
         # Buffer
-        self._detection_buffer[cam_idx][detection.frame_idx] = SingleviewDetection(
+        self._detection_buffer[cam_idx][frame_idx] = SingleviewDetection(
             cam_index=cam_idx,
             T_o2c=T_o2c,
-            points2d=detection.points2d,
-            points_ids=detection.points_ids
+            points2d=points_2d,
+            points_ids=points_ids
         )
 
         self._flush_frames()
@@ -294,11 +300,12 @@ class MultiviewCalibrationTool:
             logger.error("[BA] Not all cameras are positioned yet. Keep moving the object.")
             return False
 
-        if len(self._samples_stack) < self._min_detections:
-            logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_detections}).")
+        if len(self._samples_stack) < self._min_samples:
+            logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_samples}).")
             return False
 
-        logger.info(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
+        # logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
+        print(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
         # Prepare BA Configs
         configs = self._create_ba_stage_configs()
@@ -306,7 +313,7 @@ class MultiviewCalibrationTool:
         current_P = len(self._samples_stack)
 
         # try loop to avoid crashes on low memory
-        while current_P >= self._min_detections:
+        while current_P >= self._min_samples:
             try:
                 self._prepare_ba_data(current_P)
 
@@ -320,7 +327,8 @@ class MultiviewCalibrationTool:
 
                 # Run staged BA
                 for s, config in enumerate(configs):
-                    logger.debug(f"[BA] Stage {s + 1}...")
+                    # logger.debug(f"[BA] Stage {s + 1}...")
+                    print(f"[BA] Stage {s + 1}...")
 
                     cov_extr, cov_intr = covariance_from_std(
                         nb_cameras=self._nb_cameras,
@@ -442,7 +450,13 @@ class MultiviewCalibrationTool:
         d_orig = quaternion_distance(quaternion_from_matrix(T_o2w_votes), q_ref)
         d_alt = quaternion_distance(quaternion_from_matrix(T_o2w_alt), q_ref)
 
+        use_alt_mask = d_alt < d_orig
         mask = xp.expand_dims(d_alt < d_orig, axis=(-1, -2))  # expand for (N, 1, 1) to match (N, 4, 4)
+
+        nb_corrected = xp.sum(use_alt_mask)
+        if nb_corrected > 0:
+            # logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
+            print(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
 
         return xp.where(mask, T_o2w_alt, T_o2w_votes)
 
@@ -485,6 +499,10 @@ class MultiviewCalibrationTool:
         )
 
         if not success:
+            # logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
+            #              f" object pose among {qt.shape[0]} views.")
+            print(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
+                         f" object pose among {qt.shape[0]} views.")
             return None
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
@@ -516,13 +534,21 @@ class MultiviewCalibrationTool:
         reproj = reproj[:, 0, :, :]
         mask = mask[:, 0, :]
 
-        errs = reprojection_errors(
+        errors_dict = reprojection_errors(
             frame_data.points2d,
             reproj,
             visibility_mask=frame_data.visibility_mask * mask
         )
+        frame_rms = errors_dict['rms_euclidean']
 
-        return errs['rms_euclidean'] <= self._max_frame_rms_threshold
+        if frame_rms > self._max_frame_rms_threshold:
+            # logger.debug(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
+            print(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
+            return False
+
+        # logger.debug(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
+        print(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
+        return True
 
     def _prepare_ba_data(self, P):
         """Unpacks sample deque into dense arrays for backend."""
