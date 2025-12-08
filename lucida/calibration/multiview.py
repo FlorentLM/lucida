@@ -45,8 +45,8 @@ class SingleviewDetection:
     """
     cam_index: int
     T_o2c: xp.ndarray       # (4, 4)
-    points2D: np.ndarray    # (N, 2)
-    pointsIDs: np.ndarray   # (N,)
+    points2d: np.ndarray    # (N, 2)
+    points_ids: np.ndarray  # (N,)
 
 
 @dataclass
@@ -56,7 +56,7 @@ class MultiviewDetection:
     """
     cam_indices: xp.ndarray     # (n_C,)
     T_o2c: xp.ndarray           # (n_C, 4, 4)
-    points2D: xp.ndarray        # (n_C, N, 2)
+    points2d: xp.ndarray        # (n_C, N, 2)
     visibility_mask: xp.ndarray # (n_C, N)
 
 
@@ -164,10 +164,10 @@ class MultiviewCalibrationTool:
         """
         Register a detection.
         """
-        if detection.pointsIDs is None or detection.points2D is None:
+        if detection.points_ids is None or detection.points2d is None:
             return
 
-        if len(detection.pointsIDs) < 4:
+        if len(detection.points_ids) < 4:
             return
 
         cam_idx = cam_id if isinstance(cam_id, int) else self.rig.get_index(cam_id)
@@ -176,8 +176,8 @@ class MultiviewCalibrationTool:
         cam = self.rig[cam_idx]
 
         success, T_o2c, errors_dict = solve_pnp(
-            points3d=self._object_points[detection.pointsIDs],
-            points2d=detection.points2D,
+            points3d=self._object_points[detection.points_ids],
+            points2d=detection.points2d,
             K=cam.K,
             D=cam.D,
         )
@@ -191,8 +191,8 @@ class MultiviewCalibrationTool:
         self._detection_buffer[cam_idx][detection.frame_idx] = SingleviewDetection(
             cam_index=cam_idx,
             T_o2c=T_o2c,
-            points2D=detection.points2D,
-            pointsIDs=detection.pointsIDs
+            points2d=detection.points2d,
+            points_ids=detection.points_ids
         )
 
         self._flush_frames()
@@ -423,8 +423,8 @@ class MultiviewCalibrationTool:
         for i, det in enumerate(detections):
             cam_indices[i] = det.cam_index
             T_o2c[i, :, :] = det.T_o2c
-            points2d[i, det.pointsIDs, :] = det.points2D
-            visibility_mask[i, det.pointsIDs] = True
+            points2d[i, det.points_ids, :] = det.points2d
+            visibility_mask[i, det.points_ids] = True
 
         return MultiviewDetection(cam_indices, T_o2c, points2d, visibility_mask)
 
@@ -519,7 +519,7 @@ class MultiviewCalibrationTool:
         mask = mask[:, 0, :]
 
         errs = reprojection_errors(
-            frame_data.points2D,
+            frame_data.points2d,
             reproj,
             visibility_mask=frame_data.visibility_mask * mask
         )
@@ -539,7 +539,7 @@ class MultiviewCalibrationTool:
         for p, det in enumerate(samples):
             # Fill padded arrays
             for i, c_idx in enumerate(det.cam_indices):
-                pts[c_idx, p, :, :] = det.points2D[i]
+                pts[c_idx, p, :, :] = det.points2d[i]
                 vis[c_idx, p, :] = det.visibility_mask[i]
 
             # Initial guess for object pose
