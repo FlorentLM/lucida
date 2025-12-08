@@ -117,7 +117,7 @@ class MultiviewCalibrationTool:
 
         self.rig = rig
         self._nb_cameras = len(self.rig)
-        self.origin_cam_idx = origin_cam if isinstance(origin_cam, int) else self.rig.get_index(origin_cam)
+        self.origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
 
         self._distortion_model = distortion_model
 
@@ -132,12 +132,11 @@ class MultiviewCalibrationTool:
         self._is_positioned[self.origin_cam_idx] = True
 
         # Ensure origin camera is actually at Identity in the Rig
-        with self.rig.locked():
-            self.rig[self.origin_cam_idx].extrinsics.T = np.eye(4)
+        self.rig[self.origin_cam_idx].extrinsics.T = np.eye(4)
 
         # Object pose tracking (for 180 flip disambiguation)
         self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
-        self._object_poses_stack = deque(maxlen=10)
+        self._object_poses_stack = deque(maxlen=20)
 
         # Buffers
         self._detection_buffer: List[Dict[int, SingleviewDetection]] = [{} for _ in range(self._nb_cameras)]
@@ -285,7 +284,7 @@ class MultiviewCalibrationTool:
         with self.rig.locked():
             for i, cam_idx in enumerate(active_indices):
                 if cam_idx == self.origin_cam_idx:
-                    continue    # dont update origin
+                    continue  # dont update origin
 
                 # T_c2w_detected[i] is the new world position for camera cam_idx
                 self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
@@ -440,7 +439,7 @@ class MultiviewCalibrationTool:
         assert np.all(frame_indices == frame_indices[0])
 
         return MultiviewDetection(
-            frame_idx=frame_indices[0],
+            frame_idx=int(frame_indices[0]),
             cam_indices=cam_indices,
             T_o2c=T_o2c,
             points2d=points2d,
@@ -505,7 +504,7 @@ class MultiviewCalibrationTool:
         qt = xp.concatenate([quaternion_from_vector(r), t], axis=1)
 
         q_avg, t_avg, success = average_qtposes(
-            qt,
+            qt_stack=qt,
             thresh_radians=self._angular_thresh_rad,
             thresh_distance=self._translational_thresh,
             iters=3
@@ -589,6 +588,7 @@ class MultiviewCalibrationTool:
 
     def _create_ba_stage_configs(self) -> List[BundleAdjustmentConfig]:
         return [
+            # Stage 1: Global geometry with shared intrinsics, no distortion
             BundleAdjustmentConfig(
                 distortion_model='none',
                 fix_intrinsics=False,
@@ -598,12 +598,13 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=True,
                 radial_penalty=0.0,
-                sigma_f=10.0,
-                sigma_c=0.2,
-                sigma_d=1.0,
-                sigma_r=10.0,
-                sigma_t=1000.0
+                sigma_f=10.0,  # Allow 10px deviation from datasheet
+                sigma_c=0.2,  # Lock principal point to center
+                sigma_d=1.0,  # Unused (distortion 'none')
+                sigma_r=10.0,  # Loose extrinsics (finding the pose)
+                sigma_t=1000.0,  # Loose translation
             ),
+            # Stage 2: Per-camera intrinsics with simple distortion
             BundleAdjustmentConfig(
                 distortion_model='simple',
                 fix_intrinsics=False,
@@ -613,12 +614,13 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=False,
                 radial_penalty=2.0,
-                sigma_f=1.0,
-                sigma_c=1.0,
-                sigma_d=0.1,
-                sigma_r=1.0,
-                sigma_t=50.0
+                sigma_f=1.0,  # Keep close to global average from Stage 1
+                sigma_c=1.0,  # Allow slight PP shift per camera
+                sigma_d=0.1,  # Allow small distortion (prevent overfitting)
+                sigma_r=1.0,  # Allow extrinsics to adjust
+                sigma_t=50.0,
             ),
+            # Stage 3: Final polish with full distortion model
             BundleAdjustmentConfig(
                 distortion_model=self._distortion_model,
                 fix_intrinsics=False,
@@ -630,9 +632,9 @@ class MultiviewCalibrationTool:
                 radial_penalty=4.0,
                 sigma_f=1.0,
                 sigma_c=1.0,
-                sigma_d=0.05,
-                sigma_r=0.05,
-                sigma_t=10.0
+                sigma_d=0.05,  # Tighten distortion further
+                sigma_r=0.05,  # Approx 2.8 degrees
+                sigma_t=10.0,
             )
         ]
 

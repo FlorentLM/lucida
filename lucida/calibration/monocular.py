@@ -36,7 +36,7 @@ class MonocularCalibrationTool:
         self.camera = camera
         self.calibration_board = calibration_board
 
-        if isinstance(calibration_board, ChessBoard):
+        if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
             self.detector = ChessboardDetector(self.calibration_board)
         else:
             self.detector = CharucoDetector(self.calibration_board)
