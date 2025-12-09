@@ -1,17 +1,19 @@
 import sys
 from pathlib import Path
-import toml
 import numpy as np
 import matplotlib.pyplot as plt
+import rtoml
 
 from lucida.core.rig import CameraRig
 from lucida.visualisation import visualise_calibration_scene
+from lucida.geometry import reprojection_errors
 
 
 ##
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
+
 
 ##
 
@@ -34,7 +36,7 @@ if __name__ == "__main__":
 
     volume = None
     if vol_path.exists():
-        volume = toml.load(vol_path)
+        volume = rtoml.load(vol_path)
         print("Loaded Volume of Trust.")
 
     # Check for debug point data
@@ -81,7 +83,7 @@ if __name__ == "__main__":
         weights=vis_mask_frame
     )
 
-    error_dict = rig.reprojection_errors(
+    error_dict = reprojection_errors(
         points2d=points2d_frame,
         points3d=points3d,
         visibility_mask=vis_mask_frame,

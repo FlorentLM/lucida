@@ -1,55 +1,7 @@
 from functools import partial
-from typing import Tuple, Dict, Optional, Union
-
-try:
-    from .backend import USE_JAX, xp, jit, lax, vmap, _tiny, align_batch_dims
-    from .transforms import quaternion_distance, rotation_matrix, rotation_vector, homogenize
-except ImportError:
-    from mokap.geometry.backend import USE_JAX, xp, jit, lax, vmap, _tiny, align_batch_dims
-    from mokap.geometry.transforms import quaternion_distance, rotation_matrix, rotation_vector, homogenize
-
-
-@jit
-def weighted_median(
-        data: xp.ndarray,
-        weights: xp.ndarray
-) -> xp.ndarray:
-    """
-    Computes the weighted median of data.
-    Works for both continuous weights and binary masks (0/1)
-
-    Args:
-        data: (N,) values
-        weights: (N,) weights or mask
-
-    Returns:
-        The weighted median value
-    """
-
-    # Sort data and weights based on data
-    sort_idx = xp.argsort(data, axis=-1)
-    sorted_data = xp.take_along_axis(data, sort_idx, axis=-1)
-    sorted_weights = xp.take_along_axis(weights, sort_idx, axis=-1)
-
-    # Compute cumulative weights
-    cumsum = xp.cumsum(sorted_weights, axis=-1)
-
-    # Handle total weight safely (keepdims to broadcast later)
-    total_weight = xp.take(cumsum, xp.array([-1]), axis=-1) # take last element of cumsum
-    target = 0.5 * total_weight
-
-    # Find insertion point
-    # Already sorted, so we can use a comparison mask
-
-    # Find first index where cumsum >= target
-    condition = cumsum >= target
-    median_idx = xp.argmax(condition, axis=-1)  # index of first True
-
-    # Expand dims and take_along_axis
-    median_idx_expanded = median_idx[..., None]
-    result = xp.take_along_axis(sorted_data, median_idx_expanded, axis=-1)
-
-    return result.squeeze(-1)
+from typing import Tuple, Optional, Dict
+from .backend import jit, xp, lax, USE_JAX, vmap
+from .metrics import quaternion_distance
 
 
 @jit
@@ -155,6 +107,49 @@ def align_affine(
     A_mat = xp.swapaxes(A_mat_T, -1, -2)
 
     return A_mat, t_vec
+
+
+@jit
+def weighted_median(
+        data: xp.ndarray,
+        weights: xp.ndarray
+) -> xp.ndarray:
+    """
+    Computes the weighted median of data.
+    Works for both continuous weights and binary masks (0/1)
+
+    Args:
+        data: (N,) values
+        weights: (N,) weights or mask
+
+    Returns:
+        The weighted median value
+    """
+
+    # Sort data and weights based on data
+    sort_idx = xp.argsort(data, axis=-1)
+    sorted_data = xp.take_along_axis(data, sort_idx, axis=-1)
+    sorted_weights = xp.take_along_axis(weights, sort_idx, axis=-1)
+
+    # Compute cumulative weights
+    cumsum = xp.cumsum(sorted_weights, axis=-1)
+
+    # Handle total weight safely (keepdims to broadcast later)
+    total_weight = xp.take(cumsum, xp.array([-1]), axis=-1) # take last element of cumsum
+    target = 0.5 * total_weight
+
+    # Find insertion point
+    # Already sorted, so we can use a comparison mask
+
+    # Find first index where cumsum >= target
+    condition = cumsum >= target
+    median_idx = xp.argmax(condition, axis=-1)  # index of first True
+
+    # Expand dims and take_along_axis
+    median_idx_expanded = median_idx[..., None]
+    result = xp.take_along_axis(sorted_data, median_idx_expanded, axis=-1)
+
+    return result.squeeze(-1)
 
 
 @jit
@@ -409,89 +404,30 @@ def average_qtposes(
 
 
 @jit
-def intersect_rays(
-        ray_origins: xp.ndarray,
-        ray_directions: xp.ndarray
-) -> xp.ndarray:
+def fit_plane(
+        points3d: xp.ndarray
+) -> Tuple[xp.ndarray, xp.ndarray]:
     """
-    Finds the single 3D point that minimizes the sum of squared distances to a set of rays.
-    Mathematically equivalent to the least-squares intersection.
+    Fits a plane to a set of 3D points using SVD.
+    Equation: normal . (x - centroid) = 0
 
     Args:
-        ray_origins: Origins of the rays (C, 3)
-        ray_directions: Normalized directions of the rays (C, 3)
+        points3d: Input 3D points (..., N, 3)
 
     Returns:
-        The optimal intersection point (3,)
+        centroid: (..., 3)
+        normal: Unit normal vector (..., 3)
     """
 
-    # Per-ray projection matrix onto the plane orthogonal to the direction
-    I = xp.eye(3)
+    centroid = xp.mean(points3d, axis=-2)
+    centered = points3d - centroid[..., None, :]
 
-    # Projections: I - v v.T
-    P_i = I - xp.einsum('ci,cj->cij', ray_directions, ray_directions)
+    # last row of Vh is the smallest singular value
+    _, _, Vh = xp.linalg.svd(centered)
 
-    # Sum of matrices: A = sum(P_i)
-    A = xp.sum(P_i, axis=0)  # (3, 3)
+    normal = Vh[..., -1, :]
 
-    # RHS: b = sum(P_i @ origin)
-    b_vecs = xp.einsum('cij,cj->ci', P_i, ray_origins)
-    b = xp.sum(b_vecs, axis=0)  # (3,)
-
-    # Solve 3x3
-    # lstsq makes it robust against parallel rays (singular A)
-    pt, _, _, _ = xp.linalg.lstsq(A, b, rcond=None)
-    return pt
-
-
-@jit
-def intersect_aabb(
-        ray_origins: xp.ndarray,
-        ray_directions: xp.ndarray,
-        aabb_min: xp.ndarray,
-        aabb_max: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
-    """
-    Slab method for AABB intersection. Supports batched rays.
-
-    Args:
-        ray_origins: Ray origins (..., 3)
-        ray_directions: Ray directions (..., 3)
-        aabb_min: Box min corner (3,)
-        aabb_max: Box max corner (3,)
-
-    Returns:
-        p_near: Entry points (..., 3)
-        p_far: Exit points (..., 3)
-        has_intersection: Boolean mask
-    """
-    # Safe inverse direction
-    is_zero = xp.abs(ray_directions) < _tiny
-    safe_dir = xp.where(is_zero, _tiny, ray_directions)
-    dir_inv = 1.0 / safe_dir
-
-    # Broadcast AABB to rays
-    t1 = (aabb_min - ray_origins) * dir_inv
-    t2 = (aabb_max - ray_origins) * dir_inv
-
-    # Find entering and exiting planes
-    t_min = xp.max(xp.minimum(t1, t2), axis=-1)
-    t_max = xp.min(xp.maximum(t1, t2), axis=-1)
-
-    has_intersection = t_min < t_max
-
-    # Compute points
-    p_near = ray_origins + t_min[..., None] * ray_directions
-    p_far = ray_origins + t_max[..., None] * ray_directions
-
-    # Masking
-    nan_v = xp.full_like(p_near, xp.nan)
-    mask = has_intersection[..., None]
-
-    p_near = xp.where(mask, p_near, nan_v)
-    p_far = xp.where(mask, p_far, nan_v)
-
-    return p_near, p_far, has_intersection
+    return centroid, normal
 
 
 @partial(jit, static_argnames=['method'])
@@ -570,221 +506,3 @@ def compute_bounds(
         'y': get_dim(1),
         'z': get_dim(2)
     }
-
-
-@jit
-def flip_rotation_180(
-        R: xp.ndarray
-) -> xp.ndarray:
-    """
-    Generates the ambiguous "flipped" rotation matrix for a planar object.
-    This corresponds to a 180-degree rotation of the object around its own X-axis.
-
-    Args:
-        R: Original rotation matrix (..., 3, 3)
-
-    Returns:
-        R_alt: Flipped rotation matrix (..., 3, 3)
-
-    """
-
-    #                 [1, 0, 0]
-    # Flip matrix is  [0,-1, 0]
-    #                 [0, 0,-1]
-    diag = xp.array([1.0, -1.0, -1.0], dtype=R.dtype)
-    R_flip = xp.diag(diag)  # (3, 3)
-
-    # R_alt = R @ R_flip
-    return xp.matmul(R, R_flip)
-
-
-@jit
-def flip_transform_180(
-        T_o2c: xp.ndarray
-) -> xp.ndarray:
-    """
-    Generates the ambiguous "flipped" transform solution often found in planar PnP problems.
-    This corresponds to a 180-degree rotation of the object around its own X-axis.
-
-    Args:
-        T_o2c: Original transform matrix (..., 4, 4)
-
-    Returns:
-        T_alt: Flipped transform matrix (..., 4, 4)
-    """
-    R = T_o2c[..., :3, :3]
-    t = T_o2c[..., :3, 3]
-
-    R_alt = flip_rotation_180(R)
-
-    # Build output matrix
-    batch_shape = T_o2c.shape[:-2]
-    extmat = xp.concatenate([R_alt, t[..., None]], axis=-1)
-    bottom_row = xp.broadcast_to(
-        xp.array([0., 0., 0., 1.], dtype=T_o2c.dtype),
-        batch_shape + (1, 4)
-    )
-    return xp.concatenate([extmat, bottom_row], axis=-2)
-
-
-@jit
-def segment_distance(
-        points3d: xp.ndarray,
-        segments: xp.ndarray,
-) -> xp.ndarray:
-    """
-    Computes the shortest Euclidean distance from point(s) P to line segment(s) AB.
-
-    Args:
-        points3d: Point(s) to query (..., 3)
-        segments: Start and end point(s) of the segment(s) (..., 2, 3)
-
-    Returns:
-        Distance(s) (..., )
-    """
-
-    # Determine target batch rank
-    pts_batch_rank = points3d.ndim - 1  # points data_dims=1
-    seg_batch_rank = segments.ndim - 2  # segments data_dims=2 (start/end + coords)
-
-    target_rank = max(pts_batch_rank, seg_batch_rank)
-
-    # Align ranks (inserts singleton dims at the start of batch dims)
-    points3d = align_batch_dims(target_rank, points3d, data_dims=1)
-    segments = align_batch_dims(target_rank, segments, data_dims=2)
-
-    a = segments[..., 0, :]
-    b = segments[..., 1, :]
-
-    ab = b - a
-    ap = points3d - a
-
-    dot_ap_ab = xp.sum(ap * ab, axis=-1)
-    dot_ab_ab = xp.sum(ab * ab, axis=-1)
-
-    t = dot_ap_ab / (dot_ab_ab + _tiny)
-    t = xp.clip(t, 0.0, 1.0)
-
-    closest = a + t[..., None] * ab
-
-    return xp.linalg.norm(points3d - closest, axis=-1)
-
-
-@jit
-def fit_plane(
-        points3d: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray]:
-    """
-    Fits a plane to a set of 3D points using SVD.
-    Equation: normal . (x - centroid) = 0
-
-    Args:
-        points3d: Input 3D points (..., N, 3)
-
-    Returns:
-        centroid: (..., 3)
-        normal: Unit normal vector (..., 3)
-    """
-
-    centroid = xp.mean(points3d, axis=-2)
-    centered = points3d - centroid[..., None, :]
-
-    # last row of Vh is the smallest singular value
-    _, _, Vh = xp.linalg.svd(centered)
-
-    normal = Vh[..., -1, :]
-
-    return centroid, normal
-
-
-@partial(jit, static_argnames=['per_point_errors'])
-def reprojection_errors(
-        points2d_observed: xp.ndarray,
-        points2d_reprojected: xp.ndarray,
-        visibility_mask: Optional[xp.ndarray] = None,
-        per_view_errors: bool = False,
-        per_point_errors: bool = False
-) -> Dict[str, Union[float, xp.ndarray]]:
-    """
-    Calculates various reprojection error metrics.
-
-    Args:
-        points2d_observed: Observed 2D image points (..., N, 2)
-        points2d_reprojected: Reprojected 2D image points (..., N, 2)
-        visibility_mask: Boolean mask of visible points (..., N)
-        per_point_errors: If True, include 'rms_per_view' and 'mre_per_view' in output
-        per_point_errors: If True, include 'mre_per_point' in output
-
-    Returns:
-        Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
-        and optional per-point ('mre_per_point') and per-view ('rms_per_view', 'mre_per_view') errors.
-    """
-
-    sq_diff = xp.square(points2d_observed - points2d_reprojected)
-
-    if visibility_mask is not None:
-        # Mask out invalid points in the sum
-        sq_diff_masked = xp.where(visibility_mask[..., None], sq_diff, 0.0)
-        count_per_view = xp.sum(visibility_mask.astype(xp.float32), axis=-1)
-    else:
-        sq_diff_masked = sq_diff
-        # All points are valid
-        N = points2d_observed.shape[-2]
-        batch_shape = points2d_observed.shape[:-2]
-        count_per_view = xp.full(batch_shape, N, dtype=xp.float32)
-
-    # Global metrics (aggregated over all dimensions)
-    total_sse = xp.sum(sq_diff_masked)
-    total_count = xp.sum(count_per_view)
-    safe_total_count = xp.maximum(total_count, 1.0)
-
-    # Component RMS error: x and y treated as two independent observations.
-    # Divisor is 2*N
-    # This matches what cv2.CalibrateCamera() returns as the global RMS
-    rms_component = xp.sqrt(total_sse / (2.0 * safe_total_count))
-
-    # Euclidean RMS error: Standard RMS. Strictly related to MRE but penalizes outliers more.
-    # Divisor is N
-    # This is the one used in PnP
-    rms_euclidean = xp.sqrt(total_sse / safe_total_count)
-
-    # Mean Reprojection Error (MRE): Average pixel distance
-    # This is the human-friendly one
-    dist_per_point = xp.sqrt(xp.sum(sq_diff, axis=-1))  # (..., N)
-    dist_masked = xp.where(visibility_mask, dist_per_point, 0.0) if visibility_mask is not None else dist_per_point
-    mre = xp.sum(dist_masked) / safe_total_count
-
-    results = {
-        'rms_component': rms_component, # Matches calibrateCamera() return value
-        'rms_euclidean': rms_euclidean, # Matches typical PnP expectation
-        'mre': mre,                     # Best for humans-readable report
-        'rms': rms_euclidean            # just an alias
-    }
-
-    # Per-point errors (optional)
-    if per_point_errors:
-        # For a single point, Euclidean RMS and MRE are the same thing
-        if visibility_mask is not None:
-            results['mre_per_point'] = xp.where(visibility_mask, dist_per_point, xp.nan)
-        else:
-            results['mre_per_point'] = dist_per_point
-
-    # Per-view errors (optional)
-    if per_view_errors:
-        # Aggregating over the points axis (-2)
-        safe_view_count = xp.maximum(count_per_view, 1.0) # to handle views with 0 valid points to avoid div/0
-        # Sum of squared errors per view
-        sse_per_view = xp.sum(xp.sum(sq_diff_masked, axis=-1), axis=-1)  # (...,)
-
-        # Euclidean RMS per view
-        rms_per_view = xp.sqrt(sse_per_view / safe_view_count)
-
-        valid_view_mask = count_per_view > 0  # mask out views that had 0 points
-        results['rms_per_view'] = xp.where(valid_view_mask, rms_per_view, xp.nan)
-
-        # MRE per view
-        sum_dist_per_view = xp.sum(dist_masked, axis=-1)
-        mre_per_view = sum_dist_per_view / safe_view_count
-        results['mre_per_view'] = xp.where(valid_view_mask, mre_per_view, xp.nan)
-
-    return results

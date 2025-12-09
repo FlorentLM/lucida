@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from typing import Literal, Dict, Tuple, Union, TypeVar, Any, Type
 import numpy as np
 import rtoml
+
 from lucida.geometry.backend import xp, xp_float
 
 
@@ -453,7 +454,7 @@ class IOMixin(ABC):
 
 # Matrices that convert *from* mokap (= OpenCV standard) *to* CoordinateSystems target
 
-coordinate_systems: Dict[CoordinateSystem, xp.ndarray] = {
+coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
 
     # OpenCV / Colmap: X-Right, Y-Down, Z-Forward
   **dict.fromkeys(['opencv', 'colmap'],

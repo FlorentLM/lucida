@@ -1,8 +1,9 @@
 from functools import partial
 from typing import Tuple, Union, Optional
+from .backend import xp, jit, lax, _tiny, align_batch_dims
+from .ops import homogenize, dehomogenize
+from .transforms import projection_matrix, invert_intrinsics
 
-from mokap.geometry.backend import xp, jit, lax, _tiny, align_batch_dims
-from mokap.geometry import projection_matrix, invert_intrinsics, homogenize, dehomogenize
 
 @jit
 def normalize_pixel_coordinates(
@@ -667,3 +668,97 @@ def pixels_to_rays(
     dirs_unscaled = homogenize(xy)
     norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
     return dirs_unscaled / (norm + _tiny)
+
+
+@jit
+def fundamental_matrix(
+        K_pair: Tuple[xp.ndarray, xp.ndarray],
+        T_w2c_pair: Tuple[xp.ndarray, xp.ndarray],
+) -> xp.ndarray:
+    """
+    Computes the Fundamental Matrix (F) between two cameras.
+
+    Uses the Essential Matrix formulation E = [t]_x R, then F = K2^-T @ E @ K1^-1.
+    Enforces rank-2 constraint on F via SVD.
+
+    Args:
+        K_pair: Tuple of (K1, K2), each (..., 3, 3)
+        T_w2c_pair: Tuple of (T1, T2), world-to-camera transforms, each (..., 4, 4)
+
+    Returns:
+        F: Fundamental matrices (..., 3, 3).
+    """
+    K1, K2 = K_pair
+    T1, T2 = T_w2c_pair
+
+    R1 = T1[..., :3, :3]
+    R2 = T2[..., :3, :3]
+    t1 = T1[..., :3, 3]
+    t2 = T2[..., :3, 3]
+
+    # Relative transformation from camera 1 to camera 2
+    # T_c1_c2 = T_w_c2 @ inv(T_w_c1)
+    R_c1_c2 = R2 @ xp.swapaxes(R1, -1, -2)
+
+    Rt1 = xp.einsum('...ij,...j->...i', R_c1_c2, t1)
+    t_c1_c2 = t2 - Rt1
+
+    # Construct skew matrix
+    t_skew = skew_symmetric(t_c1_c2)
+
+    # Essential matrix: x2^T * E * x1 = 0
+    E_mat = t_skew @ R_c1_c2
+
+    invK2_T = xp.swapaxes(invert_intrinsics(K2), -1, -2)
+    invK1 = invert_intrinsics(K1)
+    F = invK2_T @ E_mat @ invK1
+
+    # Enforce rank-2
+    U, S, Vt = xp.linalg.svd(F, full_matrices=False)
+    mask = xp.array([1.0, 1.0, 0.0], dtype=S.dtype)
+    S_new = S * mask
+
+    F_corrected = (U * S_new[..., None, :]) @ Vt
+
+    norm = xp.linalg.norm(F_corrected, axis=(-1, -2), keepdims=True)
+    safe_norm = xp.where(norm < _tiny, 1.0, norm)   # safety if F is degenerate
+    F_normalized = F_corrected / safe_norm
+
+    return F_normalized
+
+
+@jit
+def essential_from_fundamental(
+        F: xp.ndarray,
+        K1: xp.ndarray,
+        K2: xp.ndarray
+) -> xp.ndarray:
+    """
+    Computes the Essential Matrix E from the Fundamental Matrix F.
+    E = K2.T @ F @ K1
+
+    Also enforces rank-2 constraint (singular values 1, 1, 0).
+
+    Args:
+        F: Fundamental matrices (..., 3, 3)
+        K1: Intrinsics of camera 1 (..., 3, 3)
+        K2: Intrinsics of camera 2 (..., 3, 3)
+
+    Returns:
+        Essential matrices (..., 3, 3)
+    """
+
+    K2_T = xp.swapaxes(K2, -1, -2)
+    E_temp = xp.matmul(K2_T, xp.matmul(F, K1))
+
+    # Essential Matrix constraints: singular values must be [s, s, 0]
+    # (we enforce [1, 1, 0] by reconstructing using only the first 2 components)
+    U, _, Vt = xp.linalg.svd(E_temp)
+
+    # E = U @ diag(1,1,0) @ Vt
+    # Reconstructed by summing the outer products of the first two singular vectors
+    # U[..., :, 0:1] is (..., 3, 1)
+    # Vt[..., 0:1, :] is (..., 1, 3)
+    E = xp.matmul(U[..., :, 0:1], Vt[..., 0:1, :]) + xp.matmul(U[..., :, 1:2], Vt[..., 1:2, :])
+
+    return E

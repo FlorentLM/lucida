@@ -1,15 +1,20 @@
-from .transforms import (
+from .backend import USE_JAX, xp
+
+# Low-level ops
+from .ops import (
     homogenize,
     dehomogenize,
     normalize_vector,
     skew_symmetric,
+    intersect_rays,
+    intersect_aabb
+)
 
-    # Matrix representations
+# Rotations (SO3)
+from .rotations import (
     rotation_matrix,
     rotation_vector,
     matrix_from_axis_angle,
-
-    # Quaternions
     quaternion_from_vector,
     vector_from_quaternion,
     matrix_from_quaternion,
@@ -17,9 +22,11 @@ from .transforms import (
     invert_quaternion,
     multiply_quaternions,
     apply_quaternion,
-    quaternion_distance,
+    flip_rotation_180
+)
 
-    # Homogeneous Transforms
+# Rigid Transforms (SE3)
+from .transforms import (
     compose_transform_matrix,
     decompose_transform_matrix,
     invert_transform,
@@ -27,63 +34,49 @@ from .transforms import (
     compose_transforms,
     translate_pose,
     rotate_pose,
-
-    # Operations
     transform_points,
     transform_vectors,
-    rotate_points,
-    angular_distance,
-    pairwise_angular_distance,
-
-    # Epipolar geometry
-    fundamental_matrix,
-    essential_from_fundamental,
-    projection_matrix,
-    invert_intrinsics,
+    flip_transform_180
 )
 
+# Projective
 from .projective import (
-    # Core projection
     normalize_pixel_coordinates,
-    # project_to_normalized, # probably not very useful to export this one
     distort,
     undistort,
     project,
     unproject,
     pixels_to_rays,
-
-    # Triangulation
-    triangulate,
-    triangulate_from_projections,
-
-    # Helper wrappers
     project_to_cameras,
     project_to_cameras_multi,
     project_with_object_pose,
     project_object_to_cameras,
+    projection_matrix,
+    invert_intrinsics,
+    triangulate,
+    triangulate_from_projections,
+    fundamental_matrix,
+    essential_from_fundamental
 )
 
-from .fitting import (
-    # Rigid / Affine alignment
+# Solvers and estimation
+from .estimation import (
     align_rigid,
     align_affine,
-
-    # Point cloud ops
     fit_plane,
     fill_missing_points,
     compute_bounds,
-    segment_distance,
-    intersect_rays,
-    intersect_aabb,
-
-    # Averaging / Robust fitting
     weighted_median,
     translation_average,
     quaternion_average,
-    average_qtposes,
+    average_qtposes
+)
 
-    # Others
-    flip_transform_180,
-    flip_rotation_180,
-    reprojection_errors
+# Metrics & distances
+from .metrics import (
+    reprojection_errors,
+    quaternion_distance,
+    angular_distance,
+    pairwise_angular_distance,
+    segment_distance
 )

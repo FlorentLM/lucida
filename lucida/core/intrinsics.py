@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
 from lucida.core.commons import Versioned, IOMixin, DistortionModel, synchronized, sensors, common_resolutions, mutates
 import numpy as np
+
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.geometry import undistort, distort, normalize_pixel_coordinates
 

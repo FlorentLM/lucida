@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, Union, Sequence
+
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.commons import CoordinateSystem, Versioned, IOMixin, synchronized
 from lucida.core.intrinsics import Intrinsics

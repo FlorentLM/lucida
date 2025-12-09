@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 import warnings
 from collections import Counter
+
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
 from lucida.core.model import CameraModel

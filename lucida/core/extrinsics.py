@@ -1,9 +1,10 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Union, cast, Tuple
 import numpy as np
+
 from lucida.core.commons import Versioned, IOMixin, ExtrinsicsConvention, CoordinateSystem, synchronized, mutates, coordinate_systems
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points, project
+from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points
 
 
 @dataclass

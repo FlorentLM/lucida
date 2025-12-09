@@ -4,11 +4,9 @@ from typing import Optional, Tuple, Union, Dict
 import cv2
 import numpy as np
 import rtoml
+
+from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
 from lucida.core.commons import ExtrinsicsConvention
-from lucida.core.rig import CameraRig
-from lucida.core.model import CameraModel
-from lucida.core.intrinsics import Intrinsics
-from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import rotation_matrix
 
 

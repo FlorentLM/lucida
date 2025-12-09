@@ -22,7 +22,7 @@ if USE_JAX:
     def set_at(arr, indices, values, inplace=True):
         return arr.at[indices].set(values)
 
-    print(f'Mokap math backend: JAX')
+    print(f'Lucida math backend: JAX')
 
 else:
     from itertools import repeat

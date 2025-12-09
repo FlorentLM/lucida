@@ -1,5 +1,5 @@
 from itertools import repeat
-from typing import Tuple, Optional, Literal, Union, Sequence
+from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
 from dataclasses import dataclass, field
 import cv2
 
@@ -7,8 +7,10 @@ import numpy as np
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import (project, reprojection_errors, compose_transform_matrix, rotation_matrix,
                              rotation_vector, flip_rotation_180)
-from lucida.calibration.utils import ChessBoard, CharucoBoard
-from lucida.core.commons import DistortionModel
+from lucida.calibration.boards import ChessBoard, CharucoBoard
+
+if TYPE_CHECKING:
+    from lucida.core.commons import DistortionModel
 
 
 @dataclass
@@ -203,7 +205,7 @@ def calibrate_camera(
         image_size_wh: Sequence[int],
         K: Optional[ArrayLike] = None,
         D: Optional[ArrayLike] = None,
-        distortion_model: Union[DistortionModel, str] = 'standard',
+        distortion_model: Union['DistortionModel', str] = 'standard',
         fix_aspect_ratio: bool = False
     ) -> CalibrateCameraResult:
     """A convenience wrapper for OpenCV's camera calibration functions."""

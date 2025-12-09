@@ -4,10 +4,11 @@ from dataclasses import dataclass
 from typing import Dict, Optional, List, Union
 import gc
 import numpy as np
+
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
-from lucida.calibration.utils import ChessBoard, CharucoBoard
+from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.solvers import solve_pnp

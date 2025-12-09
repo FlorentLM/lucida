@@ -5,7 +5,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 if TYPE_CHECKING:
-    from lucida.calibration.utils import CharucoBoard, ChessBoard
+    from lucida.calibration.boards import CharucoBoard, ChessBoard
 
 logger = logging.getLogger(__name__)
 
