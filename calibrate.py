@@ -36,9 +36,9 @@ def load_old_intrinsics(work_dir: Path, cam_name: str) -> Tuple[np.ndarray, np.n
 # Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses, 10 mm extension rings
 DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),
-    focal=65.0,
+    focal=62.3,  # 50 mm + 10 mm + ~2.3mm focus adjustment
     pixel_pitch=3.45,
-    distortion_model=DEFAULT_DIST_MODEL
+    distortion_model='simple'
 )
 
 

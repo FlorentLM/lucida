@@ -80,6 +80,10 @@ class BundleAdjustmentConfig:
     sigma_r: float
     sigma_t: float
 
+    # Solver params
+    max_nfev: int = 200
+    threshold: float = 1e-6
+
 
 class MultiviewCalibrationTool:
     """
@@ -96,7 +100,7 @@ class MultiviewCalibrationTool:
             min_samples: int = 100,
             max_samples: int = 300,
             angular_thresh_deg: float = 10.0,
-            translational_thresh: float = 10.0,  # in object_points' units
+            translational_thresh: float = 30.0,  # in object_points' units
             distortion_model: DistortionModel = 'standard'      # TODO: Should probably get rid of this, what's the use case??
     ):
         """
@@ -344,8 +348,7 @@ class MultiviewCalibrationTool:
             logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_samples}).")
             return False
 
-        # logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
-        print(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
+        logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
         # Prepare BA Configs
         configs = self._create_ba_stage_configs()
@@ -367,8 +370,7 @@ class MultiviewCalibrationTool:
 
                 # Run staged BA
                 for s, config in enumerate(configs):
-                    # logger.debug(f"[BA] Stage {s + 1}...")
-                    print(f"[BA] Stage {s + 1}...")
+                    logger.debug(f"[BA] Stage {s + 1}...")
 
                     cov_extr, cov_intr = covariance_from_std(
                         nb_cameras=self._nb_cameras,
@@ -501,8 +503,7 @@ class MultiviewCalibrationTool:
 
         nb_corrected = xp.sum(use_alt_mask)
         if nb_corrected > 0:
-            # logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
-            print(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
+            logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
 
         return xp.where(mask, T_o2w_alt, T_o2w_votes)
 
@@ -545,9 +546,8 @@ class MultiviewCalibrationTool:
         )
 
         if not success:
-            # logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
-            #              f" object pose among {qt.shape[0]} views.")
-            print(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent object pose among {qt.shape[0]} views.")
+            logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
+                         f" object pose among {qt.shape[0]} views.")
             return None
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
@@ -584,12 +584,10 @@ class MultiviewCalibrationTool:
         frame_rms = errors_dict['rms_euclidean']
 
         if frame_rms > self._max_frame_rms_threshold:
-            # logger.debug(f"[QUALITY_REJECT] Frame rejected. High Euclidean RMS: {frame_rms:.2f}px")
-            print(f"[QUALITY_REJECT] Frame {frame_data.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
+            logger.debug(f"[QUALITY_REJECT] Frame {frame_data.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
             return False
 
-        # logger.debug(f"[ACCEPTED] Frame Euclidean RMS: {frame_rms:.2f} px.")
-        print(f"[ACCEPTED] Frame {frame_data.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
+        logger.debug(f"[ACCEPTED] Frame {frame_data.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
         return True
 
     def _prepare_ba_data(self, P):
@@ -621,23 +619,31 @@ class MultiviewCalibrationTool:
 
     def _create_ba_stage_configs(self) -> List[BundleAdjustmentConfig]:
         return [
-            # Stage 1: Global geometry with shared intrinsics, no distortion
+            # Stage 1: Lock intrinsics to force geometry
             BundleAdjustmentConfig(
                 distortion_model='none',
-                fix_intrinsics=False,
+                # fix_intrinsics=False,
+                fix_intrinsics=True,  # Locked to datasheet/initial guess
                 fix_extrinsics=False,
                 fix_object_points=True,
                 fix_object_poses=False,
                 fix_aspect_ratio=True,
                 shared_intrinsics=True,
                 radial_penalty=0.0,
-                sigma_f=10.0,  # Allow 10px deviation from datasheet
-                sigma_c=0.2,  # Lock principal point to center
-                sigma_d=1.0,  # Unused (distortion 'none')
-                sigma_r=10.0,  # Loose extrinsics (finding the pose)
-                sigma_t=1000.0,  # Loose translation
+
+                # sigma_f=10.0,  # Allow 10px deviation from datasheet
+                # sigma_c=0.2,  # Lock principal point to center
+                # sigma_d=1.0,  # Unused (distortion 'none')
+                # sigma_r=10.0,  # Loose extrinsics (finding the pose)
+                # sigma_t=1000.0,  # Loose translation
+
+                sigma_f=0.1,
+                sigma_c=0.2,
+                sigma_d=1.0,
+                sigma_r=10.0,   # Loose rotation to find consensus
+                sigma_t=1000.0  # Loose translation to find consensus
             ),
-            # Stage 2: Per-camera intrinsics with simple distortion
+            # Stage 2: Learn distortion, relax F slightly
             BundleAdjustmentConfig(
                 distortion_model='simple',
                 fix_intrinsics=False,
@@ -647,13 +653,20 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=False,
                 radial_penalty=2.0,
-                sigma_f=1.0,  # Keep close to global average from Stage 1
-                sigma_c=1.0,  # Allow slight PP shift per camera
-                sigma_d=0.1,  # Allow small distortion (prevent overfitting)
-                sigma_r=1.0,  # Allow extrinsics to adjust
-                sigma_t=50.0,
+
+                # sigma_f=1.0,  # Keep close to global average from Stage 1
+                # sigma_c=1.0,  # Allow slight PP shift per camera
+                # sigma_d=0.1,  # Allow small distortion (prevent overfitting)
+                # sigma_r=1.0,  # Allow extrinsics to adjust
+                # sigma_t=50.0,
+
+                sigma_f=0.5,  # Dont let f drift too far from the Stage 1 geometric lock
+                sigma_c=1.0,
+                sigma_d=0.05,
+                sigma_r=0.1,  # Extrinsics should be mostly good now
+                sigma_t=10.0
             ),
-            # Stage 3: Final polish with full distortion model
+            # Stage 3: Final polish
             BundleAdjustmentConfig(
                 distortion_model=self._distortion_model,
                 fix_intrinsics=False,
@@ -663,11 +676,18 @@ class MultiviewCalibrationTool:
                 fix_aspect_ratio=True,
                 shared_intrinsics=False,
                 radial_penalty=4.0,
-                sigma_f=1.0,
-                sigma_c=1.0,
-                sigma_d=0.05,  # Tighten distortion further
-                sigma_r=0.05,  # Approx 2.8 degrees
-                sigma_t=10.0,
+
+                # sigma_f=1.0,
+                # sigma_c=1.0,
+                # sigma_d=0.05,  # Tighten distortion further
+                # sigma_r=0.05,  # Approx 2.8 degrees
+                # sigma_t=10.0,
+
+                sigma_f=0.5,  # Keep tight
+                sigma_c=0.5,
+                sigma_d=0.05,
+                sigma_r=0.01,
+                sigma_t=1.0,
             )
         ]
 
@@ -693,7 +713,8 @@ class MultiviewCalibrationTool:
         )
 
         # Compute bounds based on low-error points
-        vol = compute_bounds(obj_world.reshape(-1, 3), errs['mre_per_point'], threshold, iqr)
+        vol = compute_bounds(obj_world.reshape(-1, 3), errs['mre_per_point'].flatten(), threshold, iqr)
+
         self._volume_of_trust = {k: (float(v[0]), float(v[1])) for k, v in vol.items()}
 
         return self._volume_of_trust
