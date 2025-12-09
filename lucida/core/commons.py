@@ -3,7 +3,8 @@ import functools
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, Dict, Tuple, Union
+from abc import ABC, abstractmethod
+from typing import Literal, Dict, Tuple, Union, TypeVar, Any, Type
 import numpy as np
 import rtoml
 from mokap.geometry.backend import xp, xp_float
@@ -173,8 +174,21 @@ def synchronized(func):
     return wrapper
 
 
-class IOMixin:
+T = TypeVar('T', bound='IOMixin')
+
+class IOMixin(ABC):
     """Adds toml save/load capabilities to camera objects."""
+
+    @abstractmethod
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize object to dictionary."""
+        pass
+
+    @classmethod
+    @abstractmethod
+    def from_dict(cls: Type[T], data: Dict[str, Any]) -> T:
+        """Deserialize dictionary to object."""
+        pass
 
     def save(self, path: Union[Path, str], precision: int = 6):
         """
@@ -208,7 +222,7 @@ class IOMixin:
         Path(path).write_text(toml_str, encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Union[Path, str], camera_name: str = None):
+    def load(cls: Type[T], path: Union[Path, str], camera_name: str = None):
 
         data = rtoml.loads(Path(path).read_text(encoding="utf-8"))
 
