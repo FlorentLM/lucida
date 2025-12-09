@@ -9,7 +9,7 @@ from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
 from lucida.core.model import CameraModel
 
 from mokap.geometry import (
-    rotation_vector, invert_transform, unproject, undistort, distort,
+    rotation_vector, invert_transform, unproject, undistort,
     pixels_to_rays, transform_vectors, projection_matrix, fundamental_matrix,
     project_to_cameras, project_to_cameras_multi, triangulate, project_object_to_cameras,
     reprojection_errors, intersect_rays, compute_bounds, align_rigid
@@ -526,6 +526,42 @@ class CameraRig(Versioned, IOMixin):
 
     @property
     @synchronized
+    def distortion_model(self) -> str:
+        """
+        Returns the distortion model of the cameras in the rig.
+        Raises ValueError if cameras have mixed distortion models (not supported for vectorized rig operations).
+        """
+        # TODO: Maybe supporting mixed models could be good?
+
+        if not self._cameras:
+            return 'none'
+
+        # Check first camera
+        model = self._cameras[0].intrinsics.distortion_model
+
+        models = {c.intrinsics.distortion_model for c in self._cameras}
+        if len(models) > 1:
+            raise ValueError(
+                f"Rig contains mixed distortion models: {models}. "
+                "Vectorized operations (project, triangulate) require a uniform model."
+            )
+        return model
+
+    @distortion_model.setter
+    @mutates
+    def distortion_model(self, model: str):
+        """
+        Batch updates the distortion model for all cameras in the rig.
+        Automatically pads/truncates distortion coefficients via CameraModel logic.
+        """
+        for cam in self._cameras:
+            cam.intrinsics.distortion_model = model
+
+        # Force cache update since D_stack size might change
+        self._ensure_synced()
+
+    @property
+    @synchronized
     def F(self) -> Optional[xp.ndarray]:
         """
         Returns cached tensor of Fundamental matrices (N, N, 3, 3),
@@ -594,7 +630,6 @@ class CameraRig(Versioned, IOMixin):
             self,
             points3d: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None
     ) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Projects world 3D points into all cameras.
@@ -602,7 +637,6 @@ class CameraRig(Versioned, IOMixin):
         Args:
             points3d: Points in world coordinates (N, 3) or (P, N, 3) for temporal sequences
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: uses 'standard')
 
         Returns:
             points2d: Projected 2D points (C, N, 2) or (C, P, N, 2)
@@ -616,7 +650,7 @@ class CameraRig(Versioned, IOMixin):
         D_subset = self._D_stack[idx]
 
         points3d = xp.asarray(points3d)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         if points3d.ndim == 2:
             # (N, 3) -> (C, N, 2)
@@ -643,7 +677,6 @@ class CameraRig(Versioned, IOMixin):
             points2d: ArrayLike,
             weights: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None
     ) -> xp.ndarray:
         """
         Triangulates 3D points from 2D observations across all cameras.
@@ -652,7 +685,6 @@ class CameraRig(Versioned, IOMixin):
             points2d: 2D observations (C, N, 2). Use NaN for missing observations.
             weights: Optional confidence weights (C, N)
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: 'standard')
 
         Returns:
             points3d: Triangulated 3D points in world coordinates (N, 3)
@@ -665,7 +697,7 @@ class CameraRig(Versioned, IOMixin):
         D_subset = self._D_stack[idx]
 
         points2d = xp.asarray(points2d)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         return triangulate(
             points2d=points2d,
@@ -681,7 +713,6 @@ class CameraRig(Versioned, IOMixin):
             self,
             points2d: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None
     ) -> xp.ndarray:
         """
         Removes lens distortion from 2D points for all cameras.
@@ -689,7 +720,6 @@ class CameraRig(Versioned, IOMixin):
         Args:
             points2d: Distorted 2D points (C, ..., 2)
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: 'standard')
 
         Returns:
             Undistorted 2D points (C, ..., 2)
@@ -701,7 +731,7 @@ class CameraRig(Versioned, IOMixin):
         D_subset = self._D_stack[idx]
 
         points2d = xp.asarray(points2d)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         return undistort(
             points2d=points2d,
@@ -779,7 +809,6 @@ class CameraRig(Versioned, IOMixin):
             weights: Optional[ArrayLike] = None,
             visibility_mask: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None,
             per_view: bool = False,
             per_point: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
@@ -793,7 +822,6 @@ class CameraRig(Versioned, IOMixin):
                      and weighted error calculation.
             visibility_mask: Optional mask (C, N)
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: 'standard')
             per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
             per_point: If True, include per-point Mean Reprojection Error in output
 
@@ -804,7 +832,7 @@ class CameraRig(Versioned, IOMixin):
         self._ensure_synced()
 
         points2d = xp.asarray(points2d)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         # Triangulate if no 3D points passed
         if points3d is None:
@@ -873,7 +901,6 @@ class CameraRig(Versioned, IOMixin):
             object_points3d: ArrayLike,
             T_o2w: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None
     ) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Projects object points through object poses into all cameras.
@@ -882,7 +909,6 @@ class CameraRig(Versioned, IOMixin):
             object_points3d: 3D points in object coordinates (N, 3)
             T_o2w: Object-to-world transforms (P, 4, 4) for P poses
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: 'standard')
 
         Returns:
             points2d: Projected 2D points (C, P, N, 2)
@@ -898,7 +924,7 @@ class CameraRig(Versioned, IOMixin):
 
         object_points3d = xp.asarray(object_points3d)
         T_o2w = xp.asarray(T_o2w)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         return project_object_to_cameras(
             object_points3d=object_points3d,
@@ -915,7 +941,6 @@ class CameraRig(Versioned, IOMixin):
             points2d: ArrayLike,
             depth: Union[float, ArrayLike],
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            distortion_model: Optional[str] = None
     ) -> xp.ndarray:
         """
         Back-projects 2D points from all cameras into 3D world coordinates at given depths.
@@ -924,7 +949,6 @@ class CameraRig(Versioned, IOMixin):
             points2d: 2D points per camera (C, N, 2)
             depth: Depth values - scalar or (C, N) or (C,) per camera
             cameras: Optional, subset of cameras to use
-            distortion_model: Override distortion model (default: 'standard')
 
         Returns:
             points3d: 3D points in world coordinates (C, N, 3)
@@ -937,7 +961,7 @@ class CameraRig(Versioned, IOMixin):
         D_subset = self._D_stack[idx]
 
         points2d = xp.asarray(points2d)
-        model = distortion_model or 'standard'
+        model = self.distortion_model
 
         T_c2w = invert_transform(T_subset)
 
@@ -955,7 +979,6 @@ class CameraRig(Versioned, IOMixin):
             self,
             points2d: Optional[ArrayLike] = None,
             weights: Optional[ArrayLike] = None,
-            distortion_model: Optional[str] = None,
             error_threshold: float = 2.0,
             frustum_overlap_threshold: float = 0.75,
             frustum_depth_range: Optional[Tuple[float, float]] = None
@@ -973,7 +996,6 @@ class CameraRig(Versioned, IOMixin):
         Args:
             points2d: Optional observations (C, N, 2): if not provided, the frustum intersection is used
             weights: Optional weights for triangulation
-            distortion_model: Distortion model string
             error_threshold: Max error for triangulation filtering (in pixels)
             frustum_overlap_threshold: (0.0 to 1.0). When using frustum intersection, a point must be
                                        seen by this fraction of cameras to be included.
@@ -988,14 +1010,12 @@ class CameraRig(Versioned, IOMixin):
             points3d = self.triangulate(
                 points2d=points2d,
                 weights=weights,
-                distortion_model=distortion_model
             )
 
             # Compute errors for filtering
             errors_dict = self.reprojection_errors(
                 points2d_observed=points2d,
                 points3d=points3d,
-                distortion_model=distortion_model,
                 per_point=True
             )
 
@@ -1052,7 +1072,7 @@ class CameraRig(Versioned, IOMixin):
             all_candidates = xp.concatenate(candidate_points, axis=0) # shape (total_candidates, 3)
 
             # Filter: which points are visible by X% of cameras?
-            _, valid_mask = self.project(all_candidates, distortion_model=distortion_model)
+            _, valid_mask = self.project(all_candidates)
             visibility_counts = xp.sum(valid_mask.astype(xp.float32), axis=0)  # (n_candidates,)
 
             # Apply threshold

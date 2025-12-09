@@ -1261,6 +1261,12 @@ def run_bundle_adjustment(
                                                                                                                  None)
     nb_pts_opt = object_points.shape[0] if object_points is not None and not fix_object_points else 0
 
+    # Determine needed distortion size and pad D
+    nb_dist_coeffs_needed = dist_coeffs_map(distortion_model)
+    D = np.array(D)
+    if D.shape[1] < nb_dist_coeffs_needed:
+        D = np.pad(D, ((0, 0), (0, nb_dist_coeffs_needed - D.shape[1])))
+
     # Create initial params dict
     initial_params = {
         'K': np.array(K).copy(),
@@ -1286,11 +1292,6 @@ def run_bundle_adjustment(
         fix_aspect_ratio=fix_aspect_ratio,
         shared_intrinsics=shared_intrinsics
     )
-
-    # Parameters packing (NumPy)
-    nb_dist_coeffs = spec['config']['n_d_size']
-    if D.shape[1] < nb_dist_coeffs:
-        D = np.pad(D, ((0, 0), (0, nb_dist_coeffs - D.shape[1])))
 
     x0 = _pack_params_numpy(
         spec=spec,

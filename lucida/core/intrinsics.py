@@ -126,7 +126,7 @@ class Intrinsics(Versioned, IOMixin):
             sensor: Union[str, Tuple[float, float], None] = None,
             pixel_pitch: Optional[float] = None,
             roi: Optional[Tuple[int, int, int, int]] = None,
-            distortion_model: DistortionModel = 'none',
+            distortion_model: DistortionModel = 'standard',
             D: Optional[ArrayLike] = None,
             skew: float = 0.0,
             strict_square_pixels: bool = True,
@@ -142,7 +142,7 @@ class Intrinsics(Versioned, IOMixin):
                     or a tuple of (width, height) in millimetres
             pixel_pitch: Alternative to 'sensor'. Pixel pitch in micrometres
             roi: Optional region of interest crop (x, y, w, h). Adjusts principal point automatically
-            distortion_model: Distortion model name
+            distortion_model: Distortion model name, defaults to standard
             D: Optional distortion coefficients
             skew: Skew coefficient
             strict_square_pixels: If True, enforces fx == fy based on image width

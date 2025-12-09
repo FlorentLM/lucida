@@ -101,7 +101,6 @@ class MultiviewCalibrationTool:
             max_samples: int = 300,
             angular_thresh_deg: float = 10.0,
             translational_thresh: float = 30.0,  # in object_points' units
-            distortion_model: DistortionModel = 'standard'      # TODO: Should probably get rid of this, what's the use case??
     ):
         """
         Args:
@@ -112,7 +111,6 @@ class MultiviewCalibrationTool:
             max_samples: Maximum size of the rolling buffer for samples
             angular_thresh_deg: Consistency threshold for rotation consensus
             translational_thresh: Consistency threshold for translation consensus
-            distortion_model: Distortion model to enforce during refinement
         """
 
         self.rig = rig
@@ -127,8 +125,6 @@ class MultiviewCalibrationTool:
             self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
 
         self.coverage_monitors = [CoverageMonitor(grid_cells=20) for _ in range(self._nb_cameras)]
-
-        self._distortion_model = distortion_model
 
         self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
         self._translational_thresh = translational_thresh
@@ -451,8 +447,6 @@ class MultiviewCalibrationTool:
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]   # BA returns c2w
-                if self._distortion_model != cam.distortion_model:
-                    cam.distortion_model = self._distortion_model
 
     def _consolidate_frame_data(self, detections: List[SingleviewDetection]) -> MultiviewDetection:
 
@@ -565,8 +559,7 @@ class MultiviewCalibrationTool:
 
         T_w2c_new = invert_transform(T_c2w_new)
 
-        # TODO: use rig's first camera model?
-        model = self._distortion_model
+        model = self.rig.distortion_model
 
         reproj, mask = project_to_cameras(
             points3d=world_pts,
@@ -668,7 +661,7 @@ class MultiviewCalibrationTool:
             ),
             # Stage 3: Final polish
             BundleAdjustmentConfig(
-                distortion_model=self._distortion_model,
+                distortion_model=self.rig.distortion_model,  # Finally use the rig's desired model
                 fix_intrinsics=False,
                 fix_extrinsics=False,
                 fix_object_points=True,
@@ -701,7 +694,7 @@ class MultiviewCalibrationTool:
         # Object points in world frame (P, N, 3)
         obj_world = transform_points(self._object_points[None, ...], self._refined_object_poses)
 
-        reproj, mask = self.rig.project(obj_world, distortion_model=self._distortion_model)
+        reproj, mask = self.rig.project(obj_world)
 
         vis = self._refined_visibility * mask
 

@@ -325,12 +325,14 @@ def run_extrinsics(folder: Path,
     # Setup tools
     rig = CameraRig(cameras)
 
+    # Enforce the model to all cameras (probably not needed but at least it's safe)
+    rig.distortion_model = DEFAULT_DIST_MODEL
+
     mv_tool = MultiviewCalibrationTool(
         rig=rig,
         calibration_board=DEFAULT_BOARD,
         origin_cam=origin_cam,
         min_samples=min_samples,
-        distortion_model=DEFAULT_DIST_MODEL
     )
     caps = open_cameras(video_paths)
     frame_idx = 0

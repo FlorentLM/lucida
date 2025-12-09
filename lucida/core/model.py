@@ -8,7 +8,7 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 
 from mokap.geometry import (
-    project, unproject, undistort, distort, pixels_to_rays, transform_vectors,
+    project, unproject, undistort, pixels_to_rays, transform_vectors,
     projection_matrix, triangulate_from_projections, fundamental_matrix, reprojection_errors
 )
 
@@ -432,7 +432,7 @@ class CameraModel(Versioned, IOMixin):
         )
 
     @synchronized
-    def to_format(self, convention: CoordinateSystem = 'opencv') -> xp.ndarray:
+    def to_format(self, convention: 'CoordinateSystem' = 'opencv') -> xp.ndarray:
         """
         Returns the 4x4 world-to-camera transformation matrix converted to the
         'target' coordinate system.
@@ -532,7 +532,9 @@ class CameraModel(Versioned, IOMixin):
         """
 
         self._check_updates()
+        other._check_updates()  # Ensure other camera is up to date
 
+        # Undistort using internal models
         points2d_self_ud = undistort(
             xp.asarray(points2d_self),
             self.K,
