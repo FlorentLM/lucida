@@ -3,14 +3,13 @@ from collections import deque
 from typing import Union, Optional, Tuple, Sequence
 import cv2
 import numpy as np
+from scipy import stats
 
 from mokap.geometry.backend import xp, ArrayLike
 
-from scipy import stats
-
 from lucida.core.model import CameraModel
 from lucida.calibration.utils import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
 from lucida.calibration.solvers import solve_pnp, calibrate_camera
 
 
@@ -37,18 +36,15 @@ class MonocularCalibrationTool:
         self.calibration_board = calibration_board
 
         if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
-            self.detector = ChessboardDetector(self.calibration_board, track_coverage=True)
+            self.detector = ChessboardDetector(self.calibration_board)
         else:
-            self.detector = CharucoDetector(self.calibration_board, track_coverage=True)
+            self.detector = CharucoDetector(self.calibration_board)
+
+        self.coverage_monitor = CoverageMonitor(grid_cells=20)
 
         self._min_pts = 6
         self._min_samples = min_samples
         self._max_samples = max_samples
-
-        # Grid settings
-        self._nb_grid_cells: int = 15
-        self._cells_gamma: float = 2.0
-        self._min_cells_weight: float = 0.25
 
         # Snapshot for resetting (deep copy to ensure we don't modify this backup)
         self._initial_intrinsics = self.camera.intrinsics.copy()
@@ -150,6 +146,10 @@ class MonocularCalibrationTool:
         return self._points2d.shape[0] if self._points2d is not None else 0
 
     @property
+    def current_coverage(self) -> float:
+        return self.coverage_monitor.coverage_percentage
+
+    @property
     def sample_count(self) -> int:
         return len(self._points2d_stack)
 
@@ -168,12 +168,13 @@ class MonocularCalibrationTool:
             return np.atleast_1d([np.inf])
         return np.atleast_1d(val)
 
-    def process_frame(self, frame: ArrayLike, min_area: float = -1.0) -> bool:
+    def process_frame(self, frame: ArrayLike, min_new_area: float = 0.5) -> bool:
         """
         Runs the detector on the frame and updates internal state.
         """
 
         frame = np.asarray(frame)
+        h, w = frame.shape[:2]
 
         # passing K and D (if we have them) helps Charuco refinement (ignored for Chessboards)
         self._points2d, self._points_ids = self.detector.detect(
@@ -190,9 +191,30 @@ class MonocularCalibrationTool:
         if self._points2d is None:
             return False
 
-        if min_area <= 0 or self.detector.last_gain > min_area:
+        # Check if this frame brings new coverage
+        predicted_gain = self.coverage_monitor.predict_gain(self._points2d, (h, w))
+
+        # Decide if we keep it
+        should_add = (min_new_area < 0) or (predicted_gain >= min_new_area)
+
+        if should_add:
+
+            # Handle rolling buffer drop-out
+            if len(self._points2d_stack) == self._max_samples:
+                # we're about to drop the oldest sample
+                oldest_points = self._points2d_stack.popleft()
+                self._points_ids_stack.popleft()  # pop ids too
+
+                # Remove old points from coverage grid
+                self.coverage_monitor.update(oldest_points[0], (h, w), remove=True)
+
+            # Add new sample
             self._points2d_stack.append(self._points2d[np.newaxis, ...])
             self._points_ids_stack.append(self._points_ids[np.newaxis, ...])
+
+            # Add new points to coverage grid
+            self.coverage_monitor.update(self._points2d, (h, w), remove=False)
+
             return True
 
         return False
@@ -223,15 +245,15 @@ class MonocularCalibrationTool:
 
         update = False
 
-        # If we don't have a valid calibration yet, take it
+        # if we don't have a valid calibration yet, take it
         if not self._has_initial_guess or np.isinf(self.intrinsics_rmse_per_view).any():
             update = True
-            logger.info("[MonocularCalibrationTool] Computed initial intrinsics.")
+            logger.info(f"[{self.camera.name}] Computed initial intrinsics.")
 
-        # Or if the new result is better
+        # or if the new result is better
         elif self._check_new_rmse(new_rms_per_view):
             update = True
-            logger.info("[MonocularCalibrationTool] Updated intrinsics.")
+            logger.info(f"[{self.camera.name}] Updated intrinsics (Better RMSE/Stability).")
 
         if update:
             with self.camera.intrinsics.locked():
@@ -294,6 +316,6 @@ class MonocularCalibrationTool:
         self.camera.intrinsics = self._initial_intrinsics.copy()
 
     def clear_samples(self):
-        self.detector.coverage_monitor.clear_grid()
+        self.coverage_monitor.reset()
         self._points2d_stack.clear()
         self._points_ids_stack.clear()

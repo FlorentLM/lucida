@@ -64,13 +64,14 @@ def get_video_files(folder: Path) -> Tuple[List[Path], List[str], Path]:
     if not video_paths:
         raise FileNotFoundError(f"No .mp4 files found in {folder} or {out_dir}")
 
-    cam_names = []
-    for vp in video_paths:
-        parts = vp.stem.split("_")
-        if len(parts) >= 2:
-            cam_names.append(parts[-2])
-        else:
-            cam_names.append(vp.stem)
+    # cam_names = []
+    # for vp in video_paths:
+    #     parts = vp.stem.split("_")
+    #     if len(parts) >= 2:
+    #         # assume camera name is the second to last part
+    #         cam_names.append(parts[-2])
+    #     else:
+    #         cam_names.append(vp.stem)
 
     cam_names = ['avocado', 'coconut', 'banana', 'strawberry', 'blueberry']  # TODO: proper matching
 
@@ -148,18 +149,16 @@ def run_intrinsics(folder: Path,
             extrinsics=Extrinsics(),
             name=name
         )
+        # Use simple model for online estimation stability
+        cam.distortion_model = 'simple'
         cameras.append(cam)
-
-        # probably safer to use the simple model during online estimation
-        cam.distortion_model = DEFAULT_DIST_MODEL
 
     tools = [
         MonocularCalibrationTool(
             camera=cam,
             calibration_board=DEFAULT_BOARD,
             min_samples=min_samples,
-            max_samples=min_samples * 2,
-            distortion_model=DEFAULT_DIST_MODEL
+            max_samples=min_samples * 2
         ) for cam in cameras
     ]
 
@@ -190,40 +189,31 @@ def run_intrinsics(folder: Path,
             any_refining = False
 
             for i, m in enumerate(tools):
-                # Always detect and try to register novel samples
-                m.process_frame(frames[i], min_area=-1)
+                m.process_frame(frames[i], min_new_area=0.5)
 
                 # State machine
                 if not refining[i]:
-                    system_stable = False  # not stable if still collecting
-                    if m.detector.current_coverage >= min_coverage and m.sample_count >= min_samples:
+                    system_stable = False
+                    if m.current_coverage >= min_coverage and m.sample_count >= min_samples:
                         refining[i] = True
                         print(f"\n[Cam {cameras[i].name}] Target coverage reached. Starting refinement.")
                 else:
                     any_refining = True
                     frames_no_imp[i] += step
 
-                    # Attempt re-calibration every 25 processed frames
                     if (frame_idx // step) % 25 == 0:
-                        success = m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
+                        # Attempt calibration
+                        m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
+                        curr_err = np.nanmean(m.intrinsics_rmse_per_view)
 
-                        if success:
-                            curr_err = np.nanmean(m.intrinsics_rmse_per_view)
-
-                            if curr_err < best_errors[i]:
-                                frames_no_imp[i] = 0
-                                best_errors[i] = curr_err
-                            else:
-                                # if individual cam hasn't improved in X frames it contributes to stability
-                                if frames_no_imp[i] < stabilize_frames:
-                                    system_stable = False
+                        if curr_err < best_errors[i]:
+                            frames_no_imp[i] = 0
+                            best_errors[i] = curr_err
                         else:
-                            system_stable = False
+                            # if individual cam hasn't improved in X frames it contributes to stability
+                            if frames_no_imp[i] < stabilize_frames:
+                                system_stable = False
 
-            # Check stability
-            # System is stable if everyone who is refining has stopped improving,
-            # and everyone is refining (or we decided to stop waiting for laggards?)
-            # if all active cameras are stable, we quit.
             if system_stable and any_refining:
                 # don't exit if some cameras are lagging significantly in collection unless video is ending
                 print(f"[Stable] No improvement for {stabilize_frames} frames.")
@@ -235,7 +225,7 @@ def run_intrinsics(folder: Path,
                 for i in range(C):
                     state = "Refining" if refining[i] else "Collecting"
                     err_s = f"{best_errors[i]:.3f}" if best_errors[i] != np.inf else "-"
-                    cov_s = f"{tools[i].detector.current_coverage:.0f}%"
+                    cov_s = f"{tools[i].current_coverage:.0f}%"
                     stats.append(f"{cameras[i].name}: {state} ({cov_s}, {err_s} px)")
                 print(f"\rFrame {frame_idx} | " + " | ".join(stats), end="")
 
@@ -254,7 +244,7 @@ def run_intrinsics(folder: Path,
         name = cameras[i].name
         if m.sample_count > min_samples:
             print(f"  Optimizing '{name}'...")
-            # switch to standard model for final high-quality solve
+            # Switch to standard model for final solve
             m.camera.distortion_model = 'standard'
             m.compute_intrinsics(keep_samples=False, fix_aspect_ratio=False)
             results[name] = np.nanmean(m.intrinsics_rmse_per_view)
@@ -347,7 +337,6 @@ def run_extrinsics(folder: Path,
 
     try:
         while True:
-            # Read
             frames = []
             for cap in caps:
                 ret, fr = cap.read()
@@ -360,15 +349,11 @@ def run_extrinsics(folder: Path,
                 frame_idx += 1
                 continue
 
-            detections_count = 0
-
             for i, frame in enumerate(frames):
                 if frame is not None:
-                    found = mv_tool.process_frame(i, frame_idx, frame)
-                    if found:
-                        detections_count += 1
+                    mv_tool.process_frame(i, frame_idx, frame)
 
-            cov = [det.current_coverage for det in mv_tool.detectors]
+            cov = mv_tool.current_coverage
 
             # We assume coverage is good if all cameras meet the threshold
             all_covered = all(c >= min_coverage for c in cov)
@@ -445,10 +430,9 @@ if __name__ == "__main__":
 
     # Tuning params
     parser.add_argument("--step", type=int, default=1, help="Process every n-th frame.")
-    parser.add_argument("--origin", type=str, default="",
-                        help="Name of camera to be world origin (extrinsics only).")
+    parser.add_argument("--origin", type=str, default="", help="Name of camera to be world origin.")
 
-    # Advanced thresholds
+    # Thresholds
     parser.add_argument("--coverage", type=float, default=70.0, help="Min coverage %")
     parser.add_argument("--samples", type=int, default=30, help="Min samples")
 

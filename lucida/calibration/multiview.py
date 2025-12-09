@@ -5,12 +5,12 @@ from typing import Dict, Optional, List, Union
 import gc
 
 import numpy as np
-from mokap.geometry.backend import xp, ArrayLike, set_at
+from mokap.geometry.backend import xp, ArrayLike
 
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.utils import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.solvers import solve_pnp
 
@@ -52,10 +52,10 @@ class MultiviewDetection:
     Represents a multi-camera detection of the calibration object.
     """
     frame_idx: int
-    cam_indices: xp.ndarray     # (n_C,)
-    T_o2c: xp.ndarray           # (n_C, 4, 4)
-    points2d: xp.ndarray        # (n_C, N, 2)
-    visibility_mask: xp.ndarray # (n_C, N)
+    cam_indices: xp.ndarray      # Indices of cameras that saw the board, (n_C,)
+    T_o2c: xp.ndarray            # Poses in those cameras, (n_C, 4, 4)
+    points2d: xp.ndarray         # Sparse points (indexed by cam_indices 0...n_C), (n_C, N, 2)
+    visibility_mask: xp.ndarray  # Mask of valid points, (n_C, N)
 
 
 @dataclass
@@ -106,8 +106,8 @@ class MultiviewCalibrationTool:
             origin_cam: Optional, the name or index of the camera to fix at Identity (0, 0, 0)
             min_samples: Minimum number of frames required to run the final Bundle Adjustment
             max_samples: Maximum size of the rolling buffer for samples
-            angular_thresh_deg:
-            translational_thresh:
+            angular_thresh_deg: Consistency threshold for rotation consensus
+            translational_thresh: Consistency threshold for translation consensus
             distortion_model: Distortion model to enforce during refinement
         """
 
@@ -116,10 +116,13 @@ class MultiviewCalibrationTool:
         self.origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
 
         self.calibration_board = calibration_board
+
         if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
-            self.detectors = [ChessboardDetector(calibration_board, track_coverage=True) for _ in range(self._nb_cameras)]
+            self.detectors = [ChessboardDetector(calibration_board) for _ in range(self._nb_cameras)]
         else:
-            self.detectors = [CharucoDetector(calibration_board, track_coverage=True) for _ in range(self._nb_cameras)]
+            self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
+
+        self.coverage_monitors = [CoverageMonitor(grid_cells=20) for _ in range(self._nb_cameras)]
 
         self._distortion_model = distortion_model
 
@@ -159,14 +162,17 @@ class MultiviewCalibrationTool:
         self._max_frame_rms_threshold = 5.0
 
         # Store refined data for post-calibration diagnostics
-        self._refined_object_poses: Optional[xp.ndarray] = None # (P, 4, 4)
+        self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
         self._refined_points2d: Optional[xp.ndarray] = None
         self._refined_visibility: Optional[xp.ndarray] = None
 
     def process_frame(self, cam_idx: Union[str, int], frame_idx: int, frame: ArrayLike) -> bool:
         """
-        Detects board in frame, updates coverage, and registers sample if valid.
+        Detects board in frame and registers detection into the synchronisation buffer.
         """
+        if isinstance(cam_idx, str):
+            cam_idx = self.rig.get_index(cam_idx)
+
         det = self.detectors[cam_idx]
         cam = self.rig[cam_idx]
 
@@ -179,18 +185,12 @@ class MultiviewCalibrationTool:
 
         return True
 
-    def _register_sample(self, cam_id: Union[str, int], frame_idx: int, points2d: np.ndarray, points_ids: np.ndarray):
+    def _register_sample(self, cam_idx: int, frame_idx: int, points2d: np.ndarray, points_ids: np.ndarray):
         """
         Register a detection.
         """
-
-        if points2d is None or points_ids is None:
+        if points2d is None or points_ids is None or len(points_ids) < 4:
             return
-
-        if len(points_ids) < 4:
-            return
-
-        cam_idx = cam_id if isinstance(cam_id, int) else self.rig.get_index(cam_id)
 
         # Fetch intrinsics from the Rig
         cam = self.rig[cam_idx]
@@ -247,9 +247,27 @@ class MultiviewCalibrationTool:
 
         return [f for f in pending_frames if f < global_min]
 
+    def _update_monitors(self, detection: MultiviewDetection, remove: bool):
+        """
+        Updates (increments/decrements) the coverage monitors for all cameras involved in a detection.
+        """
+        for i, cam_idx in enumerate(detection.cam_indices):
+            # Get valid points for this specific camera
+            # detection.points2d shape is (n_C, N, 2)
+            # detection.visibility_mask shape is (n_C, N)
+
+            mask = detection.visibility_mask[i]
+            points = detection.points2d[i][mask]
+
+            # Get image size from rig
+            img_size = self.rig[int(cam_idx)].image_size
+
+            self.coverage_monitors[cam_idx].update(points, img_size, remove=remove)
+
     def _estimate_poses(self, detections: List[SingleviewDetection]):
         """
         Estimates object pose from consensus and updates CameraRig.
+        Syncs with coverage monitors/stack.
         """
 
         # Can't do anything if the origin is not established
@@ -304,8 +322,14 @@ class MultiviewCalibrationTool:
                 self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
                 self._is_positioned[cam_idx] = True
 
-        # Store for BA
-        self._samples_stack.append(mv_det)    # TODO: Maybe only store the disambiguated poses???
+        # Store for BA with rolling buffer management
+        if len(self._samples_stack) == self._samples_stack.maxlen:
+            # Buffer full: remove oldest and decrement coverage
+            popped = self._samples_stack.popleft()
+            self._update_monitors(popped, remove=True)
+
+        self._samples_stack.append(mv_det)  # TODO: Maybe only store the disambiguated poses???
+        self._update_monitors(mv_det, remove=False)
 
     def refine(self) -> bool:
         """
@@ -403,11 +427,7 @@ class MultiviewCalibrationTool:
                 # compute volume of trust
                 self.volume_of_trust()
 
-                # Cleanup
-                self._samples_stack.clear()
-                self._ba_points2d = None
-                self._ba_visibility = None
-                self._ba_object_poses = None
+                self.clear_samples()
 
                 return True
 
@@ -527,8 +547,7 @@ class MultiviewCalibrationTool:
         if not success:
             # logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
             #              f" object pose among {qt.shape[0]} views.")
-            print(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
-                         f" object pose among {qt.shape[0]} views.")
+            print(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent object pose among {qt.shape[0]} views.")
             return None
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
@@ -680,7 +699,8 @@ class MultiviewCalibrationTool:
         return self._volume_of_trust
 
     def clear_samples(self):
-        [d.coverage_monitor.clear_grid() for d in self.detectors]
+        for m in self.coverage_monitors:
+            m.reset()
         self._samples_stack.clear()
         self._object_poses_stack.clear()
 
@@ -718,5 +738,5 @@ class MultiviewCalibrationTool:
         return self._is_refined
 
     @property
-    def coverage(self) -> List[float]:
-        return [d.current_coverage for d in self.detectors]
+    def current_coverage(self) -> List[float]:
+        return [m.coverage_percentage for m in self.coverage_monitors]
