@@ -18,7 +18,8 @@ def convert_legacy_calibration(
         file_path: Union[str, Path],
         image_size: Optional[Tuple[int, int]] = None,
         convention: ExtrinsicsConvention = 'c2w',
-        backup: bool = True
+        backup: bool = True,
+        precision_cutoff: float = 1e-9
 ) -> None:
     """
     Converts a legacy calibration TOML file to the Lucida rig format.
@@ -31,6 +32,7 @@ def convert_legacy_calibration(
                     'c2w': tvec is Camera position in world coords, rvec is camera-to-world rotation
                     'w2c': tvec is translation, rvec is world-to-camera rotation
         backup: If True, renames the original file to '{name}.toml.old' before saving the new one
+        precision_cutoff: Precision cutoff to remove distortion coefficients that are essentially 0
     """
 
     path = Path(file_path)
@@ -59,6 +61,9 @@ def convert_legacy_calibration(
     for name, params in data.items():
         K = np.array(params['camera_matrix'], dtype=np.float64)
         D = np.array(params['dist_coeffs'], dtype=np.float64).flatten()
+
+        # Remove parameters that are essentially 0
+        D = D[np.abs(D) >= precision_cutoff]
 
         d_len = D.size
         if d_len == 4:
