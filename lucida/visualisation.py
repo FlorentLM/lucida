@@ -6,9 +6,7 @@ from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
 from mokap.geometry.backend import xp, ArrayLike
-from mokap.geometry import (
-    intersect_rays, transform_points, homogenize, unproject
-)
+from mokap.geometry import intersect_rays, transform_points, homogenize
 
 from lucida.core.rig import CameraRig
 
@@ -31,6 +29,7 @@ def init_3d_plot(ax: Optional[Axes3D] = None, figsize: Tuple[int, int] = (12, 12
 
 
 def _set_axes_equal(ax):
+    """Sets 3D plot axes to equal scale."""
     limits = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
     origin = np.mean(limits, axis=1)
     radius = 0.5 * np.max(np.abs(limits[:, 1] - limits[:, 0]))
@@ -69,18 +68,14 @@ def draw_trust_volume(
         return ax
 
     if np.isscalar(list(trust_volume.values())[0]):
-        # Extents provided: Center around the provided center_point (focal point)
-        if center_point is not None:
-            cx, cy, cz = center_point
-        else:
-            cx, cy, cz = 0, 0, 0
-
+        # Relative extents: Center around the focal point
+        cx, cy, cz = center_point if center_point is not None else (0, 0, 0)
         sx, sy, sz = trust_volume['x'], trust_volume['y'], trust_volume['z']
         min_x, max_x = cx - sx / 2, cx + sx / 2
         min_y, max_y = cy - sy / 2, cy + sy / 2
         min_z, max_z = cz - sz / 2, cz + sz / 2
     else:
-        # Min/max tuples provided: absolute coordinates
+        # Absolute coordinates
         min_x, max_x = trust_volume['x']
         min_y, max_y = trust_volume['y']
         min_z, max_z = trust_volume['z']
@@ -90,16 +85,16 @@ def draw_trust_volume(
         [min_x, min_y, max_z], [max_x, min_y, max_z], [max_x, max_y, max_z], [min_x, max_y, max_z],
     ])
 
-    corners = transform_points(corners, view_transform)
+    # Transform: world -> mpl viz
+    corners_viz = transform_points(corners, view_transform)
 
     faces_idx = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [4, 7, 3, 0]]
-    verts = [[corners[i] for i in face] for face in faces_idx]
+    verts = [[corners_viz[i] for i in face] for face in faces_idx]
 
     poly = Poly3DCollection(verts, facecolors=color, linewidths=1, edgecolors=color, alpha=alpha)
     ax.add_collection3d(poly)
 
-    # Draw center marker
-    center = np.mean(corners, axis=0)
+    center = np.mean(corners_viz, axis=0)
     ax.scatter(*center, color=color, marker='+', s=50, alpha=0.5)
 
     return ax
@@ -117,55 +112,38 @@ def draw_cameras(
     Draws camera frustums.
     """
     depths = np.asarray(depths)
-
-    # Get transforms for visualising (apply view transform)
-    T_c2w_viz = rig.T_c2w
-    if view_transform is not None:
-        T_c2w_viz = view_transform @ T_c2w_viz
-
     C = len(rig)
+
     if colors is None:
         colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
-
     if cameras_names is None:
         cameras_names = [cam.name for cam in rig]
 
-    # Iterate per camera to respect individual resolutions
     for i, cam in enumerate(rig):
         col = colors[i]
 
-        # Camera center in viz frame
-        cam_center = T_c2w_viz[i, :3, 3]
-        R_viz = T_c2w_viz[i, :3, :3]
-
-        # Create corners at depth 1.0 (local frame)
+        # Get geometry in world coordinates
         w, h = cam.image_size
         corners_2d = np.array([[0, 0], [w, 0], [w, h], [0, h], [0, 0]], dtype=np.float32)
 
-        T_identity = xp.eye(4)
-        pts_local = unproject(
-            xp.asarray(corners_2d),
-            depth=depths[i],
-            K=cam.K,
-            D=cam.D,
-            T_c2w=T_identity,
-            distortion_model=cam.intrinsics.distortion_model
-        )
+        # Returns (5, 3) in world space
+        frustum_world = cam.unproject(corners_2d, depth=depths[i])
+        center_world = cam.center
 
-        # Transform local -> visualisation (R_viz applies the rotation from local to visualisation space)
-        pts_viz = (R_viz @ pts_local.T).T + cam_center
+        # Transform world -> mpl viz
+        frustum_viz = transform_points(frustum_world, view_transform)
+        center_viz = transform_points(center_world[None, :], view_transform)[0]
 
-        # Plot Center
-        ax.scatter(*cam_center, color=col, s=20)
-        ax.text(*cam_center, s=f" {cameras_names[i]}", color=col, fontsize=8)
+        ax.scatter(*center_viz, color=col, s=20)
+        ax.text(*center_viz, s=f" {cameras_names[i]}", color=col, fontsize=8)
 
-        # Plot Frustum Face
-        face = Poly3DCollection([pts_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
+        # Frustum face
+        face = Poly3DCollection([frustum_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
         ax.add_collection3d(face)
 
-        # Plot Frustum Edges (rays)
-        for p in pts_viz[:-1]:
-            ax.plot(*zip(cam_center, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
+        # Frustum edges
+        for p in frustum_viz[:-1]:
+            ax.plot(*zip(center_viz, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
 
     return ax
 
@@ -185,21 +163,13 @@ def draw_observations(
     points2d = np.asarray(points2d)
     depths = np.asarray(depths)
 
-    T_c2w_viz = rig.T_c2w
-    if view_transform is not None:
-        T_c2w_viz = view_transform @ T_c2w_viz
-
-    C = len(rig)
     if colors is None:
         colors = CUSTOM_COLORS
 
     for c, cam in enumerate(rig):
         col = colors[c % len(colors)]
 
-        R_viz = T_c2w_viz[c, :3, :3]
-        t_viz = T_c2w_viz[c, :3, 3]
-
-        # Get valid points for this camera
+        # Filter valid points
         mask = np.isfinite(points2d[c, :, 0])
         if visibility_mask is not None:
             mask = mask & visibility_mask[c]
@@ -209,18 +179,11 @@ def draw_observations(
 
         valid_2d = points2d[c][mask]
 
-        T_identity = xp.eye(4)
-        cam_pts_local = unproject(
-            xp.asarray(valid_2d),
-            depth=depths[c],
-            K=cam.K,
-            D=cam.D,
-            T_c2w=T_identity,
-            distortion_model=cam.intrinsics.distortion_model
-        )
+        # Unproject to world space
+        pts_world = cam.unproject(valid_2d, depth=depths[c])
 
-        # Transform to visualisation frame
-        pts_viz = (R_viz @ cam_pts_local.T).T + t_viz
+        # Transform world -> mpl viz
+        pts_viz = transform_points(pts_world, view_transform)
 
         ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
                    color=col, marker='x', s=10, alpha=0.9, depthshade=False)
@@ -236,13 +199,13 @@ def draw_points(
         worst_point_idx: Optional[int] = None
 ) -> Axes3D:
     points3d = np.asarray(points3d)
-    if errors is not None:
-        errors = np.asarray(errors)
 
+    # Transform world -> mpl viz
     pts_viz = transform_points(points3d, view_transform)
     xs, ys, zs = pts_viz.T
 
     if errors is not None:
+        errors = np.asarray(errors)
         if errors.ndim == 2:
             errors = np.nanmean(errors, axis=0)
 
@@ -271,21 +234,15 @@ def draw_rays(
         worst_point_idx: Optional[int] = None
 ) -> Axes3D:
     """
-    Draws the camera rays extending to the depth of the 3D point.
-    Visualizes alignment errors by drawing a circle where the ray ends vs where the point is.
+     Draws the camera rays extending to the depth of the 3D point.
     """
     points3d = np.asarray(points3d)
     points2d = np.asarray(points2d)
     depths = np.asarray(depths)
-
     C, N = points2d.shape[:2]
 
-    # Transform geometry to plot reference
+    # Transform target 3D points: world -> mpl viz
     pts_3d_viz = transform_points(points3d, view_transform)
-
-    T_c2w_viz = rig.T_c2w
-    if view_transform is not None:
-        T_c2w_viz = view_transform @ T_c2w_viz
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -293,45 +250,36 @@ def draw_rays(
     for c, cam in enumerate(rig):
         col = colors[c % len(colors)]
 
-        R_viz = T_c2w_viz[c, :3, :3]
-        t_viz = T_c2w_viz[c, :3, 3]
+        # Observation points in world space
+        # (the start of the ray on the image plane)
+        pts_obs_world = cam.unproject(points2d[c], depth=depths[c])
+        cam_center_world = cam.center
 
-        T_identity = xp.eye(4)
-        pts_obs_local = unproject(
-            xp.asarray(points2d[c]),
-            depth=depths[c],
-            K=cam.K,
-            D=cam.D,
-            T_c2w=T_identity,
-            distortion_model=cam.intrinsics.distortion_model
-        )
-
-        # Transform to visualisation frame
-        pts_obs_viz = (R_viz @ pts_obs_local.T).T + t_viz
+        # Transform camera geometry from world -> mpl viz
+        pts_obs_viz = transform_points(pts_obs_world, view_transform)
+        cam_center_viz = transform_points(cam_center_world[None, :], view_transform)[0]
 
         segments = []
         ray_ends = []
 
-        # Iterate points to create lines
         for n in range(N):
             if visibility_mask is not None and not visibility_mask[c, n]:
                 continue
 
-            p_cam = t_viz
-            p_obs = pts_obs_viz[n]  # point on frustum
-            p_tri = pts_3d_viz[n]  # triangulated result
+            p_obs = pts_obs_viz[n]  # Point on frustum
+            p_tri = pts_3d_viz[n]  # 3D point (triangulated)
 
             if not np.isfinite(p_obs).all() or not np.isfinite(p_tri).all():
                 continue
 
-            # Distance to triangulated point
-            dist_to_tri = np.linalg.norm(p_tri - p_cam)
+            # Calculate ray extension visually
+            # (draw from center -> observation -> (extended to distance of 3D point)
+            dist_to_tri = np.linalg.norm(p_tri - cam_center_viz)
 
-            # Extend the ray from camera through observed point to that distance
-            vec_ray = p_obs - p_cam
+            vec_ray = p_obs - cam_center_viz
             vec_ray_norm = vec_ray / (np.linalg.norm(vec_ray) + 1e-9)
 
-            p_ray_end = p_cam + vec_ray_norm * dist_to_tri
+            p_ray_end = cam_center_viz + vec_ray_norm * dist_to_tri
 
             if worst_point_idx is not None and n == worst_point_idx:
                 ax.plot(*zip(p_obs, p_ray_end), color='red', alpha=0.3, linestyle=(0, (5, 5)), linewidth=0.7)
@@ -360,18 +308,17 @@ def draw_object(
         label: str = 'Ground truth board'
 ) -> Axes3D:
     """
-    Draws a rigid object (e.g. calibration pattern) based on local points and a pose T.
-    Also draws a small RGB coordinate frame at the object's origin.
+    Draws a rigid object (e.g. calibration pattern) based on local points and a pose T_o2w.
     """
     pts_local = np.asarray(object_points)
-    T_obj = np.asarray(object_pose)
+    T_o2w = np.asarray(object_pose)
 
     # Transform points: object local -> world
     pts_local_h = homogenize(pts_local)
-    pts_world_h = pts_local_h @ T_obj.T
+    pts_world_h = pts_local_h @ T_o2w.T
     pts_world = pts_world_h[:, :3]
 
-    # Transform world -> visualisation
+    # Transform world -> mpl visualisation
     pts_viz = transform_points(pts_world, view_transform)
 
     ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
@@ -390,13 +337,9 @@ def draw_object(
         [0, 0, axis_len]
     ])
 
-    # Transform axes: object local -> world
-    axes_h = homogenize(axes_local)
-    axes_world_h = axes_h @ T_obj.T[:, :3]
-    axes_world = axes_world_h[:, :3]
-
-    # Transform world -> visualisation
-    axes_viz = transform_points(axes_world, view_transform)
+    # Transform axes: object local -> world and then world -> mpl visualisation
+    axes_world_h = homogenize(axes_local) @ T_o2w.T[:, :3]
+    axes_viz = transform_points(axes_world_h[:, :3], view_transform)
 
     origin = axes_viz[0]
     ax.plot(*zip(origin, axes_viz[1]), color='r', linewidth=2)  # X
@@ -440,28 +383,28 @@ def visualise_calibration_scene(
 
     ax = init_3d_plot(ax)
 
-    # View transform
+    # Define view transform (matplotlib visualisation space)
     T_view = np.eye(4)
     if orientation is not None and orientation == 'upright':
         T_view[1, 1] = -1
         T_view[2, 2] = -1
 
-    # Scene geom
+    # Compute depths for frustum visualization
+    # (intersect rays to find scene center in world space)
     centers = rig.T_c2w[:, :3, 3]
-    axes = rig.T_c2w[:, :3, 2]  # +Z axis
+    axes = rig.T_c2w[:, :3, 2]
     focal_point = np.asarray(intersect_rays(centers, axes))
 
     depths = calculate_depths(rig.T_c2w, focal_point, scale=frustum_scale)
 
+    # Draw elements (T_view is passed down so they can transform world -> mpl viz at the end)
+
     if trust_volume is not None:
         draw_trust_volume(trust_volume, ax, center_point=focal_point, view_transform=T_view)
 
-    camera_names = [c.name for c in rig]
-
     draw_cameras(
         rig, depths, ax,
-        view_transform=T_view,
-        cameras_names=camera_names
+        view_transform=T_view
     )
 
     if object_points is not None and object_pose is not None:
@@ -489,6 +432,7 @@ def visualise_calibration_scene(
 
     # Overlay stats
     if point_errors is not None:
+        camera_names = [c.name for c in rig]
         stats_text = "Per-camera errors (px):\n"
         for i, cam_name in enumerate(camera_names):
             if i < point_errors.shape[0]:
