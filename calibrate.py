@@ -1,6 +1,5 @@
 import argparse
 import sys
-import datetime
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional
 
@@ -246,8 +245,6 @@ def run_intrinsics(folder: Path,
 
         save_path = work_dir / PARAMETERS_FILE
 
-        final_rig.metadata['last_modified'] = datetime.datetime.now().isoformat()
-        final_rig.metadata['calibration_note'] = "Intrinsics calibrated, Extrinsics identity"
         final_rig.save(save_path)
         print(f"Saved parameters to {save_path}")
 
@@ -415,16 +412,9 @@ def run_extrinsics(folder: Path,
     if confirm_save(f"Update {PARAMETERS_FILE} with refined parameters?"):
 
         save_path = work_dir / PARAMETERS_FILE
-
-        rig.metadata['last_modified'] = datetime.datetime.now().isoformat()
-        rig.metadata['calibration_note'] = "Extrinsics calibrated"
         rig.save(save_path)
         print(f"Saved parameters to {save_path}")
 
-        vol = mv_tool.volume_of_trust()
-        if vol:
-            with open(work_dir / 'volume.toml', 'w') as f:
-                toml.dump(vol, f)
         return True
 
     return False

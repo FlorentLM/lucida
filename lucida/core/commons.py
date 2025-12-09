@@ -1,3 +1,4 @@
+import datetime
 import functools
 import threading
 from contextlib import contextmanager
@@ -198,6 +199,8 @@ class IOMixin:
         special_precisions = {
             'covariance': 12
         }
+
+        data.get('metadata', {})['last_modified'] = datetime.datetime.now().isoformat()
 
         clean_data = self._sanitize_for_toml(data, precision, special_precisions)
         toml_str = self._dump_formatted_toml(clean_data)

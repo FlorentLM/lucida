@@ -369,6 +369,9 @@ class MultiviewCalibrationTool:
                 current_T_c2w = self.rig.T_c2w  # BA wants poses (c2w)
                 current_obj_poses = self._ba_object_poses
 
+                cov_intr_final = None
+                cov_extr_final = None
+
                 # TODO: Check if rig already has covariance info to use as a prior
 
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
@@ -730,37 +733,25 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def volume_of_trust(self, threshold: float = 1.5, iqr: float = 1.5):
-        """
-        Computes the volume where calibration is reliable.
-        """
+    def volume_of_trust(self, threshold: float = 1.5):
+
         if not self._is_refined:
             return None
 
-        # Object points in world frame (P, N, 3)
-        obj_world = transform_points(self._object_points[None, ...], self._refined_object_poses)
+        C, P, N, _ = self._refined_points2d.shape # refined data is (C, P, N, 2)
 
-        reproj, mask = self.rig.project(obj_world)
+        # flatten to a single cloud of observations per camera (C, P*N, 2)
+        flat_points = self._refined_points2d.reshape(C, P * N, 2)
+        flat_vis = self._refined_visibility.reshape(C, P * N)
 
-        vis = self._refined_visibility * mask
+        self._volume_of_trust = self.rig.scene_bounds(
+            points2d=flat_points,
+            weights=flat_vis,
+            error_threshold=threshold
+        )   # TODO: allow setting iqr extent
 
-        errs = reprojection_errors(
-            self._refined_points2d,
-            reproj,
-            visibility_mask=vis,
-            per_point_errors=True
-        )
-
-        # Compute bounds based on low-error points
-        vol = compute_bounds(
-            points3d=obj_world.reshape(-1, 3),
-            errors=errs['mre_per_point'].flatten(),
-            error_threshold=threshold,
-            method='iqr',
-            iqr_factor=iqr
-        )
-
-        self._volume_of_trust = {k: (float(v[0]), float(v[1])) for k, v in vol.items()}
+        self.rig.metadata['volume_of_trust'] = self._volume_of_trust
+        self.rig.metadata['volume_err_thresh'] = threshold
 
         return self._volume_of_trust
 
