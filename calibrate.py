@@ -289,7 +289,6 @@ def run_extrinsics(folder: Path,
         path = work_dir / f"{name}.toml"
         if path.exists():
             try:
-                # Load CameraModel from TOML
                 cam = CameraModel.load(path)
                 print(f"Loaded {name}: fx={cam.fx:.1f}, dist={cam.distortion_model}")
                 cameras.append(cam)
