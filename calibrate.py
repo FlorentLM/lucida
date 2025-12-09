@@ -1,7 +1,8 @@
 import argparse
 import sys
+import datetime
 from pathlib import Path
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 
 import cv2
 import numpy as np
@@ -14,40 +15,29 @@ from lucida.core.extrinsics import Extrinsics
 from lucida.calibration.monocular import MonocularCalibrationTool
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.utils import CharucoBoard
+from lucida.utils import convert_legacy_calibration
 
 # ──────────────────────────────────────────────────── Config ──────────────────────────────────────────────────────────
 
 DEFAULT_BOARD = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
-DEFAULT_DIST_MODEL = 'standard'  # or even none? Basler lenses are pretty linear
+DEFAULT_DIST_MODEL = 'standard'
 
-
-# TODO: get rid of this once debug done
-def load_old_intrinsics(work_dir: Path, cam_name: str) -> Tuple[np.ndarray, np.ndarray]:
-    toml_path = work_dir / f"parameters.toml"
-    if toml_path.exists():
-        data = toml.load(toml_path)[cam_name]
-        if "camera_matrix" in data and "dist_coeffs" in data:
-            K = np.array(data["camera_matrix"], dtype=np.float64)
-            D = np.array(data["dist_coeffs"], dtype=np.float64).flatten()
-            return K, D
-    raise FileNotFoundError(f"No old-format intrinsics found for {cam_name}")
-
-
-# Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses, 10 mm extension rings
+# Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses
 DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),
-    focal=62.3,  # 50 mm + 10 mm + ~2.3mm focus adjustment
+    focal=62.3,
     pixel_pitch=3.45,
     distortion_model='simple'
 )
+
+PARAMETERS_FILE = "parameters.toml"
 
 
 # ────────────────────────────────────────────────── Helpers ───────────────────────────────────────────────────────────
 
 
 def get_video_files(folder: Path) -> Tuple[List[Path], List[str], Path]:
-    """Scans folder for mp4s and returns paths, camera names, and the calibration output dir."""
-    # Handle both raw folder or a 'calibration' subfolder
+
     if folder.name != "calibration" and (folder / "calibration").is_dir():
         out_dir = folder / "calibration"
     else:
@@ -79,12 +69,10 @@ def get_video_files(folder: Path) -> Tuple[List[Path], List[str], Path]:
 
 
 def open_cameras(video_paths: List[Path]) -> List[cv2.VideoCapture]:
-    """Opens video captures."""
     return [cv2.VideoCapture(str(vp)) for vp in video_paths]
 
 
 def print_report(errors: Dict[str, float], title: str = "Report"):
-    """Pretty prints a dictionary of errors."""
     print(f"\n─── {title} ───")
     for name, err in errors.items():
         err_str = f"{err:.4f}" if np.isfinite(err) else "Inf"
@@ -93,7 +81,6 @@ def print_report(errors: Dict[str, float], title: str = "Report"):
 
 
 def print_intrinsics_details(cameras: List[CameraModel]):
-    """Prints detailed intrinsic parameters."""
     print("\n─── Intrinsics ───")
     for cam in cameras:
 
@@ -132,9 +119,7 @@ def run_intrinsics(folder: Path,
                    min_coverage: float = 75.0,
                    min_samples: int = 30,
                    stabilize_frames: int = 500) -> bool:
-    """
-    Runs the monocular intrinsic calibration loop.
-    """
+
     print(f"[INTRINSICS] Starting calibration in: {folder}")
 
     video_paths, cam_names, work_dir = get_video_files(folder)
@@ -146,7 +131,7 @@ def run_intrinsics(folder: Path,
         # We copy the intrinsics so they start identical but diverge during calibration
         cam = CameraModel(
             intrinsics=DEFAULT_INTRINSICS.copy(),
-            extrinsics=Extrinsics(),
+            extrinsics=Extrinsics(),  # Identity extrinsics for fresh intrinsics run
             name=name
         )
         # Use simple model for online estimation stability
@@ -196,7 +181,7 @@ def run_intrinsics(folder: Path,
                     system_stable = False
                     if m.current_coverage >= min_coverage and m.sample_count >= min_samples:
                         refining[i] = True
-                        print(f"\n[Cam {cameras[i].name}] Target coverage reached. Starting refinement.")
+                        print(f"\n[Cam {cameras[i].name}] Target coverage reached.")
                 else:
                     any_refining = True
                     frames_no_imp[i] += step
@@ -244,6 +229,7 @@ def run_intrinsics(folder: Path,
         name = cameras[i].name
         if m.sample_count > min_samples:
             print(f"  Optimizing '{name}'...")
+
             # Switch to standard model for final solve
             m.camera.distortion_model = 'standard'
             m.compute_intrinsics(keep_samples=False, fix_aspect_ratio=False)
@@ -255,12 +241,16 @@ def run_intrinsics(folder: Path,
     print_report(results, "Final Intrinsic RMSE")
     print_intrinsics_details(cameras)
 
-    if confirm_save("Overwrite intrinsic files in calibration folder?"):
-        for cam in cameras:
-            # We save individual camera files
-            out_path = work_dir / f"{cam.name}.toml"
-            cam.save(out_path)
-            print(f"Saved {out_path}")
+    if confirm_save(f"Overwrite {PARAMETERS_FILE} with new intrinsics?"):
+        final_rig = CameraRig(cameras=cameras)
+
+        save_path = work_dir / PARAMETERS_FILE
+
+        final_rig.metadata['last_modified'] = datetime.datetime.now().isoformat()
+        final_rig.metadata['calibration_note'] = "Intrinsics calibrated, Extrinsics identity"
+        final_rig.save(save_path)
+        print(f"Saved parameters to {save_path}")
+
         return True
 
     return False
@@ -273,59 +263,80 @@ def run_extrinsics(folder: Path,
                    origin_cam: str = "",
                    min_coverage: float = 60.0,
                    min_samples: int = 100) -> bool:
-    """
-    Runs the multi-view extrinsic calibration loop.
-    """
+
     print(f"[EXTRINSICS] Starting calibration in: {folder}")
     video_paths, cam_names, work_dir = get_video_files(folder)
 
-    if not origin_cam:
-        origin_cam = cam_names[0]
-        print(f"Origin not specified. Defaulting to: {origin_cam}")
+    # Load parameters
+    param_path = work_dir / PARAMETERS_FILE
+
+    # Legacy check
+    if param_path.exists():
+        convert_legacy_calibration(param_path, backup=True) # does nothing if already correct formar
+
+    source_rig: Optional[CameraRig] = None
+    if param_path.exists():
+        try:
+            source_rig = CameraRig.load(param_path)
+            print(f"[Loader] Loaded {param_path.name}")
+        except Exception as e:
+            print(f"[Loader] Error loading {param_path.name}: {e}")
 
     cameras = []
 
+    # Check if we have prior extrinsics to refine
+    has_priors = False
+    # TODO: Use this
+
     for name in cam_names:
-        path = work_dir / f"{name}.toml"
-        if path.exists():
+
+        # A. Check for individual override file
+        override_path = work_dir / f"{name}.toml"
+        if override_path.exists():
             try:
-                cam = CameraModel.load(path)
-                print(f"Loaded {name}: fx={cam.fx:.1f}, dist={cam.distortion_model}")
+                cam = CameraModel.load(override_path)
+                print(f"[Loader] {name}: Loaded override from file")
                 cameras.append(cam)
-            except Exception as e:
-                print(f"Error loading {path}: {e}")
-                print(f"Falling back to default intrinsics for {name}.")
-                cam = CameraModel(
-                    intrinsics=DEFAULT_INTRINSICS.copy(),
-                    extrinsics=Extrinsics(),
-                    name=name
-                )
-                cameras.append(cam)
-        else:
+                # If we load a full camera model, it might have extrinsics
+                if not np.allclose(cam.T, np.eye(4)):
+                    has_priors = True
+                continue
+            except Exception:
+                pass
+
+        # Check rig
+        if source_rig is not None:
             try:
-                K, D = load_old_intrinsics(work_dir, name)
-                intrinsics = Intrinsics(K=K, D=D, distortion_model=DEFAULT_DIST_MODEL, image_size=(1440, 1080))
-                cam = CameraModel(
-                    intrinsics=intrinsics,
-                    extrinsics=Extrinsics(),
-                    name=name
-                )
-                print(f"Loaded old-format intrinsics for {name}: fx={cam.fx:.1f}")
+                cam = source_rig[name].copy()
+                cam.name = name # Keep same name! TODO: Maybe the copy() method should preserve the camera name?
+                print(f"[Loader] {name}: Loaded from parameters file")
                 cameras.append(cam)
-            except FileNotFoundError:
-                print(f"Warning: No intrinsics found for {name}. Using default intrinsics.")
-                cam = CameraModel(
-                    intrinsics=DEFAULT_INTRINSICS.copy(),
-                    extrinsics=Extrinsics(),
-                    name=name
-                )
-                cameras.append(cam)
+                if not np.allclose(cam.T, np.eye(4)):
+                    has_priors = True
+                continue
+            except KeyError:
+                print(f"[Loader] Warning: Camera '{name}' not found in parameters file.")
+
+        # Default
+        print(f"[Loader] {name}: Using defaults")
+        cameras.append(CameraModel(intrinsics=DEFAULT_INTRINSICS.copy(), extrinsics=Extrinsics(), name=name))
+
+    if len(cameras) != len(video_paths):
+        print(f"[Error] Number of cameras ({len(cameras)}) does not match videos ({len(video_paths)})")
+        return False
 
     # Setup tools
     rig = CameraRig(cameras)
-
-    # Enforce the model to all cameras (probably not needed but at least it's safe)
     rig.distortion_model = DEFAULT_DIST_MODEL
+
+    # Determine origin
+    if not origin_cam:
+        if 'origin_camera' in rig.metadata:
+            origin_cam = rig.metadata['origin_camera']
+            print(f"Using origin from metadata: {origin_cam}")
+        else:
+            origin_cam = cam_names[0]
+            print(f"Origin not specified. Defaulting to: {origin_cam}")
 
     mv_tool = MultiviewCalibrationTool(
         rig=rig,
@@ -333,6 +344,8 @@ def run_extrinsics(folder: Path,
         origin_cam=origin_cam,
         min_samples=min_samples,
     )
+
+    # Collection Loop
     caps = open_cameras(video_paths)
     frame_idx = 0
 
@@ -380,10 +393,9 @@ def run_extrinsics(folder: Path,
         print("[Error] Not enough common samples found for Bundle Adjustment.")
         return False
 
-    # Bundle Adjustment
-    print("\nRunning Bundle Adjustment (this may take a moment)...")
+    # Refinement
+    print("\nRunning Bundle Adjustment...")
 
-    # This updates the Rig in-place
     success = mv_tool.refine()
 
     if not success:
@@ -400,22 +412,19 @@ def run_extrinsics(folder: Path,
 
     print_intrinsics_details(cameras)
 
-    if confirm_save("Save Rig (extrinsics + refined intrinsics)?"):
+    if confirm_save(f"Update {PARAMETERS_FILE} with refined parameters?"):
 
-        # Save the full rig
-        rig_path = work_dir / "rig.toml"
-        rig.save(rig_path)
-        print(f"Rig saved to {rig_path}")
+        save_path = work_dir / PARAMETERS_FILE
 
-        # Also save individual files for backward compat
-        for cam in rig:
-            cam.save(work_dir / f"{cam.name}.toml")
+        rig.metadata['last_modified'] = datetime.datetime.now().isoformat()
+        rig.metadata['calibration_note'] = "Extrinsics calibrated"
+        rig.save(save_path)
+        print(f"Saved parameters to {save_path}")
 
         vol = mv_tool.volume_of_trust()
         if vol:
             with open(work_dir / 'volume.toml', 'w') as f:
                 toml.dump(vol, f)
-
         return True
 
     return False
