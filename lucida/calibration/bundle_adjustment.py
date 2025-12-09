@@ -3,16 +3,14 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix, csr_matrix
 from scipy.linalg import cholesky
-from typing import Tuple, Dict, Optional, Any, Literal
+from typing import Tuple, Dict, Optional, Any
 from functools import partial
 from dataclasses import dataclass
-
-from mokap.utils import CallbackOutputStream
-from mokap.utils.datatypes import DistortionModel
-from mokap.geometry.backend import USE_JAX
-import mokap.geometry as geom
-
 from alive_progress import alive_bar
+from lucida.utils import CallbackOutputStream
+from lucida.core.commons import DistortionModel
+from lucida.geometry.backend import USE_JAX
+from lucida.geometry import compose_transform_matrix, invert_transform, transform_points, decompose_transform_matrix
 
 if not USE_JAX:
     try:
@@ -22,7 +20,7 @@ if not USE_JAX:
         from jax.typing import ArrayLike
     except ImportError:
         raise ImportError(f'Bundle Adjustment requires JAX to be installed.')
-    print(f'[INFO] Mokap math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
+    print(f'[INFO] Lucida math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
 
 
 
@@ -40,7 +38,7 @@ def dist_coeffs_map(model: DistortionModel) -> int:
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Pure JAX geometry kernel
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-# We define specific JAX geometric primitives here to avoid dependency on the global backend state of 'mokap.geometry'
+# We define specific JAX geometric primitives here to avoid dependency on the global backend state of 'lucida.geometry'
 
 _eps = 1e-5
 _tiny = 1e-12
@@ -1256,9 +1254,8 @@ def run_bundle_adjustment(
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
 
-    camera_rvecs, camera_tvecs = geom.decompose_transform_matrix(cameras_poses)
-    object_rvecs, object_tvecs = geom.decompose_transform_matrix(object_poses) if object_poses is not None else (None,
-                                                                                                                 None)
+    camera_rvecs, camera_tvecs = decompose_transform_matrix(cameras_poses)
+    object_rvecs, object_tvecs = decompose_transform_matrix(object_poses) if object_poses is not None else (None, None)
     nb_pts_opt = object_points.shape[0] if object_points is not None and not fix_object_points else 0
 
     # Determine needed distortion size and pad D
@@ -1334,11 +1331,11 @@ def run_bundle_adjustment(
     if object_points is not None:
         try:
             # Get world -> camera transform for the origin camera
-            T_w2c_origin = geom.invert_transform(cameras_poses[origin_cam_idx])
+            T_w2c_origin = invert_transform(cameras_poses[origin_cam_idx])
 
             # Project a subset of points into this camera's frame
             pts_sub = object_points[:min(100, len(object_points))]
-            pts_cam = geom.transform_points(pts_sub, T_w2c_origin)
+            pts_cam = transform_points(pts_sub, T_w2c_origin)
 
             # Compute median Z
             median_z = float(np.median(pts_cam[:, 2]))
@@ -1431,8 +1428,8 @@ def run_bundle_adjustment(
     )
 
     # Recompose matrices using standard geometry lib
-    cam_poses_opt = geom.compose_transform_matrix(cam_rvecs_opt, cam_tvecs_opt)
-    obj_poses_opt = geom.compose_transform_matrix(obj_rvecs_opt, obj_tvecs_opt) if obj_rvecs_opt is not None else None
+    cam_poses_opt = compose_transform_matrix(cam_rvecs_opt, cam_tvecs_opt)
+    obj_poses_opt = compose_transform_matrix(obj_rvecs_opt, obj_tvecs_opt) if obj_rvecs_opt is not None else None
 
     results = {
         'K_opt': np.asarray(K_opt),

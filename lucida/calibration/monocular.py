@@ -4,9 +4,7 @@ from typing import Union, Optional, Tuple, Sequence
 import cv2
 import numpy as np
 from scipy import stats
-
-from mokap.geometry.backend import xp, ArrayLike
-
+from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.model import CameraModel
 from lucida.calibration.utils import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor

@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING, Tuple, Union, Optional
+from typing import TYPE_CHECKING, Tuple, Optional
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike

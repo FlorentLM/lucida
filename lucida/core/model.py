@@ -1,16 +1,12 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, Union, Sequence
-
-from mokap.geometry.backend import xp, ArrayLike
-
+from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.commons import CoordinateSystem, Versioned, IOMixin, synchronized
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
-
-from mokap.geometry import (
-    project, unproject, undistort, pixels_to_rays, transform_vectors,
-    projection_matrix, triangulate_from_projections, fundamental_matrix, reprojection_errors
-)
+from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
+                             projection_matrix, triangulate_from_projections, fundamental_matrix,
+                             reprojection_errors)
 
 
 @dataclass

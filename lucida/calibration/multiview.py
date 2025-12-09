@@ -3,33 +3,18 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Dict, Optional, List, Union
 import gc
-
 import numpy as np
-from mokap.geometry.backend import xp, ArrayLike
-
+from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.utils import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.solvers import solve_pnp
-
-from mokap.geometry import (
-    project_to_cameras,
-    reprojection_errors,
-    quaternion_average,
-    average_qtposes,
-    compute_bounds,
-    flip_transform_180,
-    compose_transform_matrix,
-    decompose_transform_matrix,
-    quaternion_from_vector,
-    quaternion_from_matrix,
-    vector_from_quaternion,
-    invert_transform,
-    quaternion_distance,
-    transform_points
-)
+from lucida.geometry import (project_to_cameras, reprojection_errors, quaternion_average, average_qtposes,
+                             flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
+                             quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
+                             invert_transform, quaternion_distance, transform_points)
 
 logger = logging.getLogger(__name__)
 

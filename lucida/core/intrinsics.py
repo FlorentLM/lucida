@@ -2,13 +2,10 @@ import difflib
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
-
 from lucida.core.commons import Versioned, IOMixin, DistortionModel, synchronized, sensors, common_resolutions, mutates
-
 import numpy as np
-from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
-from mokap.geometry import (invert_transform, transform_points, project, unproject, undistort, distort,
-                            normalize_pixel_coordinates)
+from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
+from lucida.geometry import undistort, distort, normalize_pixel_coordinates
 
 
 @dataclass

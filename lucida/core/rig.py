@@ -2,20 +2,13 @@ from dataclasses import dataclass, field
 from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 import warnings
 from collections import Counter
-
-from mokap.geometry.backend import xp, xp_float, set_at, ArrayLike
-
+from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
 from lucida.core.model import CameraModel
-
-from mokap.geometry import (
-    rotation_vector, invert_transform, unproject, undistort,
-    pixels_to_rays, transform_vectors, projection_matrix, fundamental_matrix,
-    project_to_cameras, project_to_cameras_multi, triangulate, project_object_to_cameras,
-    reprojection_errors, intersect_rays, compute_bounds, align_rigid
-)
-
-# TODO: Probably ditch the distortion_model overrides
+from lucida.geometry import (rotation_vector, invert_transform, unproject, undistort, pixels_to_rays,
+                             transform_vectors, projection_matrix, fundamental_matrix, project_to_cameras,
+                             project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_errors,
+                             intersect_rays, compute_bounds, align_rigid)
 
 
 @dataclass

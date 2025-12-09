@@ -7,7 +7,7 @@ from abc import ABC, abstractmethod
 from typing import Literal, Dict, Tuple, Union, TypeVar, Any, Type
 import numpy as np
 import rtoml
-from mokap.geometry.backend import xp, xp_float
+from lucida.geometry.backend import xp, xp_float
 
 
 DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']

@@ -4,17 +4,9 @@ from dataclasses import dataclass, field
 import cv2
 
 import numpy as np
-from mokap.geometry.backend import xp, ArrayLike
-
-from mokap.geometry import (
-    project,
-    reprojection_errors,
-    compose_transform_matrix,
-    rotation_matrix,
-    rotation_vector,
-    flip_rotation_180
-)
-
+from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry import (project, reprojection_errors, compose_transform_matrix, rotation_matrix,
+                             rotation_vector, flip_rotation_180)
 from lucida.calibration.utils import ChessBoard, CharucoBoard
 from lucida.core.commons import DistortionModel
 

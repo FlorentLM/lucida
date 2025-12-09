@@ -1,17 +1,133 @@
 import shutil
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple, Union, Dict
+import cv2
 import numpy as np
 import rtoml
-
 from lucida.core.commons import ExtrinsicsConvention
 from lucida.core.rig import CameraRig
 from lucida.core.model import CameraModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
+from lucida.geometry import rotation_matrix
 
-from mokap.geometry import rotation_matrix
-from mokap.utils.fileio import probe_video
+
+class CallbackOutputStream:
+    """
+    Captures stdout and updates an alive_bar based on a regex pattern.
+    Suppresses all other stdout output (like Scipy verbosity).
+    """
+
+    def __init__(
+            self,
+            bar,
+            pattern: Union[str, re.Pattern],
+            refresh_rate: int = 1,
+            silence_errors: bool = False,
+            formatter: Optional[Callable[[re.Match], str]] = None
+         ):
+        """
+        Args:
+            bar: The alive_bar instance.
+            pattern: Regex string or compiled object to capture data from stdout.
+            refresh_rate: Update the bar text only every N matches (default 1).
+                          The bar progress (tick) is updated on every match.
+            formatter: Optional function that takes the re.Match object and returns
+                       the string to display on the bar.
+        """
+        self.bar = bar
+        self.pattern = re.compile(pattern) if isinstance(pattern, str) else pattern
+        self.refresh_rate = refresh_rate
+        self.formatter = formatter
+
+        self.silence_errors = silence_errors
+        self.original_stdout = sys.stdout
+        self.original_stderr = sys.stderr
+        self.buffer = ""
+        self.match_count = 0
+
+    def __enter__(self):
+        sys.stdout = self
+        if self.silence_errors:
+            sys.stderr = open(os.devnull, 'w')
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        sys.stdout = self.original_stdout
+        if sys.stderr != self.original_stderr:
+            sys.stderr.close()
+            sys.stderr = self.original_stderr
+
+    def write(self, data):
+        self.buffer += data
+        while '\n' in self.buffer:
+            line, self.buffer = self.buffer.split('\n', 1)
+
+            match = self.pattern.search(line)
+            if match:
+                self.match_count += 1
+
+                # Always tick the bar to track progress
+                self.bar()
+
+                # Only update the text on the refresh interval
+                if self.match_count % self.refresh_rate == 0:
+                    if self.formatter:
+                        text = self.formatter(match)
+                    else:
+                        # Default: join all captured groups with a pipe
+                        text = " | ".join(match.groups())
+
+                    if text:
+                        self.bar.text(text)
+
+    def flush(self):
+        self.original_stdout.flush()
+
+
+def probe_video(video_path: Union[Path, str]) -> Dict[str, any]:
+    """
+    Extracts metadata from a video file.
+
+    Returns:
+        A dictionary containing width, height, frame count, fps, fourcc codec,
+        and duration in seconds.
+    """
+
+    video_path = Path(video_path)
+
+    if not video_path.exists():
+        raise FileNotFoundError(f"Video file not found: {video_path.resolve()}")
+
+    cap = cv2.VideoCapture(video_path.as_posix())
+    if not cap.isOpened():
+        raise IOError(f"Could not open video: {video_path.resolve()}")
+
+    try:
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        num_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+
+        fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC))
+        fourcc_str = "".join([chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4)])
+
+        if width == 0 or height == 0 or num_frames == 0:
+            raise IOError(f"Video file seems corrupted or empty: {video_path.resolve()}")
+
+        duration_s = num_frames / fps if fps > 0 else 0
+
+        return {
+            'width': width,
+            'height': height,
+            'num_frames': num_frames,
+            'fps': fps,
+            'fourcc': fourcc_str,
+            'duration': duration_s,
+        }
+
+    finally:
+        cap.release()
 
 
 def convert_legacy_calibration(

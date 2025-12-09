@@ -1,14 +1,13 @@
-from typing import Optional, Any, Dict, Sequence, Tuple, List
+from typing import Optional, Any, Dict, Sequence, Tuple
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
-
-from mokap.geometry.backend import xp, ArrayLike
-from mokap.geometry import intersect_rays, transform_points, homogenize
-
+from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry import intersect_rays, transform_points, homogenize
 from lucida.core.rig import CameraRig
+
 
 CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2', '#073b4c', '#ee6c4d']
 
