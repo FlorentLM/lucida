@@ -142,13 +142,17 @@ def draw_cameras(
         w, h = cam.image_size
         corners_2d = np.array([[0, 0], [w, 0], [w, h], [0, h], [0, 0]], dtype=np.float32)
 
-        # Unproject using camera's specific intrinsics
-        # Result is (5, 3) in local cam coords
-        pts_local = cam.unproject(corners_2d, depth=depths[i])
+        T_identity = xp.eye(4)
+        pts_local = unproject(
+            xp.asarray(corners_2d),
+            depth=depths[i],
+            K=cam.K,
+            D=cam.D,
+            T_c2w=T_identity,
+            distortion_model=cam.intrinsics.distortion_model
+        )
 
-        # Transform local -> world -> viz
-        # Note: We manually apply R_viz because T_c2w_viz already contains the rotation
-        # relative to the visualizer frame.
+        # Transform local -> visualisation (R_viz applies the rotation from local to visualisation space)
         pts_viz = (R_viz @ pts_local.T).T + cam_center
 
         # Plot Center
@@ -205,8 +209,15 @@ def draw_observations(
 
         valid_2d = points2d[c][mask]
 
-        # Unproject to local frame
-        cam_pts_local = cam.unproject(valid_2d, depth=depths[c])
+        T_identity = xp.eye(4)
+        cam_pts_local = unproject(
+            xp.asarray(valid_2d),
+            depth=depths[c],
+            K=cam.K,
+            D=cam.D,
+            T_c2w=T_identity,
+            distortion_model=cam.intrinsics.distortion_model
+        )
 
         # Transform to visualisation frame
         pts_viz = (R_viz @ cam_pts_local.T).T + t_viz
