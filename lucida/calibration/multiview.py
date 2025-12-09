@@ -369,6 +369,8 @@ class MultiviewCalibrationTool:
                 current_T_c2w = self.rig.T_c2w  # BA wants poses (c2w)
                 current_obj_poses = self._ba_object_poses
 
+                # TODO: Check if rig already has covariance info to use as a prior
+
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
 
                 # Run staged BA
@@ -417,10 +419,19 @@ class MultiviewCalibrationTool:
                     current_D = results['D_opt']
                     current_T_c2w = results['camera_poses_opt']
                     current_obj_poses = results['object_poses_opt']
-                    # TODO: Store covariance matrices
+
+                    # Capture covariance from the results
+                    cov_intr_final = results.get('covariance_intrinsics')
+                    cov_extr_final = results.get('covariance_extrinsics')
 
                 # Update CameraRig
-                self._apply_results_to_rig(current_K, current_D, current_T_c2w)
+                self._apply_results_to_rig(
+                    K_stack=current_K,
+                    D_stack=current_D,
+                    T_c2w_stack=current_T_c2w,
+                    cov_intr_stack=cov_intr_final,
+                    cov_extr_stack=cov_extr_final
+                )
 
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
@@ -445,15 +456,43 @@ class MultiviewCalibrationTool:
 
         return False
 
-    def _apply_results_to_rig(self, K_stack, D_stack, T_c2w_stack):
+    def _apply_results_to_rig(self,
+                              K_stack,
+                              D_stack,
+                              T_c2w_stack,
+                              cov_intr_stack=None,
+                              cov_extr_stack=None):
         """
-        Updates the CameraRig with optimised parameters.
+        Updates the CameraRig with optimised parameters and covariance matrices.
         """
         with self.rig.locked():
+
+            # Map optimization indices (0..N-1) back to rig indices
+            # The BA removes the origin camera from the optimization vector
+            optim_indices = [i for i in range(self._nb_cameras) if i != self.origin_cam_idx]
+
             for i, cam in enumerate(self.rig):
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
-                cam.extrinsics.T_c2w = T_c2w_stack[i]   # BA returns c2w
+                cam.extrinsics.T_c2w = T_c2w_stack[i]
+
+                if cov_intr_stack is not None:
+                    # If shared, cov_intr_stack is (1, dim, dim), use index 0
+                    # If not shared, cov_intr_stack is (C, dim, dim), use index i
+                    idx = 0 if cov_intr_stack.shape[0] == 1 else i
+                    cam.intrinsics.covariance = cov_intr_stack[idx]
+
+                if cov_extr_stack is not None:
+                    if i == self.origin_cam_idx:
+                        # The origin is fixed, so 0 variance
+                        cam.extrinsics.covariance = None
+                    else:
+                        # Find which index this camera had in the optimization vector
+                        try:
+                            opt_idx = optim_indices.index(i)
+                            cam.extrinsics.covariance = cov_extr_stack[opt_idx]
+                        except ValueError:
+                            pass
 
     def _consolidate_frame_data(self, detections: List[SingleviewDetection]) -> MultiviewDetection:
 
