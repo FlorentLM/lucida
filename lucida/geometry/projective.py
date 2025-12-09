@@ -1,7 +1,7 @@
 from functools import partial
 from typing import Tuple, Union, Optional
 from .backend import xp, jit, lax, _tiny, align_batch_dims
-from .ops import homogenize, dehomogenize
+from .ops import homogenize, dehomogenize, skew_symmetric
 from .transforms import projection_matrix, invert_intrinsics
 
 
