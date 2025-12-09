@@ -443,8 +443,7 @@ class MultiviewCalibrationTool:
 
                 self._is_refined = True
 
-                # compute volume of trust
-                self.volume_of_trust()
+                # self._compute_vot()
 
                 self.clear_samples()
 
@@ -733,7 +732,7 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def volume_of_trust(self, threshold: float = 1.5):
+    def _compute_vot(self, threshold: float = 1.5):
 
         if not self._is_refined:
             return None
