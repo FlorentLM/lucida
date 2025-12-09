@@ -691,7 +691,7 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def volume_of_trust(self, threshold: float = 1.0, iqr: float = 1.5):
+    def volume_of_trust(self, threshold: float = 1.5, iqr: float = 1.5):
         """
         Computes the volume where calibration is reliable.
         """
@@ -713,7 +713,13 @@ class MultiviewCalibrationTool:
         )
 
         # Compute bounds based on low-error points
-        vol = compute_bounds(obj_world.reshape(-1, 3), errs['mre_per_point'].flatten(), threshold, iqr)
+        vol = compute_bounds(
+            points3d=obj_world.reshape(-1, 3),
+            errors=errs['mre_per_point'].flatten(),
+            error_threshold=threshold,
+            method='iqr',
+            iqr_factor=iqr
+        )
 
         self._volume_of_trust = {k: (float(v[0]), float(v[1])) for k, v in vol.items()}
 
