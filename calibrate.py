@@ -14,16 +14,15 @@ from lucida.utils import convert_legacy_calibration
 DEFAULT_BOARD = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
 DEFAULT_DIST_MODEL = 'standard'
 
-# Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses
+# Default specs (Basler acA1440-220um with Sony IMX273 sensor), Basler C23-5028-5M f50 mm lenses, 10 mm extension ring
 DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),
-    focal=62.3,
+    focal=62.5,     # 50 mm lens + 10 mm ring + 2.5 mm focus breathing
     pixel_pitch=3.45,
     distortion_model='simple'
 )
 
 PARAMETERS_FILE = "parameters.toml"
-
 
 # ────────────────────────────────────────────────── Helpers ───────────────────────────────────────────────────────────
 
