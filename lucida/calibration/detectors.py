@@ -28,6 +28,10 @@ class CoverageMonitor:
         self._grid_counts: Optional[np.ndarray] = None
         self._grid_weights: Optional[np.ndarray] = None
 
+    def __repr__(self) -> str:
+        shape = f"{self._grid_shape[0]}x{self._grid_shape[1]}" if self._grid_shape is not None else "Init"
+        return f"<{self.__class__.__name__} (grid={shape}, coverage={self.coverage_percentage:.1f}%)>"
+
     def _ensure_grid(self, image_size: Tuple[int, int]):
         if self._img_size != image_size:
             self._reset_grid(image_size)
@@ -165,6 +169,9 @@ class ChessboardDetector:
             20,  # max iterations
             0.1  # epsilon is the minimum allowed movement (in pixels) of a point from one iteration to the next
         )
+
+    def __repr__(self) -> str:
+        return f"<{self.__class__.__name__} target={self.board!r}>"
 
     def detect(
             self,

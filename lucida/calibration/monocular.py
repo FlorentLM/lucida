@@ -62,6 +62,13 @@ class MonocularCalibrationTool:
         self._points2d_stack: deque = deque(maxlen=self._max_samples)
         self._points_ids_stack: deque = deque(maxlen=self._max_samples)
 
+    def __repr__(self) -> str:
+        cam_name = self.camera.name
+        samples = len(self._points2d_stack)
+        status = "Init" if np.isinf(
+            self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
+        return f"<{self.__class__.__name__} (cam='{cam_name}', samples={samples}/{self._max_samples}, {status})>"
+
     def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
         """
         Tests if the new calibration errors are significantly better.

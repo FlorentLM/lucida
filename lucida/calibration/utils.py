@@ -37,8 +37,11 @@ class ChessBoard:
         return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
 
     def __repr__(self) -> str:
+        return f"<{self.__class__.__name__} {self.rows}x{self.cols} (sq={self.square_length})>"
 
-        header = f"<{type(self).__name__} (rows={self.rows}, cols={self.cols}, square length={self.square_length})>\n"
+    def __str__(self) -> str:
+
+        header = f"{self.__repr__()}\n"
 
         max_r, max_c = 20, 40
         display_rows = min(self.rows, max_r)
@@ -137,6 +140,10 @@ class CharucoBoard(ChessBoard):
         self.dict_name = f'DICT_{self.markers_size}X{self.markers_size}_{dict_size}'
 
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dict_name))
+
+    def __repr__(self) -> str:
+        return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
+                f" (sq={self.square_length}, marker={self.marker_length:.4f})>")
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '

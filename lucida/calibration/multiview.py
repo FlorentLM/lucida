@@ -166,6 +166,13 @@ class MultiviewCalibrationTool:
         self._refined_points2d: Optional[xp.ndarray] = None
         self._refined_visibility: Optional[xp.ndarray] = None
 
+    def __repr__(self) -> str:
+        rig_size = len(self.rig)
+        samples = len(self._samples_stack)
+        refined = "Refined" if self._is_refined else "Online"
+        return (f"<{self.__class__.__name__} ({refined}, rig_size={rig_size}, "
+                f"samples={samples}/{self._samples_stack.maxlen})>")
+
     def process_frame(self, cam_idx: Union[str, int], frame_idx: int, frame: ArrayLike) -> bool:
         """
         Detects board in frame and registers detection into the synchronisation buffer.

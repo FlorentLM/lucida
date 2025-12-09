@@ -112,7 +112,7 @@ class CameraRig(Versioned, IOMixin):
 
     @synchronized
     def __repr__(self) -> str:
-        return f"CameraRig({len(self)} cameras: {[c.name for c in self._cameras]})"
+        return f"<{self.__class__.__name__} (cameras={len(self)})>"
 
     def __len__(self) -> int:
         # Reading len of a tuple is atomic, but for consistency:

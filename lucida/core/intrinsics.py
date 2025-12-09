@@ -75,12 +75,12 @@ class Intrinsics(Versioned, IOMixin):
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
 
         return (
-            f"Intrinsics("
+            f"<{self.__class__.__name__} ("
             f"fx={self.fx:.1f}, fy={self.fy:.1f}{skew_str}, "
             f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
             f"dist={d_str} ({self.distortion_model}), "
             f"res={self.width}x{self.height}"
-            f"{meta_str})"
+            f"{meta_str})>"
         )
 
     @classmethod
