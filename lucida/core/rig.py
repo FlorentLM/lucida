@@ -1012,7 +1012,7 @@ class CameraRig(Versioned, IOMixin):
 
             # Compute errors for filtering
             errors_dict = self.reprojection_errors(
-                points2d_observed=points2d,
+                points2d=points2d,
                 points3d=points3d,
                 per_point=True
             )
