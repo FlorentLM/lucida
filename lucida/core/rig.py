@@ -832,26 +832,24 @@ class CameraRig(Versioned, IOMixin):
         self._ensure_synced()
 
         points2d = xp.asarray(points2d)
-        model = self.distortion_model
 
         # Triangulate if no 3D points passed
         if points3d is None:
             points3d = self.triangulate(
                 points2d=points2d,
                 weights=weights,
-                cameras=cameras,
-                distortion_model=model
+                cameras=cameras
             )
 
         points3d = xp.asarray(points3d)
 
         # Project 3D points to all cameras
-        points2d_reprojected, valid_proj = self.project(points3d, cameras=cameras, distortion_model=model)
+        points2d_reprojected, valid_proj = self.project(points3d, cameras=cameras)
 
         # Determine validity
         # Must be geometrically valid (in front of camera) and observed in the input (not NaN)
         is_observed = xp.isfinite(points2d[..., 0])
-        final_mask = valid_proj & is_observed
+        final_mask = valid_proj.astype(bool) & is_observed
 
         if visibility_mask is not None:
             final_mask = final_mask & xp.asarray(visibility_mask)
