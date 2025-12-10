@@ -9,9 +9,9 @@ from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
-from lucida.calibration.solvers import solve_pnp
+from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor
 from lucida.geometry import (project_to_cameras, reprojection_errors, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
@@ -110,7 +110,7 @@ class MultiviewCalibrationTool:
         else:
             self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
 
-        self.coverage_monitors = [CoverageMonitor(grid_cells=20) for _ in range(self._nb_cameras)]
+        self.coverage_monitors = [CoverageMonitor(grid_cells=20, image_size=cam.image_size) for cam in self.rig]
         self._min_new_area = -1.0
 
         self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
@@ -160,59 +160,38 @@ class MultiviewCalibrationTool:
         return (f"<{self.__class__.__name__} ({refined}, rig_size={rig_size}, "
                 f"samples={samples}/{self._samples_stack.maxlen})>")
 
-    def process_frame(
+    def register_detection(
             self,
-            cam_idx: Union[str, int],
+            cam_idx: int,
             frame_idx: int,
-            frame: ArrayLike,
-            min_area = 0.1 # 10% of a grid cell
+            points2d: np.ndarray,
+            min_area=0.1  # 10% of a grid cell
         ) -> bool:
-        """
-        Detects board in frame and registers detection into the synchronisation buffer.
-        """
-        if isinstance(cam_idx, str):
-            cam_idx = self.rig.get_index(cam_idx)
-
-        det = self.detectors[cam_idx]
-        cam = self.rig[cam_idx]
-
-        points2d, ids = det.detect(
-            frame=frame,
-            K=cam.K,
-            D=cam.D,
-            # refine_markers=True,
-            # refine_points=True
-        )
-
-        if points2d is None:
-            return False
-
-        self._min_new_area = min_area
-
-        self._register_sample(cam_idx, frame_idx, points2d, ids)
-
-        return True
-
-    def _register_sample(self, cam_idx: int, frame_idx: int, points2d: np.ndarray, points_ids: np.ndarray):
         """
         Register a detection.
         """
-        if points2d is None or points_ids is None or len(points_ids) < 4:
-            return
+
+        # Filter out points that were not detected
+        valid_mask = ~np.isnan(points2d).any(axis=1)
+        if not np.any(valid_mask):
+            return False
+
+        detected_points = points2d[valid_mask]
+        detected_ids = np.where(valid_mask)[0]
 
         # Fetch intrinsics from the Rig
         cam = self.rig[cam_idx]
 
-        success, T_o2c, errors_dict = solve_pnp(
-            points3d=self._object_points[points_ids],
-            points2d=points2d,
+        pose_success, T_o2c, errors_dict = solve_pnp(
+            points3d=self._object_points[detected_ids],
+            points2d=detected_points,
             K=cam.K,
             D=cam.D,
             refine_method='VVS'
         )
 
-        if not success:
-            return
+        if not pose_success:
+            return False
 
         self._current_frame_indices[cam_idx] = frame_idx
 
@@ -222,10 +201,14 @@ class MultiviewCalibrationTool:
             cam_index=cam_idx,
             T_o2c=T_o2c,
             points2d=points2d,
-            points_ids=points_ids
+            points_ids=detected_ids
         )
 
+        self._min_new_area = min_area   # TODO: having to set this here is not ideal
+
         self._flush_frames()
+
+        return True
 
     def _flush_frames(self):
         """Process stale frames with overlap."""

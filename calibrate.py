@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
-from lucida.calibration import MonocularCalibrationTool, MultiviewCalibrationTool, CharucoBoard
+from lucida.calibration import MonocularCalibrationTool, MultiviewCalibrationTool, CharucoBoard, CharucoDetector
 from lucida.utils import convert_legacy_calibration
 
 # ──────────────────────────────────────────────────── Config ──────────────────────────────────────────────────────────
@@ -138,6 +138,8 @@ def run_intrinsics(folder: Path,
         ) for cam in cameras
     ]
 
+    detector = CharucoDetector(DEFAULT_BOARD)
+
     # State tracking
     refining = [False] * C
     best_errors = [np.inf] * C
@@ -165,30 +167,49 @@ def run_intrinsics(folder: Path,
             any_refining = False
 
             for i, m in enumerate(tools):
-                m.process_frame(frames[i], min_area=0.5)
 
-                # State machine
-                if not refining[i]:
-                    system_stable = False
-                    if m.current_coverage >= min_coverage and m.sample_count >= min_samples:
-                        refining[i] = True
-                        print(f"\n[Cam {cameras[i].name}] Target coverage reached.")
-                else:
-                    any_refining = True
-                    frames_no_imp[i] += step
+                detection = detector.detect(
+                    frame=frames[i],
+                    K=cameras[i].K,
+                    D=cameras[i].D,
+                    refine_markers=True,
+                    refine_points=True
+                )
 
-                    if (frame_idx // step) % 25 == 0:
-                        # Attempt calibration
-                        m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
-                        curr_err = np.nanmean(m.intrinsics_rmse_per_view)
+                if detection.valid:
+                    registered = m.register_detection(
+                        points2d=detection.image_points,
+                        min_area=0.1
+                    )
 
-                        if curr_err < best_errors[i]:
-                            frames_no_imp[i] = 0
-                            best_errors[i] = curr_err
+                    if registered:
+
+                        # State machine
+                        if not refining[i]:
+                            system_stable = False
+                            if m.current_coverage >= min_coverage and m.sample_count >= min_samples:
+                                refining[i] = True
+                                print(f"\n[Cam {cameras[i].name}] Target coverage reached.")
                         else:
-                            # if individual cam hasn't improved in X frames it contributes to stability
-                            if frames_no_imp[i] < stabilize_frames:
-                                system_stable = False
+                            any_refining = True
+                            frames_no_imp[i] += step
+
+                            if (frame_idx // step) % 25 == 0:
+                                # Attempt calibration
+                                m.compute_intrinsics(keep_samples=True, fix_aspect_ratio=True)
+                                curr_err = np.nanmean(m.intrinsics_rmse_per_view)
+
+                                if curr_err < best_errors[i]:
+                                    frames_no_imp[i] = 0
+                                    best_errors[i] = curr_err
+                                else:
+                                    # if individual cam hasn't improved in X frames it contributes to stability
+                                    if frames_no_imp[i] < stabilize_frames:
+                                        system_stable = False
+                    else:
+                        # Board seen, but no new info (held still)
+                        if refining[i]:
+                            frames_no_imp[i] += step
 
             if system_stable and any_refining:
                 # don't exit if some cameras are lagging significantly in collection unless video is ending
@@ -324,6 +345,8 @@ def run_extrinsics(folder: Path,
             origin_cam = cam_names[0]
             print(f"Origin not specified. Defaulting to: {origin_cam}")
 
+    detector = CharucoDetector(DEFAULT_BOARD)
+
     mv_tool = MultiviewCalibrationTool(
         rig=rig,
         calibration_board=DEFAULT_BOARD,
@@ -349,9 +372,25 @@ def run_extrinsics(folder: Path,
                 frame_idx += 1
                 continue
 
-            for i, frame in enumerate(frames):
+            for cam_idx, frame in enumerate(frames):
                 if frame is not None:
-                    mv_tool.process_frame(i, frame_idx, frame)
+
+                    detection = detector.detect(
+                        frame=frame,
+                        K=rig[cam_idx].K,
+                        D=rig[cam_idx].D,
+                        refine_markers=True,
+                        refine_points=True
+                    )
+
+                    if detection.valid:
+
+                        registered = mv_tool.register_detection(
+                            cam_idx=cam_idx,
+                            frame_idx=frame_idx,
+                            points2d=detection.image_points,
+                            min_area=0.1
+                        )
 
             cov = mv_tool.current_coverage
 

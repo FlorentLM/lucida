@@ -7,9 +7,8 @@ from scipy import stats
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector, CoverageMonitor
-from lucida.calibration.solvers import solve_pnp, calibrate_camera
-
+from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
+from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, CoverageMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +37,8 @@ class MonocularCalibrationTool:
         else:
             self.detector = CharucoDetector(self.calibration_board)
 
-        self.coverage_monitor = CoverageMonitor(grid_cells=20)
+        self.coverage_monitor = CoverageMonitor(grid_cells=20, image_size=self.camera.image_size)
+
         self._min_new_area = -1.0
 
         self._min_pts = 6
@@ -53,17 +53,17 @@ class MonocularCalibrationTool:
                                          np.asarray(self.calibration_board.corner_points)])
 
         # Current frame state
-        self._points2d: Optional[np.ndarray] = None
-        self._points_ids: Optional[np.ndarray] = None
+        self._current_image_points: Optional[np.ndarray] = None
+        self._current_points_ids: Optional[np.ndarray] = None
         self._pose_valid: bool = False
 
         # Deques to store all samples
-        self._points2d_stack: deque = deque(maxlen=self._max_samples)
+        self._image_points_stack: deque = deque(maxlen=self._max_samples)
         self._points_ids_stack: deque = deque(maxlen=self._max_samples)
 
     def __repr__(self) -> str:
         cam_name = self.camera.name
-        samples = len(self._points2d_stack)
+        samples = len(self._image_points_stack)
         status = "Init" if np.isinf(
             self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
         return f"<{self.__class__.__name__} (cam='{cam_name}', samples={samples}/{self._max_samples}, {status})>"
@@ -135,21 +135,8 @@ class MonocularCalibrationTool:
         return self.camera.fx > 1.0
 
     @property
-    def detection(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Returns the raw points and IDs from the detector for the current frame."""
-        return self._points2d, self._points_ids # TODO: Maybe always return the fixed shape array with nans for undetected
-
-    @property
-    def has_detection(self) -> bool:
-        return self._points2d is not None and len(self._points2d) >= self._min_pts
-
-    @property
     def pose_valid(self) -> bool:
         return self._pose_valid
-
-    @property
-    def points_count(self) -> int:
-        return self._points2d.shape[0] if self._points2d is not None else 0
 
     @property
     def current_coverage(self) -> float:
@@ -157,7 +144,7 @@ class MonocularCalibrationTool:
 
     @property
     def sample_count(self) -> int:
-        return len(self._points2d_stack)
+        return len(self._image_points_stack)
 
     @property
     def pose_rmse(self) -> float:
@@ -174,57 +161,47 @@ class MonocularCalibrationTool:
             return np.atleast_1d([np.inf])
         return np.atleast_1d(val)
 
-    def process_frame(
+    def register_detection(
             self,
-            frame: ArrayLike,
-            min_area = 0.1 # 10% of a grid cell
-        ) -> bool:
-        """
-        Runs the detector on the frame and updates internal state.
-        """
-
-        frame = np.asarray(frame)
-        h, w = frame.shape[:2]
-
-        # passing K and D (if we have them) helps Charuco refinement (ignored for Chessboards)
-        self._points2d, self._points_ids = self.detector.detect(
-            frame=frame,
-            K=self.camera.K if self._has_initial_guess else None,
-            D=self.camera.D if self._has_initial_guess else None,
-            refine_markers=True,
-            refine_points=True
-        )
-
-        # Invalidate pose until recomputed
-        self._pose_valid = False
-
-        if self._points2d is None:
-            return False
-
+            points2d: np.ndarray,
+            min_area=0.1  # 10% of a grid cell
+    ) -> bool:
         self._min_new_area = min_area
 
+        valid_mask = ~np.isnan(points2d).any(axis=1)
+        if not np.any(valid_mask):
+            self._pose_valid = False
+            return False
+
+        detected_points = points2d[valid_mask]
+        detected_ids = np.where(valid_mask)[0]
+
+        # Update current state immediately so estimate_pose() works even if the sample is rejected because of coverage
+        self._current_image_points = detected_points[np.newaxis, ...]
+        self._current_points_ids = detected_ids[np.newaxis, ...]
+
         # Check if this frame brings new coverage
-        predicted_gain = self.coverage_monitor.predict_gain(self._points2d, (h, w))
+        predicted_gain = self.coverage_monitor.predict_gain(detected_points)
 
         # Decide if we keep it
         should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
 
         if should_add:
             # Handle rolling buffer drop-out
-            if len(self._points2d_stack) == self._max_samples:
+            if len(self._image_points_stack) == self._max_samples:
                 # we're about to drop the oldest sample
-                oldest_points = self._points2d_stack.popleft()
+                oldest_points = self._image_points_stack.popleft()
                 self._points_ids_stack.popleft()  # pop ids too
 
                 # Remove old points from coverage grid
-                self.coverage_monitor.update(oldest_points[0], (h, w), remove=True)
+                self.coverage_monitor.update(oldest_points[0], remove=True)
 
-            # Add new sample
-            self._points2d_stack.append(self._points2d[np.newaxis, ...])
-            self._points_ids_stack.append(self._points_ids[np.newaxis, ...])
+            # Add new sample to stack
+            self._image_points_stack.append(self._current_image_points)
+            self._points_ids_stack.append(self._current_points_ids)
 
             # Add new points to coverage grid
-            self.coverage_monitor.update(self._points2d, (h, w), remove=False)
+            self.coverage_monitor.update(detected_points, remove=False)
 
             return True
 
@@ -235,12 +212,12 @@ class MonocularCalibrationTool:
         Runs the calibration optimisation using accumulated samples.
         """
 
-        if len(self._points2d_stack) < self._min_samples:
+        if len(self._image_points_stack) < self._min_samples:
             return False
 
         calib_results = calibrate_camera(
             board=self.calibration_board,
-            image_points_samples=self._points2d_stack,
+            image_points_samples=self._image_points_stack,
             image_points_ids_samples=self._points_ids_stack,
             image_size_wh=self.camera.image_size,
             K=self.camera.K if self._has_initial_guess else None,
@@ -278,26 +255,26 @@ class MonocularCalibrationTool:
 
         return True
 
-    def estimate_pose(self, refine: bool = True) -> bool:
+    def estimate_pose(self) -> bool:
         """Estimates camera pose for the current frame."""
 
-        if not self.has_detection or not self._has_initial_guess:
+        if self._current_image_points is None or not self._has_initial_guess:
             self._pose_valid = False
             return False
 
         if isinstance(self.calibration_board, CharucoBoard):
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._points_ids):
+            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._current_points_ids):
                 self._pose_valid = False
                 return False
 
-        object_points_subset = self.calibration_board.object_points[self._points_ids]
+        object_points_subset = self.calibration_board.object_points[self._current_points_ids]
 
         success, T_b2c, errors_dict = solve_pnp(
             points3d=object_points_subset,
-            points2d=self._points2d,
+            points2d=self._current_image_points,
             K=self.camera.K,
             D=self.camera.D,
-            refine_method='VVS' if refine else None
+            refine_method='VVS'
         )
 
         if success:
@@ -328,5 +305,5 @@ class MonocularCalibrationTool:
 
     def clear_samples(self):
         self.coverage_monitor.reset()
-        self._points2d_stack.clear()
+        self._image_points_stack.clear()
         self._points_ids_stack.clear()
