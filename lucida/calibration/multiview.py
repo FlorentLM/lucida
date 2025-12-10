@@ -143,15 +143,16 @@ class MultiviewCalibrationTool:
         self._ba_visibility: Optional[xp.ndarray] = None
         self._ba_object_poses: Optional[xp.ndarray] = None
 
+        # Same thing but for post-BA (for debug, diagnostics, whatever)
+        self._final_points2d: Optional[xp.ndarray] = None
+        self._final_visibility: Optional[xp.ndarray] = None
+        self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
+
         # Results state
         self._is_refined = False
         self._volume_of_trust = None
         self._max_frame_rms_threshold = 5.0
 
-        # Store refined data for post-calibration diagnostics
-        self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
-        self._observed_points2d: Optional[xp.ndarray] = None
-        self._points2d_visibility: Optional[xp.ndarray] = None
 
     def __repr__(self) -> str:
         rig_size = len(self.rig)
@@ -458,8 +459,8 @@ class MultiviewCalibrationTool:
 
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
-                self._observed_points2d = self._ba_points2d
-                self._points2d_visibility = self._ba_visibility
+                self._final_points2d = self._ba_points2d
+                self._final_visibility = self._ba_visibility
 
                 self._is_refined = True
 
@@ -757,11 +758,11 @@ class MultiviewCalibrationTool:
         if not self._is_refined:
             return None
 
-        C, P, N, _ = self._observed_points2d.shape # refined data is (C, P, N, 2)
+        C, P, N, _ = self._final_points2d.shape # refined data is (C, P, N, 2)
 
         # flatten to a single cloud of observations per camera (C, P*N, 2)
-        flat_points = self._observed_points2d.reshape(C, P * N, 2)
-        flat_vis = self._points2d_visibility.reshape(C, P * N)
+        flat_points = self._final_points2d.reshape(C, P * N, 2)
+        flat_vis = self._final_visibility.reshape(C, P * N)
 
         self._volume_of_trust = self.rig.scene_bounds(
             points2d=flat_points,
@@ -775,6 +776,26 @@ class MultiviewCalibrationTool:
 
         return self._volume_of_trust
 
+    def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
+        """
+        Reprojects the calibration board points onto a specific camera view
+        based on the current consensus object pose.
+
+        Args:
+            cam_id: The index or name of the camera to project into.
+        """
+
+        # If we haven't found the object recently, we can't draw it
+        if self._current_object_pose is None:
+            return None
+
+        points_in_world = transform_points(self._object_points, self._current_object_pose)
+
+        # Project world -> image
+        proj_points, valid_mask = self.rig[cam_id].project(points_in_world)
+        proj_points[~valid_mask] = np.nan
+        return proj_points
+
     def clear_samples(self):
         for m in self.coverage_monitors:
             m.reset()
@@ -783,7 +804,25 @@ class MultiviewCalibrationTool:
 
     @property
     def sample_count(self) -> int:
+        """Number of multiview frames accepted for Bundle Adjustment."""
         return len(self._samples_stack)
+
+    @property
+    def buffered_count(self) -> int:
+        """Total number of frames currently buffered waiting for synchronization."""
+        return sum(len(buf) for buf in self._detection_buffer)
+
+    @property
+    def current_coverage(self) -> List[float]:
+        """List of coverage percentages (0 - 100) for each camera."""
+        return [m.coverage_percentage for m in self.coverage_monitors]
+
+    @property
+    def coverage_grids(self) -> List[np.ndarray]:
+        """List of raw accumulation grids for visualisation for each camera."""
+        return [m.grid for m in self.coverage_monitors]
+
+    ## TODO: Decide whether these are needed or not
 
     @property
     def current_object_pose(self) -> Optional[xp.ndarray]:
@@ -815,9 +854,5 @@ class MultiviewCalibrationTool:
         return self._is_refined
 
     @property
-    def current_coverage(self) -> List[float]:
-        return [m.coverage_percentage for m in self.coverage_monitors]
-
-    @property
     def observed_points(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
-        return self._observed_points2d, self._points2d_visibility
+        return self._final_points2d, self._final_visibility

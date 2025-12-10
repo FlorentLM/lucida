@@ -13,6 +13,12 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class Detection:
+    image_points: np.ndarray
+    valid: bool = True
+
+
+@dataclass
 class CalibrateCameraResult:
     """A container for the results of an intrinsic camera calibration."""
 
@@ -467,9 +473,3 @@ class CoverageMonitor:
     def reset(self):
         if self._grid_counts is not None:
             self._grid_counts.fill(0)
-
-
-@dataclass
-class Detection:
-    image_points: np.ndarray
-    valid: bool = True

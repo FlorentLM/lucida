@@ -134,33 +134,6 @@ class MonocularCalibrationTool:
         # Simple heuristic: if fx > 1.0 it is probably initialised
         return self.camera.fx > 1.0
 
-    @property
-    def pose_valid(self) -> bool:
-        return self._pose_valid
-
-    @property
-    def current_coverage(self) -> float:
-        return self.coverage_monitor.coverage_percentage
-
-    @property
-    def sample_count(self) -> int:
-        return len(self._image_points_stack)
-
-    @property
-    def pose_rmse(self) -> float:
-        """RMSE for the pose estimation in the current frame."""
-        if not self._pose_valid:
-            return np.nan
-        return self.camera.extrinsics.rms or np.nan
-
-    @property
-    def intrinsics_rmse_per_view(self) -> np.ndarray:
-        """RMSE per view from the last intrinsics optimisation."""
-        val = self.camera.intrinsics.stats.get('rms_per_view')
-        if val is None:
-            return np.atleast_1d([np.inf])
-        return np.atleast_1d(val)
-
     def register_detection(
             self,
             points2d: np.ndarray,
@@ -301,23 +274,64 @@ class MonocularCalibrationTool:
             self._pose_valid = False
             return False
 
-    def reproject(self) -> Optional[ArrayLike]:
+    def clear_intrinsics(self):
+        """Resets intrinsics to the initial state (e.g. estimated from specs)."""
+        self.camera.intrinsics = self._initial_intrinsics.copy()
+
+    def reproject(self, *args, **kwargs) -> Optional[xp.ndarray]:
         """
-        Reprojects the calibration board points onto the current frame
-        using the current CameraModel state.
+        Reprojects the calibration board points onto the current frame.
         """
 
         if not self._has_initial_guess or not self._pose_valid:
             return None
 
+        # CameraModel.project takes world points
+        # In monocular pose estimation we treat the Board frame as the world frame, so we just pass the object points
         proj_points, valid_mask = self.camera.project(self._points3d)
-        return proj_points  # TODO: Maybe apply mask to nan-ify points?
-
-    def clear_intrinsics(self):
-        """Resets intrinsics to the initial state (e.g. estimated from specs)."""
-        self.camera.intrinsics = self._initial_intrinsics.copy()
+        proj_points[~valid_mask] = np.nan
+        return proj_points
 
     def clear_samples(self):
         self.coverage_monitor.reset()
         self._image_points_stack.clear()
         self._points_ids_stack.clear()
+
+    @property
+    def sample_count(self) -> int:
+        """Number of frames accepted for calibration."""
+        return len(self._image_points_stack)
+
+    @property
+    def current_coverage(self) -> float:
+        """Percentage of the view covered by calibration samples (0 - 100)."""
+        return self.coverage_monitor.coverage_percentage
+
+    @property
+    def coverage_grid(self) -> np.ndarray:
+        """
+        The raw accumulation grid for visualisation.
+        Returns: (height, width) integer array
+        """
+        return self.coverage_monitor.grid
+
+    ## TODO: Decide whether these are needed
+
+    @property
+    def pose_valid(self) -> bool:
+        return self._pose_valid
+
+    @property
+    def pose_rmse(self) -> float:
+        """RMSE for the pose estimation in the current frame."""
+        if not self._pose_valid:
+            return np.nan
+        return self.camera.extrinsics.rms or np.nan
+
+    @property
+    def intrinsics_rmse_per_view(self) -> np.ndarray:
+        """RMSE per view from the last intrinsics optimisation."""
+        val = self.camera.intrinsics.stats.get('rms_per_view')
+        if val is None:
+            return np.atleast_1d([np.inf])
+        return np.atleast_1d(val)
