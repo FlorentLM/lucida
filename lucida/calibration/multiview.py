@@ -649,8 +649,8 @@ class MultiviewCalibrationTool:
             # Stage 1: Lock intrinsics to force geometry
             BundleAdjustmentConfig(
                 distortion_model='none',
-                # fix_intrinsics=False,
-                fix_intrinsics=True,  # Locked to datasheet/initial guess
+                fix_intrinsics=False,
+                # fix_intrinsics=True,  # Locked to datasheet/initial guess
                 fix_extrinsics=False,
                 fix_object_points=True,
                 fix_object_poses=False,
@@ -658,17 +658,17 @@ class MultiviewCalibrationTool:
                 shared_intrinsics=True,
                 radial_penalty=0.0,
 
-                # sigma_f=10.0,  # Allow 10px deviation from datasheet
-                # sigma_c=0.2,  # Lock principal point to center
-                # sigma_d=1.0,  # Unused (distortion 'none')
-                # sigma_r=10.0,  # Loose extrinsics (finding the pose)
-                # sigma_t=1000.0,  # Loose translation
+                sigma_f=10.0,  # Allow 10px deviation from datasheet
+                sigma_c=0.2,  # Lock principal point to center
+                sigma_d=1.0,  # Unused (distortion 'none')
+                sigma_r=10.0,  # Loose extrinsics (finding the pose)
+                sigma_t=1000.0,  # Loose translation
 
-                sigma_f=0.1,
-                sigma_c=0.2,
-                sigma_d=1.0,
-                sigma_r=10.0,   # Loose rotation to find consensus
-                sigma_t=1000.0  # Loose translation to find consensus
+                # sigma_f=0.1,
+                # sigma_c=0.2,
+                # sigma_d=1.0,
+                # sigma_r=10.0,   # Loose rotation to find consensus
+                # sigma_t=1000.0  # Loose translation to find consensus
             ),
             # Stage 2: Learn distortion, relax F slightly
             BundleAdjustmentConfig(
@@ -681,17 +681,17 @@ class MultiviewCalibrationTool:
                 shared_intrinsics=False,
                 radial_penalty=2.0,
 
-                # sigma_f=1.0,  # Keep close to global average from Stage 1
-                # sigma_c=1.0,  # Allow slight PP shift per camera
-                # sigma_d=0.1,  # Allow small distortion (prevent overfitting)
-                # sigma_r=1.0,  # Allow extrinsics to adjust
-                # sigma_t=50.0,
+                sigma_f=1.0,  # Keep close to global average from Stage 1
+                sigma_c=1.0,  # Allow slight PP shift per camera
+                sigma_d=0.1,  # Allow small distortion (prevent overfitting)
+                sigma_r=1.0,  # Allow extrinsics to adjust
+                sigma_t=50.0,
 
-                sigma_f=0.5,  # Dont let f drift too far from the Stage 1 geometric lock
-                sigma_c=1.0,
-                sigma_d=0.05,
-                sigma_r=0.1,  # Extrinsics should be mostly good now
-                sigma_t=10.0
+                # sigma_f=0.5,  # Dont let f drift too far from the Stage 1 geometric lock
+                # sigma_c=1.0,
+                # sigma_d=0.05,
+                # sigma_r=0.1,  # Extrinsics should be mostly good now
+                # sigma_t=10.0
             ),
             # Stage 3: Final polish
             BundleAdjustmentConfig(
@@ -704,17 +704,17 @@ class MultiviewCalibrationTool:
                 shared_intrinsics=False,
                 radial_penalty=4.0,
 
-                # sigma_f=1.0,
-                # sigma_c=1.0,
-                # sigma_d=0.05,  # Tighten distortion further
-                # sigma_r=0.05,  # Approx 2.8 degrees
-                # sigma_t=10.0,
+                sigma_f=1.0,
+                sigma_c=1.0,
+                sigma_d=0.05,  # Tighten distortion further
+                sigma_r=0.05,  # Approx 2.8 degrees
+                sigma_t=10.0,
 
-                sigma_f=0.5,  # Keep tight
-                sigma_c=0.5,
-                sigma_d=0.05,
-                sigma_r=0.01,
-                sigma_t=1.0,
+                # sigma_f=0.5,  # Keep tight
+                # sigma_c=0.5,
+                # sigma_d=0.05,
+                # sigma_r=0.01,
+                # sigma_t=1.0,
             )
         ]
 
