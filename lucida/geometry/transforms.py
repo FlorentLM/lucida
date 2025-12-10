@@ -1,4 +1,5 @@
 from typing import Tuple
+from .rotations import rotation_matrix, matrix_from_axis_angle, flip_rotation_180, rotation_vector
 from .backend import xp, jit
 from .ops import homogenize
 

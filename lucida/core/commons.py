@@ -452,7 +452,7 @@ class IOMixin(ABC):
         return data
 
 
-# Matrices that convert *from* mokap (= OpenCV standard) *to* CoordinateSystems target
+# Matrices that convert *from* lucida (= OpenCV standard) *to* CoordinateSystems target
 
 coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
 

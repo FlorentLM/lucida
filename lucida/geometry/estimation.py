@@ -1,6 +1,7 @@
 from functools import partial
 from typing import Tuple, Optional, Dict
 from .backend import jit, xp, lax, USE_JAX, vmap
+from .ops import homogenize
 from .metrics import quaternion_distance
 
 

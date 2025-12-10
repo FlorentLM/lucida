@@ -123,7 +123,7 @@ else:
 
         return wrapper
 
-    print(f'Mokap math backend: NumPy')
+    print(f'Lucida math backend: NumPy')
 
 
 def align_batch_dims(target_ndim: int, arr: xp.ndarray, data_dims: int = 1) -> xp.ndarray:
