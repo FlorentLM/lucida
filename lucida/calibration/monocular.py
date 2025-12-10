@@ -210,7 +210,6 @@ class MonocularCalibrationTool:
         should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
 
         if should_add:
-
             # Handle rolling buffer drop-out
             if len(self._points2d_stack) == self._max_samples:
                 # we're about to drop the oldest sample

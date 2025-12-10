@@ -176,7 +176,13 @@ class MultiviewCalibrationTool:
         det = self.detectors[cam_idx]
         cam = self.rig[cam_idx]
 
-        points2d, ids = det.detect(frame, K=cam.K, D=cam.D)
+        points2d, ids = det.detect(
+            frame=frame,
+            K=cam.K,
+            D=cam.D,
+            # refine_markers=True,
+            # refine_points=True
+        )
 
         if points2d is None:
             return False
