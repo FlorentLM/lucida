@@ -1,7 +1,7 @@
 import argparse
 import sys
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional
+from typing import List, Tuple, Dict, Optional, Union
 import cv2
 import numpy as np
 
@@ -71,7 +71,7 @@ def print_report(errors: Dict[str, float], title: str = "Report"):
     print("────────────────────────────────")
 
 
-def print_intrinsics_details(cameras: List[CameraModel]):
+def print_intrinsics_details(cameras: Union[CameraRig, List[CameraModel]]):
     print("\n─── Intrinsics ───")
     for cam in cameras:
 
@@ -396,7 +396,7 @@ def run_extrinsics(folder: Path,
         pos = cam.extrinsics.position
         print(f"[{cam.name}] Pos: [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}]")
 
-    print_intrinsics_details(cameras)
+    print_intrinsics_details(rig)
 
     if confirm_save(f"Update {PARAMETERS_FILE} with refined parameters?"):
 
