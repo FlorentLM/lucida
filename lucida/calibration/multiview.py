@@ -111,6 +111,7 @@ class MultiviewCalibrationTool:
             self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
 
         self.coverage_monitors = [CoverageMonitor(grid_cells=20) for _ in range(self._nb_cameras)]
+        self._min_new_area = -1.0
 
         self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
         self._translational_thresh = translational_thresh
@@ -159,7 +160,13 @@ class MultiviewCalibrationTool:
         return (f"<{self.__class__.__name__} ({refined}, rig_size={rig_size}, "
                 f"samples={samples}/{self._samples_stack.maxlen})>")
 
-    def process_frame(self, cam_idx: Union[str, int], frame_idx: int, frame: ArrayLike) -> bool:
+    def process_frame(
+            self,
+            cam_idx: Union[str, int],
+            frame_idx: int,
+            frame: ArrayLike,
+            min_area = 0.1 # 10% of a grid cell
+        ) -> bool:
         """
         Detects board in frame and registers detection into the synchronisation buffer.
         """
@@ -173,6 +180,8 @@ class MultiviewCalibrationTool:
 
         if points2d is None:
             return False
+
+        self._min_new_area = min_area
 
         self._register_sample(cam_idx, frame_idx, points2d, ids)
 
@@ -301,9 +310,31 @@ class MultiviewCalibrationTool:
             self._current_object_pose = None
             return
 
-        # Update object state
-        self._current_object_pose = T_o2w
-        self._object_poses_stack.append(T_o2w)
+        # Coverage Filter: Only keep this frame if it adds new info to at least one camera
+        should_add = False
+
+        for i, cam_idx in enumerate(mv_det.cam_indices):
+            # Extract points for this specific camera from the multiview packet
+            mask = mv_det.visibility_mask[i]
+            points = mv_det.points2d[i][mask]
+
+            # Get image size for this camera
+            img_size = self.rig[int(cam_idx)].image_size
+
+            # Check gain
+            predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points, img_size)
+
+            should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
+
+            if should_add:
+                break  # found a camera that benefits, so the whole frame is kept
+
+        self._current_object_pose = T_o2w  # current object pose is updated in all cases
+
+        if not should_add:
+            return
+
+        self._object_poses_stack.append(T_o2w)  # only added to the stack if novel enough
 
         # Update CameraRig extrinsics
         with self.rig.locked():

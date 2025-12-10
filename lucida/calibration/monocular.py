@@ -39,6 +39,7 @@ class MonocularCalibrationTool:
             self.detector = CharucoDetector(self.calibration_board)
 
         self.coverage_monitor = CoverageMonitor(grid_cells=20)
+        self._min_new_area = -1.0
 
         self._min_pts = 6
         self._min_samples = min_samples
@@ -173,7 +174,11 @@ class MonocularCalibrationTool:
             return np.atleast_1d([np.inf])
         return np.atleast_1d(val)
 
-    def process_frame(self, frame: ArrayLike, min_new_area: float = 0.5) -> bool:
+    def process_frame(
+            self,
+            frame: ArrayLike,
+            min_area = 0.1 # 10% of a grid cell
+        ) -> bool:
         """
         Runs the detector on the frame and updates internal state.
         """
@@ -196,11 +201,13 @@ class MonocularCalibrationTool:
         if self._points2d is None:
             return False
 
+        self._min_new_area = min_area
+
         # Check if this frame brings new coverage
         predicted_gain = self.coverage_monitor.predict_gain(self._points2d, (h, w))
 
         # Decide if we keep it
-        should_add = (min_new_area < 0) or (predicted_gain >= min_new_area)
+        should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
 
         if should_add:
 

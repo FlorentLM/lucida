@@ -165,7 +165,7 @@ def run_intrinsics(folder: Path,
             any_refining = False
 
             for i, m in enumerate(tools):
-                m.process_frame(frames[i], min_new_area=0.5)
+                m.process_frame(frames[i], min_area=0.5)
 
                 # State machine
                 if not refining[i]:
@@ -440,7 +440,7 @@ if __name__ == "__main__":
                         help="Min samples (extrinsics only)")
 
     # Debug
-    parser.add_argument("--save_observed", type=bool, action='store_true', help="Save observed points to disk.")
+    parser.add_argument("--save_observed", action='store_true', help="Save observed points to disk.")
 
     args = parser.parse_args()
 
