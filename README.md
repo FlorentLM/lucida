@@ -64,12 +64,12 @@ with open("calibration_target.svg", "w") as f:
 ```
 
 ### 3. Monocular calibration
-Calibrate a single camera using the calibration board.
+Calibrate a single camera using the calibration board. Note that **detection** and **calibration logic** are decoupled.
 
 ```python
 import cv2
 from lucida import CameraModel, Intrinsics, Extrinsics
-from lucida.calibration import MonocularCalibrationTool, CharucoBoard
+from lucida.calibration import MonocularCalibrationTool, CharucoBoard, CharucoDetector
 
 # Setup camera (with a guess), and the board
 cam = CameraModel(
@@ -79,7 +79,8 @@ cam = CameraModel(
 
 board = CharucoBoard(rows=10, cols=7, square_length=25.0)
 
-# Init tool
+# Init detection and solver separately
+detector = CharucoDetector(board)
 tool = MonocularCalibrationTool(cam, board)
 
 # Feed it frames
@@ -87,10 +88,16 @@ tool = MonocularCalibrationTool(cam, board)
 for i in range(50):
     frame = cv2.imread(f"data/calib_img_{i}.jpg")
     
-    # Tool automatically detects and decides if frame is useful
-    added = tool.process_frame(frame)
-    if added:
-        print(f"Frame {i} added. Current coverage: {tool.current_coverage:.1f}%")
+    # Detect (stateless)
+    detection = detector.detect(frame, K=cam.K, D=cam.D)
+    
+    if detection.valid:
+        # Register (stateful)
+        # Returns True only if the frame improved calibration coverage
+        accepted = tool.register_detection(detection.image_points)
+        
+        if accepted:
+            print(f"Frame {i} accepted. Current coverage: {tool.current_coverage:.1f}%")
 
 # Run calibration
 if tool.compute_intrinsics():
@@ -103,19 +110,29 @@ Calibrate relative poses between multiple cameras.
 
 ```python
 from lucida import CameraRig
-from lucida.calibration import MultiviewCalibrationTool
+from lucida.calibration import MultiviewCalibrationTool, CharucoDetector
 
 # Load a rig with rough initial guesses
 rig = CameraRig.load("initial_rig.toml")
+board = CharucoBoard(rows=5, cols=7, square_length=30.0)
 
-# Init tool
+# Init tools
+detector = CharucoDetector(board)
 tool = MultiviewCalibrationTool(rig, board, origin_cam="cam_01")
 
 # Feed synchronized frames
 # (mock example with a frame_dict = { 'cam_01': img1, 'cam_02': img2 ... } )
 for idx, frame_dict in enumerate(synchronized_stream):
     for cam_name, img in frame_dict.items():
-        tool.process_frame(cam_name, idx, img)
+        
+        # Detect (stateless)
+        cam_idx = rig.get_index(cam_name)
+        detection = detector.detect(img, K=rig[cam_idx].K, D=rig[cam_idx].D)
+        
+        if detection.valid:
+            # Buffer for stereo matching
+            # Returns True if PnP solved and frame buffered
+            tool.register_detection(cam_idx, idx, detection.image_points)
 
 # Optimize geometry
 success = tool.refine()
@@ -123,4 +140,48 @@ success = tool.refine()
 if success:
     print("Bundle Adjustment complete.")
     rig.save("optimized_rig.toml")
+```
+
+### 5. Threaded pipeline example
+Since the `Detector` classes are stateless, you can offload image processing to worker threads while keeping the Calibration Tool in the main thread.
+
+```python
+import queue
+import threading
+
+def worker(input_queue, output_queue, detector):
+    """Consumes images, produces detections."""
+    while True:
+        frame_data = input_queue.get()
+        if frame_data is None: break
+        
+        img = frame_data['image']
+        # Heavy image processing happens here, releasing the GIL (well, mostly)
+        det = detector.detect(img)
+        
+        output_queue.put({'det': det, 'orig': frame_data})
+
+######
+
+# Main thread
+detector = CharucoDetector(board)
+tool = MonocularCalibrationTool(cam, board)
+# setup queues, start worker, etc ...
+
+while True:
+    try:
+        result = out_queue.get_nowait()
+        detection = result['det']
+        
+        # Visualisation (always draw, even if rejected by tool)
+        if detection.valid:
+            draw_points(result['orig']['image'], detection.image_points)
+            
+        # Calibration Logic (lightweight)
+        if detection.valid:
+            if tool.register_detection(detection.image_points):
+                print("Added sample!")
+                
+    except queue.Empty:
+        pass
 ```

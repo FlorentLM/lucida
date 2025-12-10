@@ -166,6 +166,20 @@ class MonocularCalibrationTool:
             points2d: np.ndarray,
             min_area=0.1  # 10% of a grid cell
     ) -> bool:
+        """
+       Attempts to add a new detection to the calibration stack.
+
+       Behaviour:
+           1. Validates the points (checks for NaNs).
+           2. Updates internal state for `estimate_pose()` (always updates, even if rejected for calibration).
+           3. Checks coverage monitor to see if this frame adds new info.
+           4. If new info > min_area, adds to the stack.
+
+       Returns:
+           bool: True if the detection was *accepted* into the calibration stack (improved coverage).
+                 False if the detection was rejected (redundant, held still) or invalid.
+       """
+
         self._min_new_area = min_area
 
         valid_mask = ~np.isnan(points2d).any(axis=1)

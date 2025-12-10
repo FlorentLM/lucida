@@ -168,8 +168,22 @@ class MultiviewCalibrationTool:
             min_area=0.1  # 10% of a grid cell
         ) -> bool:
         """
-        Register a detection.
+        Registers a detection for a specific camera and frame.
+
+        Behaviour:
+            1. Solves PnP for this single view to verify geometry.
+            2. If valid, buffers the frame in the synchronization queue.
+            3. Attempts to match this frame with buffered frames from other cameras.
+
+        Returns:
+            bool: True if the detection was valid and successfully *buffered*.
+                  False if the detection failed PnP or had no points.
+
+        Note:
+            Returning True does *not* mean the frame will be used in Bundle Adjustment yet.
+            It only means it is a valid candidate waiting for a stereo match.
         """
+        # TODO: Maybe the register_detection methods (this one and the monocular one) should return more info than a bool
 
         # Filter out points that were not detected
         valid_mask = ~np.isnan(points2d).any(axis=1)

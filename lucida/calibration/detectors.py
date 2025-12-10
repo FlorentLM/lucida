@@ -12,7 +12,10 @@ logger = logging.getLogger(__name__)
 
 
 class ChessboardDetector:
-
+    """
+    Detects standard chessboard corners in images.
+    This class is stateless.
+    """
     def __init__(self, board: 'ChessBoard', downsample_size: int = 480):
         self._board = board
 
@@ -98,7 +101,10 @@ class ChessboardDetector:
 
 
 class CharucoDetector(ChessboardDetector):
-
+    """
+    Detects ChArUco board corners in images.
+    This class is stateless.
+    """
     def __init__(self, board: 'CharucoBoard'):
         super().__init__(board)
         self._board = board
