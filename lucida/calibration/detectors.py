@@ -112,6 +112,10 @@ class CoverageMonitor:
 
         return float(current_weight / total_weight) * 100.0
 
+    @property
+    def grid(self):
+        return self._grid_counts
+
     def _reset_grid(self, image_size):
         h, w = image_size
         self._img_size = image_size
