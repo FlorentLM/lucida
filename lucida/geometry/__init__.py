@@ -34,6 +34,7 @@ from .transforms import (
     compose_transforms,
     translate_pose,
     rotate_pose,
+    rotate_points,
     transform_points,
     transform_vectors,
     flip_transform_180
