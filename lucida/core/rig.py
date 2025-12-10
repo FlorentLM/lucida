@@ -973,7 +973,10 @@ class CameraRig(Versioned, IOMixin):
             weights: Optional[ArrayLike] = None,
             error_threshold: float = 2.0,
             frustum_overlap_threshold: float = 0.75,
-            frustum_depth_range: Optional[Tuple[float, float]] = None
+            frustum_depth_range: Optional[Tuple[float, float]] = None,
+            method: str = 'iqr',  # 'iqr' or 'percentile'
+            percentile: float = 1.0,
+            iqr_factor: float = 1.5
     ) -> Dict[str, Tuple[float, float]]:
         """
         Estimates the bounding box of the working volume.
@@ -990,8 +993,11 @@ class CameraRig(Versioned, IOMixin):
             weights: Optional weights for triangulation
             error_threshold: Max error for triangulation filtering (in pixels)
             frustum_overlap_threshold: (0.0 to 1.0). When using frustum intersection, a point must be
-                                       seen by this fraction of cameras to be included.
-            frustum_depth_range: (min, max) depth. If None, estimated automatically from camera convergence.
+                                       seen by this fraction of cameras to be included
+            frustum_depth_range: (min, max) depth. If None, estimated automatically from camera convergence
+            method: Which method to use, IQR or percentile
+            percentile: Percentile to clip outliers when computing bounds, defaults to 1.0 (only used when method = 'percentile')
+            iqr_factor: Multiplier for IQR, defaults to 1.5 (only used when method = 'iqr')
 
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
@@ -1015,7 +1021,9 @@ class CameraRig(Versioned, IOMixin):
                 points3d=points3d,
                 errors=errors_dict['mre_per_point'],
                 error_threshold=error_threshold,
-                method='iqr'
+                method=method,
+                percentile=percentile,
+                iqr_factor=iqr_factor
             )
 
         # Frustum intersection mode

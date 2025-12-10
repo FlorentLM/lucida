@@ -449,8 +449,8 @@ def compute_bounds(
         errors: Error values (C, P, N)
         error_threshold: Max mean error
         method: Which method to use, IQR or percentile
-        percentile: Percentile to clip outliers when computing bounds
-        iqr_factor: Multiplier for IQR (default 1.5)
+        percentile: Percentile to clip outliers when computing bounds, defaults to 1.0 (only used when method = 'percentile')
+        iqr_factor: Multiplier for IQR, defaults to 1.5 (only used when method = 'iqr')
 
     Returns:
         Dict with 'x', 'y', 'z' bounds
@@ -475,17 +475,18 @@ def compute_bounds(
     # Filter points
     # Ensure proper broadcasting if points3d has temporal dim but mask does not
     pts_clean = xp.where(reliable_mask[..., None], points3d, xp.nan)
+    axes = tuple(range(pts_clean.ndim - 1)) # all axes except last, so either a cloud of N points or P, N points
 
     # Compute bounds
     if method.lower() == 'percentile':
         q_low, q_high = percentile, 100.0 - percentile
-        bounds = xp.nanpercentile(pts_clean, xp.array([q_low, q_high]), axis=(0, 1))
+        bounds = xp.nanpercentile(pts_clean, xp.array([q_low, q_high]), axis=axes)
         # Result is (2, 3) -> [min_x, min_y, min_z], [max_x, max_y, max_z]
         mins, maxs = bounds[0], bounds[1]
 
     elif method.lower() == 'iqr':
         # Compute 25/75 quartiles
-        qs = xp.nanpercentile(pts_clean, xp.array([25.0, 75.0]), axis=(0, 1))  # (2, 3)
+        qs = xp.nanpercentile(pts_clean, xp.array([25.0, 75.0]), axis=axes)
         q25, q75 = qs[0], qs[1]
         iqr = q75 - q25
 
@@ -494,13 +495,12 @@ def compute_bounds(
 
     else:
         # Fallback to simple min/max
-        mins = xp.nanmin(pts_clean, axis=(0, 1))
-        maxs = xp.nanmax(pts_clean, axis=(0, 1))
+        mins = xp.nanmin(pts_clean, axis=axes)
+        maxs = xp.nanmax(pts_clean, axis=axes)
 
     # Gate output
     def get_dim(idx):
-        return (xp.where(is_valid, mins[idx], xp.nan),
-                xp.where(is_valid, maxs[idx], xp.nan))
+        return float(xp.where(is_valid, mins[idx], xp.nan)), float(xp.where(is_valid, maxs[idx], xp.nan))
 
     return {
         'x': get_dim(0),

@@ -1,7 +1,7 @@
 import logging
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Optional, List, Union
+from typing import Dict, Optional, List, Union, Tuple
 import gc
 import numpy as np
 
@@ -149,8 +149,8 @@ class MultiviewCalibrationTool:
 
         # Store refined data for post-calibration diagnostics
         self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
-        self._refined_points2d: Optional[xp.ndarray] = None
-        self._refined_visibility: Optional[xp.ndarray] = None
+        self._observed_points2d: Optional[xp.ndarray] = None
+        self._points2d_visibility: Optional[xp.ndarray] = None
 
     def __repr__(self) -> str:
         rig_size = len(self.rig)
@@ -424,12 +424,12 @@ class MultiviewCalibrationTool:
 
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
-                self._refined_points2d = self._ba_points2d
-                self._refined_visibility = self._ba_visibility
+                self._observed_points2d = self._ba_points2d
+                self._points2d_visibility = self._ba_visibility
 
                 self._is_refined = True
 
-                # self._compute_vot()
+                self._compute_vot()
 
                 self.clear_samples()
 
@@ -718,22 +718,23 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def _compute_vot(self, threshold: float = 1.5):
+    def _compute_vot(self, threshold: float = 1.5, iqr_factor: float = 1.5):
 
         if not self._is_refined:
             return None
 
-        C, P, N, _ = self._refined_points2d.shape # refined data is (C, P, N, 2)
+        C, P, N, _ = self._observed_points2d.shape # refined data is (C, P, N, 2)
 
         # flatten to a single cloud of observations per camera (C, P*N, 2)
-        flat_points = self._refined_points2d.reshape(C, P * N, 2)
-        flat_vis = self._refined_visibility.reshape(C, P * N)
+        flat_points = self._observed_points2d.reshape(C, P * N, 2)
+        flat_vis = self._points2d_visibility.reshape(C, P * N)
 
         self._volume_of_trust = self.rig.scene_bounds(
             points2d=flat_points,
             weights=flat_vis,
-            error_threshold=threshold
-        )   # TODO: allow setting iqr extent
+            error_threshold=threshold,
+            iqr_factor=iqr_factor
+        )
 
         self.rig.metadata['volume_of_trust'] = self._volume_of_trust
         self.rig.metadata['volume_err_thresh'] = threshold
@@ -782,3 +783,7 @@ class MultiviewCalibrationTool:
     @property
     def current_coverage(self) -> List[float]:
         return [m.coverage_percentage for m in self.coverage_monitors]
+
+    @property
+    def observed_points(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
+        return self._observed_points2d, self._points2d_visibility

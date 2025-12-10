@@ -34,18 +34,13 @@ if __name__ == "__main__":
     rig = CameraRig.load(param_file)
     print(f"Loaded rig with {len(rig)} cameras: {[c.name for c in rig]}")
 
-    volume = None
-    if vol_path.exists():
-        volume = rtoml.load(vol_path)
-        print("Loaded Volume of Trust.")
+    volume = rig.metadata.get('volume_of_trust', None)
 
     # Check for debug point data
-    pts_path = folder_path / 'points2d_stacked.npz'
-    vis_path = folder_path / 'visibility_masks_stacked.npz'
-    has_points = pts_path.exists() and vis_path.exists()
+    pts_path = folder_path / 'ba_points.npz'
 
-    if not has_points:
-        print("No debug points found (points2d_stacked.npz). Plotting cameras only.")
+    if not pts_path.is_file():
+        print("No debug points found (ba_points.npz). Plotting cameras only.")
         visualise_calibration_scene(
             rig=rig,
             trust_volume=volume,
@@ -59,8 +54,9 @@ if __name__ == "__main__":
     print("Debug points found. Calculating scene...")
 
     # Load arrays: (C, Frames, N, 2)
-    points2d_stacked = np.load(pts_path)['arr_0']
-    visibility_masks_stacked = np.load(vis_path)['arr_0']
+    loaded = np.load(pts_path)
+    points2d_stacked = loaded['ba_points2d']
+    visibility_masks_stacked = loaded['ba_points2d_visibility']
 
     # Select frame
     frame_idx = FRAME

@@ -251,7 +251,8 @@ def run_extrinsics(folder: Path,
                    step: int = 1,
                    origin_cam: str = "",
                    min_coverage: float = 60.0,
-                   min_samples: int = 100) -> bool:
+                   min_samples: int = 100,
+                   save_debug_points: bool = False) -> bool:
 
     print(f"[EXTRINSICS] Starting calibration in: {folder}")
     video_paths, cam_names, work_dir = get_video_files(folder)
@@ -260,62 +261,58 @@ def run_extrinsics(folder: Path,
     param_path = work_dir / PARAMETERS_FILE
 
     # Legacy check
-    if param_path.exists():
+    if param_path.is_file():
         convert_legacy_calibration(param_path, backup=True) # does nothing if already correct formar
 
     source_rig: Optional[CameraRig] = None
-    if param_path.exists():
+    if param_path.is_file():
         try:
             source_rig = CameraRig.load(param_path)
             print(f"[Loader] Loaded {param_path.name}")
         except Exception as e:
             print(f"[Loader] Error loading {param_path.name}: {e}")
 
-    cameras = []
-
     # Check if we have prior extrinsics to refine
     has_priors = False
     # TODO: Use this
 
-    for name in cam_names:
+    # Check rig
+    if source_rig is not None:
+        if len(source_rig) != len(video_paths):
+            print(
+                f"[Error] Number of cameras in loaded rig ({len(source_rig)}) does not match videos ({len(video_paths)})")
+            return False
 
-        # A. Check for individual override file
-        override_path = work_dir / f"{name}.toml"
-        if override_path.exists():
-            try:
-                cam = CameraModel.load(override_path)
-                print(f"[Loader] {name}: Loaded override from file")
-                cameras.append(cam)
-                # If we load a full camera model, it might have extrinsics
-                if not np.allclose(cam.T, np.eye(4)):
-                    has_priors = True
-                continue
-            except Exception:
-                pass
+        rig = source_rig
 
-        # Check rig
-        if source_rig is not None:
-            try:
-                cam = source_rig[name].copy()
-                cam.name = name # Keep same name! TODO: Maybe the copy() method should preserve the camera name?
-                print(f"[Loader] {name}: Loaded from parameters file")
-                cameras.append(cam)
-                if not np.allclose(cam.T, np.eye(4)):
-                    has_priors = True
-                continue
-            except KeyError:
-                print(f"[Loader] Warning: Camera '{name}' not found in parameters file.")
+        for cam in rig:
+            if not np.allclose(cam.T, np.eye(4)):
+                has_priors = True
+    else:
+        cameras = []
 
-        # Default
-        print(f"[Loader] {name}: Using defaults")
-        cameras.append(CameraModel(intrinsics=DEFAULT_INTRINSICS.copy(), extrinsics=Extrinsics(), name=name))
+        for name in cam_names:
+            # Check for individual override file
+            override_path = work_dir / f"{name}.toml"
+            if override_path.exists():
+                try:
+                    cam = CameraModel.load(override_path)
+                    print(f"[Loader] {name}: Loaded override from file")
+                    cameras.append(cam)
+                    # If we load a full camera model, it might have extrinsics
+                    if not np.allclose(cam.T, np.eye(4)):
+                        has_priors = True
+                    continue
+                except Exception:
+                    pass
+            else:
+                # Default
+                print(f"[Loader] {name}: Using defaults")
+                cameras.append(CameraModel(intrinsics=DEFAULT_INTRINSICS.copy(), extrinsics=Extrinsics(), name=name))
 
-    if len(cameras) != len(video_paths):
-        print(f"[Error] Number of cameras ({len(cameras)}) does not match videos ({len(video_paths)})")
-        return False
+        rig = CameraRig(cameras)
 
     # Setup tools
-    rig = CameraRig(cameras)
     rig.distortion_model = DEFAULT_DIST_MODEL
 
     # Determine origin
@@ -407,6 +404,11 @@ def run_extrinsics(folder: Path,
         rig.save(save_path)
         print(f"Saved parameters to {save_path}")
 
+        if save_debug_points:
+            points_save_path = work_dir / 'ba_points.npz'
+            ba_points2d, ba_points2d_visibility = mv_tool.observed_points
+            np.savez(points_save_path, ba_points2d=ba_points2d, ba_points2d_visibility=ba_points2d_visibility)
+
         return True
 
     return False
@@ -437,6 +439,9 @@ if __name__ == "__main__":
     parser.add_argument("--samples_extrinsics", type=int, required=False, default=None,
                         help="Min samples (extrinsics only)")
 
+    # Debug
+    parser.add_argument("--save_observed", type=bool, action='store_true', help="Save observed points to disk.")
+
     args = parser.parse_args()
 
     target_folder = Path(args.folder)
@@ -461,5 +466,6 @@ if __name__ == "__main__":
             step=args.step,
             origin_cam=args.origin,
             min_coverage=args.coverage_extrinsics if args.coverage_extrinsics else args.coverage,
-            min_samples=args.samples_extrinsics if args.samples_extrinsics else args.samples
+            min_samples=args.samples_extrinsics if args.samples_extrinsics else args.samples,
+            save_debug_points=args.save_observed
         )
