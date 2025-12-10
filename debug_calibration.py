@@ -83,7 +83,7 @@ if __name__ == "__main__":
         weights=vis_mask_frame
     )
 
-    error_dict = reprojection_errors(
+    error_dict = rig.reprojection_errors(
         points2d=points2d_frame,
         points3d=points3d,
         visibility_mask=vis_mask_frame,
