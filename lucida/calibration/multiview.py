@@ -105,10 +105,12 @@ class MultiviewCalibrationTool:
 
         self.calibration_board = calibration_board
 
-        if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
+        if type(self.calibration_board) == CharucoBoard:
+            self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
+        elif type(self.calibration_board) == ChessBoard:
             self.detectors = [ChessboardDetector(calibration_board) for _ in range(self._nb_cameras)]
         else:
-            self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
+            raise AttributeError('Unknown board type!')
 
         self.coverage_monitors = [CoverageMonitor(grid_cells=20, image_size=cam.image_size) for cam in self.rig]
         self._min_new_area = -1.0

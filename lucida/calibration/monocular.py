@@ -32,10 +32,12 @@ class MonocularCalibrationTool:
         self.camera = camera
         self.calibration_board = calibration_board
 
-        if isinstance(calibration_board, ChessBoard) and not isinstance(calibration_board, CharucoBoard):
+        if type(self.calibration_board) == CharucoBoard:
+            self.detector = CharucoDetector(self.calibration_board)
+        elif type(self.calibration_board) == ChessBoard:
             self.detector = ChessboardDetector(self.calibration_board)
         else:
-            self.detector = CharucoDetector(self.calibration_board)
+            raise AttributeError('Unknown board type!')
 
         self.coverage_monitor = CoverageMonitor(grid_cells=20, image_size=self.camera.image_size)
 
@@ -249,7 +251,7 @@ class MonocularCalibrationTool:
             self._pose_valid = False
             return False
 
-        if isinstance(self.calibration_board, CharucoBoard):
+        if type(self.calibration_board) == CharucoBoard:
             if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._current_points_ids):
                 self._pose_valid = False
                 return False

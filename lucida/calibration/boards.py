@@ -166,7 +166,7 @@ class CharucoBoard(ChessBoard):
 
 # TODO: cleanup this function
 def generate_board_svg(
-        board: Union[ChessBoard, CharucoBoard],
+        board: Union['ChessBoard', 'CharucoBoard'],
         multi_size: bool = False,
         sizes_factor: float = 2.0,
         dpi: int = 1200
@@ -176,7 +176,9 @@ def generate_board_svg(
     board_cols = board.cols
     sq_l_w = board.square_length
 
-    if isinstance(board, CharucoBoard):
+    is_charuco = type(board) == CharucoBoard
+
+    if is_charuco:
         marker_bits = board.markers_size
         marker_length_mm = board.marker_length
         markers_dictionary = board.aruco_dict
@@ -311,7 +313,7 @@ def generate_board_svg(
                        f' width="{sq_l_bits}" height="{sq_l_bits}" fill="#000000"/>')
         svg_lines.append('      </g>')
 
-        if isinstance(board, CharucoBoard):
+        if is_charuco:
             # Aruco markers group
             svg_lines.append('      <g id="aruco_markers">')
             cc, rr = np.where(~chessboard_arr)
@@ -335,7 +337,7 @@ def generate_board_svg(
         bsize_text = f'{board_scale * sq_l_w * board_rows:.1f} x {board_scale * sq_l_w * board_cols:.1f} mm'
         sqsize_text = f'(squares: {board_scale * sq_l_w:.3f} mm)'
 
-        if isinstance(board, CharucoBoard):
+        if is_charuco:
             msize_text = f'(markers: {board_scale * marker_length_mm:.3f} mm)'
 
         svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 4}"'
@@ -343,7 +345,7 @@ def generate_board_svg(
         svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 5}"'
                    f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{sqsize_text}</text>')
 
-        if isinstance(board, CharucoBoard):
+        if is_charuco:
             svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 6}"'
                        f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{msize_text}</text>')
         svg_lines.append('  </g>')

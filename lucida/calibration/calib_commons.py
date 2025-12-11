@@ -236,7 +236,7 @@ def calibrate_camera(
     # TODO: More DistortionModel support
 
     try:
-        if isinstance(board, CharucoBoard):
+        if type(board) == CharucoBoard:
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.aruco.calibrateCameraCharucoExtended(
                 charucoCorners=image_points_samples,
@@ -248,7 +248,7 @@ def calibrate_camera(
                 flags=calib_flags
             )
 
-        if isinstance(board, ChessBoard):
+        if type(board) == ChessBoard:
             # Regular chessboard needs the points tiled
             object_points_stack = list(repeat(board.object_points, len(image_points_samples)))
 
