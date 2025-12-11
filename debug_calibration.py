@@ -2,11 +2,9 @@ import sys
 from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
-import rtoml
 
 from lucida.core.rig import CameraRig
 from lucida.visualisation import visualise_calibration_scene
-from lucida.geometry import reprojection_errors
 
 
 ##
@@ -20,7 +18,7 @@ FRAME = None
 if __name__ == "__main__":
 
     folder_path = Path().home() / FOLDER
-    param_file = folder_path / 'parameters.toml'
+    param_file = folder_path / 'camera_rig.toml'
     vol_path = folder_path / 'volume.toml'  # TODO: this should be included in the rig's metadata
 
     if not folder_path.is_dir():
@@ -44,16 +42,14 @@ if __name__ == "__main__":
         visualise_calibration_scene(
             rig=rig,
             trust_volume=volume,
-            orientation='upright'
+            orientation='upright',
+            title=f"Calibration Setup: {folder_path.name}"
         )
-        plt.title(f"Calibration Setup: {folder_path.name}")
         plt.show()
         sys.exit(0)
 
     # Process Scene with points
     print("Debug points found. Calculating scene...")
-
-    # Load arrays: (C, Frames, N, 2)
     loaded = np.load(pts_path)
     points2d_stacked = loaded['ba_points2d']
     visibility_masks_stacked = loaded['ba_points2d_visibility']
@@ -70,8 +66,6 @@ if __name__ == "__main__":
     # Slice data for specific frame: (C, N, 2)
     points2d_frame = points2d_stacked[:, frame_idx, :, :]
     vis_mask_frame = visibility_masks_stacked[:, frame_idx, :]
-
-    # Clean up plot data (replace invisible with NaN)
     points2d_frame[~vis_mask_frame] = np.nan
 
     points3d = rig.triangulate(
@@ -85,9 +79,7 @@ if __name__ == "__main__":
         visibility_mask=vis_mask_frame,
         per_point=True
     )
-
-    # Extract stats
-    per_point_dists = error_dict['mre_per_point']  # (C, N)
+    per_point_dists = error_dict['mre_per_point']
 
     # Print stats
     print(f"\nReprojection errors (Frame {frame_idx})")
@@ -119,8 +111,7 @@ if __name__ == "__main__":
         point_errors=per_point_dists,
         worst_point_idx=worst_idx,
         frustum_scale=0.5,
-        orientation='upright'
+        orientation='upright',
+        title=f"Calibration Scene (Frame {frame_idx})"
     )
-
-    plt.suptitle(f"Calibration Scene (Frame {frame_idx})")
     plt.show()

@@ -28,8 +28,12 @@ def init_3d_plot(ax: Optional[Axes3D] = None, figsize: Tuple[int, int] = (12, 12
     return ax
 
 
-def _set_axes_equal(ax):
-    """Sets 3D plot axes to equal scale."""
+def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
+
+    ax.set_xlabel('X')
+    ax.set_ylabel('Y')
+    ax.set_zlabel('Z')
+    
     limits = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
     origin = np.mean(limits, axis=1)
     radius = 0.5 * np.max(np.abs(limits[:, 1] - limits[:, 0]))
@@ -37,33 +41,56 @@ def _set_axes_equal(ax):
     ax.set_ylim3d([origin[1] - radius, origin[1] + radius])
     ax.set_zlim3d([origin[2] - radius, origin[2] + radius])
 
+    ax.grid(False)
+
+    legend = ax.get_legend()
+    if legend:
+        ax.legend(loc='upper right', fontsize='small')
+    if title:
+        plt.title(title)
+
+    plt.tight_layout()
+    
+    return ax
+
 
 # Tiny geometry helper
 
-def calculate_depths(T_c2w: ArrayLike, focal_point: np.ndarray, scale: float = 0.5) -> np.ndarray:
+def calculate_depths(T_c2w: ArrayLike, scale: float = 0.5) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Calculates the depth for each camera frustum relative to the focal point.
+    Calculates the focal point, and the depth for each camera frustum relative to the focal point.
+    (intersects rays to find scene center in world space)
     """
-    centers = xp.asarray(T_c2w)[:, :3, 3]
-    # (C, 3) - (3,) -> (C, 3)
-    diffs = centers - xp.asarray(focal_point)
+
+    T_c2w = xp.asarray(T_c2w)
+    centers = T_c2w[:, :3, 3]
+    axes = T_c2w[:, :3, 2]
+
+    focal_point = intersect_rays(centers, axes)
+
+    diffs = centers - focal_point
     dists = xp.linalg.norm(diffs, axis=1)
 
     depths = dists * scale
     depths = xp.where(depths < 1e-3, 1.0, depths)
-    return np.asarray(depths)
+
+    return np.asarray(focal_point), np.asarray(depths)
 
 
 # Plotting functions
 
 def draw_trust_volume(
         trust_volume: Dict[str, Any],
-        ax: Axes3D,
         center_point: Optional[np.ndarray] = None,
         view_transform: Optional[np.ndarray] = None,
         color: str = '#96d895',
-        alpha: float = 0.05
+        alpha: float = 0.05,
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None
 ) -> Axes3D:
+
+    ax = init_3d_plot(ax)
+        
     if not trust_volume:
         return ax
 
@@ -97,25 +124,35 @@ def draw_trust_volume(
     center = np.mean(corners_viz, axis=0)
     ax.scatter(*center, color=color, marker='+', s=50, alpha=0.5)
 
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
 def draw_cameras(
         rig: CameraRig,
-        depths: Union[float, ArrayLike],
-        ax: Axes3D,
+        depth: Optional[ArrayLike] = None,
+        frustum_scale: float = 0.5,
         view_transform: Optional[np.ndarray] = None,
         cameras_names: Optional[Sequence[str]] = None,
         colors: Optional[Sequence[str]] = None,
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
     Draws camera frustums.
     """
-    depths = np.atleast_1d(depths)
+
+    ax = init_3d_plot(ax)
+
     C = len(rig)
 
-    if len(depths) == 1:
-        depths = np.ones(C) * depths
+    if depth is None:
+        _, depth = calculate_depths(rig.T_c2w, scale=frustum_scale)
+    else:
+        depth = np.atleast_1d(depth)
+        if len(depth) == 1:
+            depth = np.ones(C, dtype=np.float32) * depth
 
     if colors is None:
         colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
@@ -130,7 +167,7 @@ def draw_cameras(
         corners_2d = np.array([[0, 0], [w, 0], [w, h], [0, h], [0, 0]], dtype=np.float32)
 
         # Returns (5, 3) in world space
-        frustum_world = cam.unproject(corners_2d, depth=depths[i])
+        frustum_world = cam.unproject(corners_2d, depth=depth[i])
         center_world = cam.center
 
         # Transform world -> mpl viz
@@ -148,23 +185,36 @@ def draw_cameras(
         for p in frustum_viz[:-1]:
             ax.plot(*zip(center_viz, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
 
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
 def draw_observations(
         points2d: ArrayLike,
         rig: CameraRig,
-        depths: ArrayLike,
-        ax: Axes3D,
+        depth: Optional[ArrayLike] = None,
         view_transform: Optional[np.ndarray] = None,
         visibility_mask: Optional[ArrayLike] = None,
-        colors: Optional[Sequence[str]] = None
+        colors: Optional[Sequence[str]] = None,
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
     Draws 2D observations projected onto the 3D frustum planes.
     """
+
+    ax = init_3d_plot(ax)
+
     points2d = np.asarray(points2d)
-    depths = np.asarray(depths)
+    C = len(rig)
+
+    if depth is None:
+        _, depth = calculate_depths(rig.T_c2w, scale=1.0)
+    else:
+        depth = np.atleast_1d(depth)
+        if len(depth) == 1:
+            depth = np.ones(C, dtype=np.float32) * depth
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -183,24 +233,31 @@ def draw_observations(
         valid_2d = points2d[c][mask]
 
         # Unproject to world space
-        pts_world = cam.unproject(valid_2d, depth=depths[c])
+        pts_world = cam.unproject(valid_2d, depth=depth[c])
 
         # Transform world -> mpl viz
         pts_viz = transform_points(pts_world, view_transform)
 
         ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
                    color=col, marker='x', s=10, alpha=0.9, depthshade=False)
+
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
 def draw_points(
         points3d: ArrayLike,
-        ax: Axes3D,
         view_transform: Optional[np.ndarray] = None,
         errors: Optional[ArrayLike] = None,
         default_color: str = 'k',
-        worst_point_idx: Optional[int] = None
+        worst_point_idx: Optional[int] = None,
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None,
 ) -> Axes3D:
+
+    ax = init_3d_plot(ax)
+
     points3d = np.asarray(points3d)
 
     # Transform world -> mpl viz
@@ -222,6 +279,8 @@ def draw_points(
         wx, wy, wz = pts_viz[worst_point_idx]
         ax.scatter(wx, wy, wz, c='red', marker='x', s=25, linewidth=2, zorder=100, label='Worst error')
 
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
@@ -229,20 +288,30 @@ def draw_rays(
         points2d: ArrayLike,
         points3d: ArrayLike,
         rig: CameraRig,
-        depths: ArrayLike,
-        ax: Axes3D,
+        depth: Optional[ArrayLike] = None,
         view_transform: Optional[np.ndarray] = None,
         visibility_mask: Optional[ArrayLike] = None,
         colors: Optional[Sequence[str]] = None,
-        worst_point_idx: Optional[int] = None
+        worst_point_idx: Optional[int] = None,
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
      Draws the camera rays extending to the depth of the 3D point.
     """
+
+    ax = init_3d_plot(ax)
+
     points3d = np.asarray(points3d)
     points2d = np.asarray(points2d)
-    depths = np.asarray(depths)
     C, N = points2d.shape[:2]
+
+    if depth is None:
+        _, depth = calculate_depths(rig.T_c2w, scale=1.0)
+    else:
+        depth = np.atleast_1d(depth)
+        if len(depth) == 1:
+            depth = np.ones(C, dtype=np.float32) * depth
 
     # Transform target 3D points: world -> mpl viz
     pts_3d_viz = transform_points(points3d, view_transform)
@@ -255,7 +324,7 @@ def draw_rays(
 
         # Observation points in world space
         # (the start of the ray on the image plane)
-        pts_obs_world = cam.unproject(points2d[c], depth=depths[c])
+        pts_obs_world = cam.unproject(points2d[c], depth=depth[c])
         cam_center_world = cam.center
 
         # Transform camera geometry from world -> mpl viz
@@ -299,20 +368,26 @@ def draw_rays(
             re = np.array(ray_ends)
             ax.scatter(re[:, 0], re[:, 1], re[:, 2], marker='.', s=100, alpha=0.5, edgecolors='none', facecolors=col)
 
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
 def draw_object(
         object_points: ArrayLike,
         object_pose: ArrayLike,
-        ax: Axes3D,
         view_transform: Optional[np.ndarray] = None,
         color: str = '#0000ff',
-        label: str = 'Ground truth board'
+        label: str = 'Ground truth object',
+        title: Optional[str] = None,
+        ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
     Draws a rigid object (e.g. calibration pattern) based on local points and a pose T_o2w.
     """
+
+    ax = init_3d_plot(ax)
+
     pts_local = np.asarray(object_points)
     T_o2w = np.asarray(object_pose)
 
@@ -349,6 +424,8 @@ def draw_object(
     ax.plot(*zip(origin, axes_viz[2]), color='g', linewidth=2)  # Y
     ax.plot(*zip(origin, axes_viz[3]), color='b', linewidth=2)  # Z
 
+    ax = _finalize_plot(ax, title)
+    
     return ax
 
 
@@ -364,6 +441,7 @@ def visualise_calibration_scene(
         object_pose: Optional[ArrayLike] = None,
         orientation: Optional[str] = None,
         frustum_scale: float = 0.5,
+        title: Optional[str] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -392,46 +470,65 @@ def visualise_calibration_scene(
         T_view[1, 1] = -1
         T_view[2, 2] = -1
 
-    # Compute depths for frustum visualization
-    # (intersect rays to find scene center in world space)
-    centers = rig.T_c2w[:, :3, 3]
-    axes = rig.T_c2w[:, :3, 2]
-    focal_point = np.asarray(intersect_rays(centers, axes))
-
-    depths = calculate_depths(rig.T_c2w, focal_point, scale=frustum_scale)
+    focal_point, depths = calculate_depths(rig.T_c2w, scale=frustum_scale)
 
     # Draw elements (T_view is passed down so they can transform world -> mpl viz at the end)
 
     if trust_volume is not None:
-        draw_trust_volume(trust_volume, ax, center_point=focal_point, view_transform=T_view)
+        draw_trust_volume(
+            trust_volume,
+            center_point=focal_point,
+            view_transform=T_view,
+            ax=ax
+        )
 
     draw_cameras(
-        rig, depths, ax,
-        view_transform=T_view
+        rig,
+        depth=depths,
+        view_transform=T_view,
+        ax=ax
     )
 
     if object_points is not None and object_pose is not None:
-        draw_object(object_points, object_pose, ax,
-                    view_transform=T_view,
-                    color='blue',
-                    label='Calibration board')
+        draw_object(
+            object_points,
+            object_pose,
+            view_transform=T_view,
+            color='blue',
+            label='Calibration board',
+            ax=ax
+        )
 
     if points2d is not None:
-        draw_observations(points2d, rig, depths, ax,
-                          view_transform=T_view,
-                          visibility_mask=visibility_mask)
+        draw_observations(
+            points2d,
+            rig,
+            depth=depths,
+            view_transform=T_view,
+            visibility_mask=visibility_mask,
+            ax=ax
+        )
 
     if points3d is not None:
-        draw_points(points3d, ax,
-                    view_transform=T_view,
-                    errors=point_errors,
-                    worst_point_idx=worst_point_idx)
+        draw_points(
+            points3d,
+            view_transform=T_view,
+            errors=point_errors,
+            worst_point_idx=worst_point_idx,
+            ax=ax
+        )
 
     if points3d is not None and points2d is not None:
-        draw_rays(points2d, points3d, rig, depths, ax,
-                  view_transform=T_view,
-                  visibility_mask=visibility_mask,
-                  worst_point_idx=worst_point_idx)
+        draw_rays(
+            points2d,
+            points3d,
+            rig,
+            depth=depths,
+            view_transform=T_view,
+            visibility_mask=visibility_mask,
+            worst_point_idx=worst_point_idx,
+            ax=ax
+        )
 
     # Overlay stats
     if point_errors is not None:
@@ -450,14 +547,6 @@ def visualise_calibration_scene(
         ax.text2D(0.02, 0.98, stats_text, transform=ax.transAxes, fontsize=9, verticalalignment='top',
                   family='monospace', bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
 
-    ax.set_xlabel('X')
-    ax.set_ylabel('Y')
-    ax.set_zlabel('Z')
-
-    _set_axes_equal(ax)
-
-    ax.grid(False)
-    ax.legend(loc='upper right', fontsize='small')
-    plt.tight_layout()
+    ax = _finalize_plot(ax, title)
 
     return ax
