@@ -81,11 +81,11 @@ def calculate_depths(T_c2w: ArrayLike, scale: float = 0.5) -> Tuple[np.ndarray, 
 
 def draw_trust_volume(
         trust_volume: Dict[str, Any],
-        center_point: Optional[np.ndarray] = None,
-        view_transform: Optional[np.ndarray] = None,
+        center_point: Optional[ArrayLike] = None,
         color: str = '#96d895',
         alpha: float = 0.05,
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
 
@@ -94,9 +94,11 @@ def draw_trust_volume(
     if not trust_volume:
         return ax
 
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+
     if np.isscalar(list(trust_volume.values())[0]):
         # Relative extents: Center around the focal point
-        cx, cy, cz = center_point if center_point is not None else (0, 0, 0)
+        cx, cy, cz = xp.asarray(center_point) if center_point is not None else xp.array([0, 0, 0])
         sx, sy, sz = trust_volume['x'], trust_volume['y'], trust_volume['z']
         min_x, max_x = cx - sx / 2, cx + sx / 2
         min_y, max_y = cy - sy / 2, cy + sy / 2
@@ -133,10 +135,10 @@ def draw_cameras(
         rig: CameraRig,
         depth: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
-        view_transform: Optional[np.ndarray] = None,
         cameras_names: Optional[Sequence[str]] = None,
         colors: Optional[Sequence[str]] = None,
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -153,6 +155,8 @@ def draw_cameras(
         depth = np.atleast_1d(depth)
         if len(depth) == 1:
             depth = np.ones(C, dtype=np.float32) * depth
+
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
     if colors is None:
         colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
@@ -194,10 +198,10 @@ def draw_observations(
         points2d: ArrayLike,
         rig: CameraRig,
         depth: Optional[ArrayLike] = None,
-        view_transform: Optional[np.ndarray] = None,
         visibility_mask: Optional[ArrayLike] = None,
         colors: Optional[Sequence[str]] = None,
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -206,7 +210,9 @@ def draw_observations(
 
     ax = init_3d_plot(ax)
 
-    points2d = np.asarray(points2d)
+    points2d = xp.asarray(points2d)
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+
     C = len(rig)
 
     if depth is None:
@@ -223,11 +229,11 @@ def draw_observations(
         col = colors[c % len(colors)]
 
         # Filter valid points
-        mask = np.isfinite(points2d[c, :, 0])
+        mask = xp.isfinite(points2d[c, :, 0])
         if visibility_mask is not None:
-            mask = mask & visibility_mask[c]
+            mask = mask & visibility_mask.astype(bool)[c]
 
-        if not np.any(mask):
+        if not xp.any(mask):
             continue
 
         valid_2d = points2d[c][mask]
@@ -237,6 +243,7 @@ def draw_observations(
 
         # Transform world -> mpl viz
         pts_viz = transform_points(pts_world, view_transform)
+        pts_viz = np.asarray(pts_viz)
 
         ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
                    color=col, marker='x', s=10, alpha=0.9, depthshade=False)
@@ -248,20 +255,22 @@ def draw_observations(
 
 def draw_points(
         points3d: ArrayLike,
-        view_transform: Optional[np.ndarray] = None,
         errors: Optional[ArrayLike] = None,
         default_color: str = 'k',
         worst_point_idx: Optional[int] = None,
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None,
 ) -> Axes3D:
 
     ax = init_3d_plot(ax)
 
-    points3d = np.asarray(points3d)
+    points3d = xp.asarray(points3d)
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
     # Transform world -> mpl viz
     pts_viz = transform_points(points3d, view_transform)
+    pts_viz = np.asarray(pts_viz)
     xs, ys, zs = pts_viz.T
 
     if errors is not None:
@@ -289,11 +298,11 @@ def draw_rays(
         points3d: ArrayLike,
         rig: CameraRig,
         depth: Optional[ArrayLike] = None,
-        view_transform: Optional[np.ndarray] = None,
         visibility_mask: Optional[ArrayLike] = None,
         colors: Optional[Sequence[str]] = None,
         worst_point_idx: Optional[int] = None,
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -302,8 +311,10 @@ def draw_rays(
 
     ax = init_3d_plot(ax)
 
-    points3d = np.asarray(points3d)
-    points2d = np.asarray(points2d)
+    points2d = xp.asarray(points2d)
+    points3d = xp.asarray(points3d)
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+
     C, N = points2d.shape[:2]
 
     if depth is None:
@@ -315,6 +326,7 @@ def draw_rays(
 
     # Transform target 3D points: world -> mpl viz
     pts_3d_viz = transform_points(points3d, view_transform)
+    pts_3d_viz = np.asarray(pts_3d_viz)
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -329,7 +341,9 @@ def draw_rays(
 
         # Transform camera geometry from world -> mpl viz
         pts_obs_viz = transform_points(pts_obs_world, view_transform)
+        pts_obs_viz = np.asarray(pts_obs_viz)
         cam_center_viz = transform_points(cam_center_world[None, :], view_transform)[0]
+        cam_center_viz = np.asarray(cam_center_viz)
 
         segments = []
         ray_ends = []
@@ -376,10 +390,10 @@ def draw_rays(
 def draw_object(
         object_points: ArrayLike,
         object_pose: ArrayLike,
-        view_transform: Optional[np.ndarray] = None,
         color: str = '#0000ff',
         label: str = 'Ground truth object',
         title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -388,8 +402,9 @@ def draw_object(
 
     ax = init_3d_plot(ax)
 
-    pts_local = np.asarray(object_points)
-    T_o2w = np.asarray(object_pose)
+    pts_local = xp.asarray(object_points)
+    T_o2w = xp.asarray(object_pose)
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
     # Transform points: object local -> world
     pts_local_h = homogenize(pts_local)
@@ -398,17 +413,18 @@ def draw_object(
 
     # Transform world -> mpl visualisation
     pts_viz = transform_points(pts_world, view_transform)
+    pts_viz = np.asarray(pts_viz)
 
     ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
                c=color, s=20, marker='+', label=label, alpha=0.8)
 
     # Draw object gizmo (RGB)
-    axis_len = np.max(np.ptp(pts_local, axis=0)) * 0.2  # 20% of object size
+    axis_len = xp.max(xp.ptp(pts_local, axis=0)) * 0.2  # 20% of object size
     if axis_len < 1e-3:
         axis_len = 0.1
 
     # Origin X, Y, Z in *object local* frame
-    axes_local = np.array([
+    axes_local = xp.array([
         [0, 0, 0],
         [axis_len, 0, 0],
         [0, axis_len, 0],
@@ -418,6 +434,7 @@ def draw_object(
     # Transform axes: object local -> world and then world -> mpl visualisation
     axes_world_h = homogenize(axes_local) @ T_o2w.T[:, :3]
     axes_viz = transform_points(axes_world_h[:, :3], view_transform)
+    axes_viz = np.asarray(axes_viz)
 
     origin = axes_viz[0]
     ax.plot(*zip(origin, axes_viz[1]), color='r', linewidth=2)  # X
@@ -469,6 +486,7 @@ def visualise_calibration_scene(
     if orientation is not None and orientation == 'upright':
         T_view[1, 1] = -1
         T_view[2, 2] = -1
+    T_view = xp.asarray(T_view)
 
     focal_point, depths = calculate_depths(rig.T_c2w, scale=frustum_scale)
 
@@ -493,9 +511,9 @@ def visualise_calibration_scene(
         draw_object(
             object_points,
             object_pose,
-            view_transform=T_view,
             color='blue',
             label='Calibration board',
+            view_transform=T_view,
             ax=ax
         )
 
@@ -504,17 +522,17 @@ def visualise_calibration_scene(
             points2d,
             rig,
             depth=depths,
-            view_transform=T_view,
             visibility_mask=visibility_mask,
+            view_transform=T_view,
             ax=ax
         )
 
     if points3d is not None:
         draw_points(
             points3d,
-            view_transform=T_view,
             errors=point_errors,
             worst_point_idx=worst_point_idx,
+            view_transform=T_view,
             ax=ax
         )
 
@@ -524,9 +542,9 @@ def visualise_calibration_scene(
             points3d,
             rig,
             depth=depths,
-            view_transform=T_view,
             visibility_mask=visibility_mask,
             worst_point_idx=worst_point_idx,
+            view_transform=T_view,
             ax=ax
         )
 
