@@ -1,4 +1,4 @@
-from typing import Optional, Any, Dict, Sequence, Tuple
+from typing import Optional, Any, Dict, Sequence, Tuple, Union
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
@@ -102,7 +102,7 @@ def draw_trust_volume(
 
 def draw_cameras(
         rig: CameraRig,
-        depths: ArrayLike,
+        depths: Union[float, ArrayLike],
         ax: Axes3D,
         view_transform: Optional[np.ndarray] = None,
         cameras_names: Optional[Sequence[str]] = None,
@@ -111,8 +111,11 @@ def draw_cameras(
     """
     Draws camera frustums.
     """
-    depths = np.asarray(depths)
+    depths = np.atleast_1d(depths)
     C = len(rig)
+
+    if len(depths) == 1:
+        depths = np.ones(C) * depths
 
     if colors is None:
         colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
