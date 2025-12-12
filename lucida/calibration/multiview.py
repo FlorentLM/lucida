@@ -267,10 +267,7 @@ class MultiviewCalibrationTool:
             mask = detection.visibility_mask[i]
             points = detection.points2d[i][mask]
 
-            # Get image size from rig
-            img_size = self.rig[int(cam_idx)].image_size
-
-            self.coverage_monitors[cam_idx].update(points, img_size, remove=remove)
+            self.coverage_monitors[cam_idx].update(points, remove=remove)
 
     def _estimate_poses(self, detections: List[SingleviewDetection]):
         """
@@ -324,11 +321,8 @@ class MultiviewCalibrationTool:
             mask = mv_det.visibility_mask[i]
             points = mv_det.points2d[i][mask]
 
-            # Get image size for this camera
-            img_size = self.rig[int(cam_idx)].image_size
-
             # Check gain
-            predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points, img_size)
+            predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points)
 
             should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
 
