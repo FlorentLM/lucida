@@ -5,7 +5,7 @@ from typing import Dict, Optional, List, Union, Tuple
 import gc
 import numpy as np
 
-from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry.backend import xp
 from lucida.core.rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
@@ -643,7 +643,7 @@ class MultiviewCalibrationTool:
         errors_dict = reprojection_errors(
             frame_data.points2d,
             reproj,
-            visibility_mask=frame_data.visibility_mask * mask
+            visibility_mask=frame_data.visibility_mask.astype(bool) & mask.astype(bool)
         )
         frame_rms = errors_dict['rms_euclidean']
 
@@ -794,9 +794,7 @@ class MultiviewCalibrationTool:
         points_in_world = transform_points(self._object_points, self._current_object_pose)
 
         # Project world -> image
-        proj_points, valid_mask = self.rig[cam_id].project(points_in_world)
-        proj_points[~valid_mask] = np.nan
-        return proj_points
+        return self.rig[cam_id].project(points_in_world)
 
     def clear_samples(self):
         for m in self.coverage_monitors:

@@ -104,16 +104,30 @@ def solve_pnp(
     D = np.asarray(D, dtype=np.float32) if D is not None else None
 
     # Shape validation
-    if points3d.ndim != 2 or points3d.shape[1] != 3:
-        raise ValueError(f"Object points must have shape (N, 3), but got {points3d.shape}")
+    # Allow (N, 3) or (1, N, 3) for compatibility with stacked data
+    if points3d.ndim == 3 and points3d.shape[0] == 1:
+        n_points_3d = points3d.shape[1]
+    elif points3d.ndim == 2:
+        n_points_3d = points3d.shape[0]
+    else:
+        raise ValueError(f"Object points must have shape (N, 3) or (1, N, 3), but got {points3d.shape}")
 
-    if points2d.ndim != 2 or points2d.shape[1] != 2:
-        raise ValueError(f"Image points must have shape (N, 2), but got {points2d.shape}")
+    if points2d.ndim == 3 and points2d.shape[0] == 1:
+        n_points_2d = points2d.shape[1]
+    elif points2d.ndim == 2:
+        n_points_2d = points2d.shape[0]
+    else:
+        raise ValueError(f"Image points must have shape (N, 2) or (1, N, 2), but got {points2d.shape}")
 
-    if points3d.shape[0] != points2d.shape[0]:
-        raise ValueError("Mismatch in number of object and image points.")
+    if points3d.shape[-1] != 3:
+        raise ValueError(f"Object points last dim must be 3, got {points3d.shape[-1]}")
+    if points2d.shape[-1] != 2:
+        raise ValueError(f"Image points last dim must be 2, got {points2d.shape[-1]}")
 
-    if points3d.shape[0] < 4:
+    if n_points_3d != n_points_2d:
+        raise ValueError(f"Mismatch in number of object ({n_points_3d}) and image points ({n_points_2d}).")
+
+    if n_points_3d < 4:
         # most PnP methods require at least 4 points # TODO: that's not necessarily true
         return False, None, None
 
@@ -219,6 +233,24 @@ def calibrate_camera(
     K = np.asarray(K) if K is not None else None
     D = np.asarray(D) if D is not None else None
 
+    # Sanitize inputs for calibrateCamera:
+    # Unlike solvePnP, calibrateCamera strictly expects a list of (N, 2) or (N, 1, 2)
+    clean_points = []
+    clean_ids = []
+
+    for pts in image_points_samples:
+        p = np.asarray(pts)
+        # If it's a batch of 1, squeeze to valid OpenCV view format
+        if p.ndim == 3 and p.shape[0] == 1:
+            p = p[0]
+        clean_points.append(p)
+
+    for ids in image_points_ids_samples:
+        i = np.asarray(ids)
+        if i.ndim == 2 and i.shape[0] == 1:
+            i = i[0]
+        clean_ids.append(i)
+
     # Build calibration flags
     calib_flags = 0
     if K is not None and D is not None:
@@ -239,8 +271,8 @@ def calibrate_camera(
         if type(board) == CharucoBoard:
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.aruco.calibrateCameraCharucoExtended(
-                charucoCorners=image_points_samples,
-                charucoIds=image_points_ids_samples,
+                charucoCorners=clean_points,
+                charucoIds=clean_ids,
                 board=board.to_opencv(),
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
@@ -248,14 +280,14 @@ def calibrate_camera(
                 flags=calib_flags
             )
 
-        if type(board) == ChessBoard:
+        elif type(board) == ChessBoard:
             # Regular chessboard needs the points tiled
-            object_points_stack = list(repeat(board.object_points, len(image_points_samples)))
+            object_points_stack = list(repeat(board.object_points, len(clean_points)))
 
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
                 objectPoints=object_points_stack,
-                imagePoints=image_points_samples,
+                imagePoints=clean_points,
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
                 distCoeffs=D.copy() if D is not None else None,
@@ -368,6 +400,10 @@ class CoverageMonitor:
         """
         if len(points2d) == 0:
             return np.array([], dtype=int), np.array([], dtype=int)
+
+        # Flatten if batch dim is present (1, N, 2)
+        if points2d.ndim == 3 and points2d.shape[0] == 1:
+            points2d = points2d[0]
 
         # Filter out points that were not detected
         detected_points = points2d[~np.isnan(points2d).any(axis=1)]

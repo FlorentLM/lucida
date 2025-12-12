@@ -449,19 +449,20 @@ class CameraModel(Versioned, IOMixin):
     # CameraModel exclusive methods
 
     @synchronized
-    def project(self, points3d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
+    def project(self, points3d: ArrayLike) -> xp.ndarray:
         """
         Projects world 3D points into this camera.
         """
         self._check_updates()
 
-        return project(
+        points, mask = project(
             points3d=xp.asarray(points3d),
             T=self.T,
             K=self.K,
             D=self.D,
             distortion_model=self.intrinsics.distortion_model
         )
+        return xp.where(points, mask.astype(bool), xp.nan)
 
     @synchronized
     def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike]) -> xp.ndarray:

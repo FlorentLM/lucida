@@ -183,7 +183,7 @@ class MonocularCalibrationTool:
                 self._points_ids_stack.popleft()  # pop ids too
 
                 # Remove old points from coverage grid
-                self.coverage_monitor.update(oldest_points[0], remove=True)
+                self.coverage_monitor.update(oldest_points, remove=True)
 
             # Add new sample to stack
             self._image_points_stack.append(self._current_image_points)
@@ -252,12 +252,14 @@ class MonocularCalibrationTool:
             return False
 
         if type(self.calibration_board) == CharucoBoard:
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._current_points_ids):
+            # Flatten to check collinearity (OpenCV logic)
+            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._current_points_ids.flatten()):
                 self._pose_valid = False
                 return False
 
         object_points_subset = self.calibration_board.object_points[self._current_points_ids]
 
+        # Points are (1, N, 2) for solve_pnp's internal cv call
         success, T_b2c, errors_dict = solve_pnp(
             points3d=object_points_subset,
             points2d=self._current_image_points,
@@ -290,9 +292,7 @@ class MonocularCalibrationTool:
 
         # CameraModel.project takes world points
         # In monocular pose estimation we treat the Board frame as the world frame, so we just pass the object points
-        proj_points, valid_mask = self.camera.project(self._points3d)
-        proj_points[~valid_mask] = np.nan
-        return proj_points
+        return self.camera.project(self._points3d)
 
     def clear_samples(self):
         self.coverage_monitor.reset()

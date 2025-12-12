@@ -546,47 +546,63 @@ def triangulate_from_projections(
 ) -> xp.ndarray:
     """
     Triangulates N 3D points from C 2D observations using SVD.
+    Supports arbitrary batch dimensions (e.g. temporal sequences).
 
     Args:
-        points2d: 2D observations (C, N, 2)
+        points2d: 2D observations (C, ..., 2)
         P: Projection matrices (C, 3, 4)
-        weights: Optional confidence weights (C, N)
+        weights: Optional confidence weights (C, ...) matching points2d
         lambda_reg: Tikhonov regularization term
 
     Returns:
-        points3d: Triangulated points (N, 3)
+        points3d: Triangulated points (..., 3)
     """
-    valid_observations = xp.isfinite(points2d[..., 0])
+
+    # Handle arbitrary batch dimensions by flattening them into a single dimension 'M'
+    # points2d shape: (C, d1, d2, ..., dn, 2) -> flatten to (C, M, 2)
+    C = points2d.shape[0]
+    original_shape = points2d.shape[1:-1]  # (d1, d2, ..., dn)
+
+    # Reshape points2d to (C, M, 2)
+    pts_flat = points2d.reshape(C, -1, 2)
+
+    valid_observations = xp.isfinite(pts_flat[..., 0])
     n_obs = xp.sum(valid_observations, axis=0)
 
-    u = xp.where(valid_observations, points2d[..., 0], 0.0)
-    v = xp.where(valid_observations, points2d[..., 1], 0.0)
+    u = xp.where(valid_observations, pts_flat[..., 0], 0.0)
+    v = xp.where(valid_observations, pts_flat[..., 1], 0.0)
 
     if weights is None:
-        w = valid_observations.astype(points2d.dtype)
+        w = valid_observations.astype(pts_flat.dtype)
     else:
-        weights = xp.asarray(weights)
-        w = xp.where(valid_observations, weights, 0.0)
+        # Flatten weights to match points (C, M)
+        w_flat = xp.asarray(weights).reshape(C, -1)
+        w = xp.where(valid_observations, w_flat, 0.0)
 
-    # P_mats (C, 3, 4)
-    P0 = P[:, None, 0, :]
+    # P_mats (C, 3, 4) -> broadcast to (C, M, 3, 4) if needed
+    P0 = P[:, None, 0, :]  # (C, 1, 4)
     P1 = P[:, None, 1, :]
     P2 = P[:, None, 2, :]
 
-    u_exp = u[..., None]
+    u_exp = u[..., None]  # (C, M, 1)
     v_exp = v[..., None]
     w_exp = w[..., None]
 
+    # Linear system rows for each camera
+    # (u * P2 - P0) -> (C, M, 1) * (C, 1, 4) -> (C, M, 4)
     r1 = (u_exp * P2 - P0) * w_exp
     r2 = (v_exp * P2 - P1) * w_exp
 
-    A_stacked = xp.stack([r1, r2], axis=1)  # (C, 2, N, 4)
+    # Stack to form A matrix for each point M
+    # A needs to be (M, 2*C, 4) eventually for SVD
+    # Current r1, r2 are (C, M, 4)
+    A_stacked = xp.stack([r1, r2], axis=1)  # (C, 2, M, 4)
 
-    # Group by point
-    A_transposed = A_stacked.transpose(2, 0, 1, 3)  # (N, C, 2, 4)
+    # Transpose to (M, C, 2, 4)
+    A_transposed = A_stacked.transpose(2, 0, 1, 3)
 
-    # Reshape for SVD
-    A = A_transposed.reshape((points2d.shape[1], -1, 4))
+    # Flatten C and 2 dims -> (M, 2*C, 4)
+    A = A_transposed.reshape((-1, 2 * C, 4))
 
     if lambda_reg != 0.0:
         # build A^T A + lambda I for each point
@@ -598,10 +614,14 @@ def triangulate_from_projections(
 
     # Dehomogenize
     Xh = Vh[:, -1, :]
-    points3d = dehomogenize(Xh)
+    points3d_flat = dehomogenize(Xh)  # (M, 3)
 
-    reliable = (n_obs >= 2)[:, None]
-    return xp.where(reliable, points3d, xp.nan)
+    # Restore original shapes (..., 3)
+    points3d = points3d_flat.reshape(original_shape + (3,))
+    reliable_flat = (n_obs >= 2)
+    reliable = reliable_flat.reshape(original_shape)
+
+    return xp.where(reliable[..., None], points3d, xp.nan)
 
 
 def triangulate(
@@ -617,14 +637,14 @@ def triangulate(
     Undistorts points, computes projection matrices, and solves 3D positions.
 
     Args:
-        points2d: Observed points (C, N, 2)
+        points2d: Observed points (C, ..., 2)
         T_w2c: World-to-camera transforms (C, 4, 4)
         K: Intrinsics (C, 3, 3)
         D: Distortion coeffs
-        weights: Optional weights (C, N)
+        weights: Optional weights (C, ...)
 
     Returns:
-        points3d: (N, 3)
+        points3d: (..., 3)
     """
 
     pts2d_ud = undistort(points2d, K, D, distortion_model=distortion_model)

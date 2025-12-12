@@ -137,18 +137,27 @@ def align_batch_dims(target_ndim: int, arr: xp.ndarray, data_dims: int = 1) -> x
         data_dims: How many dimensions at the end of 'arr' are data (1 for vec, 2 for matrix)
     """
     arr = xp.asarray(arr)
-    arr_batch_ndim = arr.ndim - data_dims
+
+    # Handle scalar inputs explicitly just in case (e.g. depth=1.0)
+    if arr.ndim == 0:
+        return arr
+
+    arr_batch_ndim = max(0, arr.ndim - data_dims)
     pad_needed = target_ndim - arr_batch_ndim
+
     if pad_needed > 0:
-        # Handle data_dims=0 case where slicing with [:-0] returns empty tuple
+        # Need to inject singleton dims
+        # Example: we have K (3, 3) -> batch_ndim=0. Target (B, N, 3) -> target_ndim=2.
+        # Need to reshape K to (1, 1, 3, 3).
         if data_dims == 0:
-            # For scalars/1D arrays, we append 1s at the end
-            # e.g. (5,) -> (5, 1) to match (5, 6)
+            # For scalars/1D arrays treated as data units, we append 1s
             new_shape = arr.shape + (1,) * pad_needed
         else:
             # Insert 1s before the data dimensions
-            # e.g. (5, 3, 3) -> (5, 1, 3, 3) to match (5, 6, ...)
-            new_shape = arr.shape[:-data_dims] + (1,) * pad_needed + arr.shape[-data_dims:]
+            prefix = arr.shape[:-data_dims] if arr_batch_ndim > 0 else ()
+            suffix = arr.shape[-data_dims:]
+            new_shape = prefix + (1,) * pad_needed + suffix
 
         return arr.reshape(new_shape)
+
     return arr
