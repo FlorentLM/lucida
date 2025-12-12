@@ -282,7 +282,7 @@ def draw_points(
         norm = matplotlib.colors.Normalize(vmin=0, vmax=5.0)
         ax.scatter(xs, ys, zs, c=errors, cmap=cmap, norm=norm, s=10, alpha=1.0, label='3D points')
     else:
-        ax.scatter(xs, ys, zs, c=default_color, s=10, alpha=0.8, label='3D points')
+        ax.scatter(xs, ys, zs, color=default_color, s=10, alpha=0.8, label='3D points')
 
     if worst_point_idx is not None and 0 <= worst_point_idx < len(pts_viz):
         wx, wy, wz = pts_viz[worst_point_idx]
