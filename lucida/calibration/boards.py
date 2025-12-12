@@ -1,17 +1,17 @@
 from copy import deepcopy
 import cv2
 import numpy as np
-from typing import Optional, Union
+from typing import Optional, Union, Any
 
 
 class ChessBoard:
 
     def __init__(
             self,
-            rows: int,   # TODO: rows and cols should have nice default values
+            rows: int,  # TODO: rows and cols should have nice default values
             cols: int,
             square_length: float  # in real-life units (e.g. mm)
-        ):
+    ):
 
         if rows < 2 or cols < 2:
             raise ValueError(f"{type(self).__name__} must be least 2x2 squares.")
@@ -118,11 +118,11 @@ class CharucoBoard(ChessBoard):
             self,
             rows: int,
             cols: int,
-            square_length: float, # in real-life units (e.g. mm)
+            square_length: float,  # in real-life units (e.g. mm)
             marker_size: int = 4,
             margin: int = 1,
-            padding: int = 1, # black margin inside the markers (i.e. OpenCV's borderBits)
-        ):
+            padding: int = 1,  # black margin inside the markers (i.e. OpenCV's borderBits)
+    ):
         super().__init__(rows, cols, square_length)
 
         self.markers_size = max(1, marker_size)
@@ -149,9 +149,9 @@ class CharucoBoard(ChessBoard):
         return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '
 
     def to_opencv(self) -> cv2.aruco.CharucoBoard:
-        return cv2.aruco.CharucoBoard((self.cols, self.rows), # number of chessboard squares in x and y directions
-                                      self.square_length, # chessboard square side length (real world units)
-                                      self.marker_length, # marker side length (same unit as square_length)
+        return cv2.aruco.CharucoBoard((self.cols, self.rows),  # number of chessboard squares in x and y directions
+                                      self.square_length,  # chessboard square side length (real world units)
+                                      self.marker_length,  # marker side length (same unit as square_length)
                                       self.aruco_dict)
 
     def to_array(self, square_size_px: Optional[int] = None) -> np.ndarray:
@@ -164,13 +164,65 @@ class CharucoBoard(ChessBoard):
 
 ##
 
-# TODO: cleanup this function
+
+def svg_rect(
+        x: float, y: float,
+        w: float, h: float,
+        contour: Optional[str] = None,
+        fill: Optional[str] = None,
+        contour_width: float = 0.0,
+        indent: int = 0,
+        label: Optional[Any] = None
+) -> str:
+    spaces = ' ' * indent
+    id_str = f'id="{label}" ' if label else ''
+    contour = 'none' if contour is None else contour
+    fill = 'none' if fill is None else fill
+    return (f'{spaces}<rect {id_str}x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}"'
+            f' stroke="{contour}" stroke-width="{contour_width}"/>')
+
+
+def svg_line(
+        x1: float, x2: float,
+        y1: float, y2: float,
+        color: str = '#000000',
+        width: float = 0.0,
+        indent: int = 0,
+        label: Optional[Any] = None
+) -> str:
+    spaces = ' ' * indent
+    id_str = f'id="{label}" ' if label else ''
+    return (f'{spaces}<line {id_str}x1="{x1}" x2="{x2}" y1="{y1}" y2="{y2}" stroke="{color}"'
+            f' stroke-width="{width}"/>')
+
+
+def svg_text(
+        text: Any,
+        x: float, y: float,
+        font: str = 'monospace',
+        size: float = 1.0,
+        weight: Optional[Union[float, str]] = None,
+        color: Optional[str] = None,
+        contour: Optional[str] = None,
+        contour_width: float = 0.0,
+        indent: int = 0,
+        label: Optional[Any] = None
+) -> str:
+    spaces = ' ' * indent
+    id_str = f'id="{label}" ' if label else ''
+    contour = 'none' if contour is None else contour
+    fill = 'none' if color is None else color
+    weight = 'normal' if weight is None else weight
+    return (f'{spaces}<text {id_str}x="{x}" y="{y}" font-family="{font}" fill="{fill}"'
+            f' stroke="{contour}" stroke-width="{contour_width}" font-size="{size}" font-weight="{weight}">{text}</text>')
+
+
 def generate_board_svg(
         board: Union['ChessBoard', 'CharucoBoard'],
         multi_size: bool = False,
         sizes_factor: float = 2.0,
         dpi: int = 1200
-    ) -> str:
+) -> str:
 
     board_rows = board.rows
     board_cols = board.cols
@@ -186,7 +238,7 @@ def generate_board_svg(
         mk_l_bits = marker_bits + 2
         sq_l_bits = sq_l_w / marker_length_mm * mk_l_bits
         if not int(sq_l_bits) == sq_l_bits:
-            raise AssertionError('Error creating board svg :(') # TODO make sure this never happens :(
+            raise AssertionError('Error creating board svg :(')  # TODO make sure this never happens :(
         else:
             sq_l_bits = int(sq_l_bits)
 
@@ -198,7 +250,7 @@ def generate_board_svg(
         # For classic chessboard, no markers so 1 'bit' = 1 entire square
         # 1 bit = 1 square = the square length in world units
         sq_l_bits = 1
-        w2bits = 1.0 / sq_l_w # 1 mm = 1 / sq_l_w bits
+        w2bits = 1.0 / sq_l_w  # 1 mm = 1 / sq_l_w bits
         margin = 0
 
     chessboard_arr = (~np.indices((board_rows, board_cols)).sum(axis=0) % 2).astype(bool)
@@ -216,7 +268,7 @@ def generate_board_svg(
         text_width = 30.0 * w2bits
 
         # Compute the scales to generate, from 1/4 of the page width, to the theoretical smallest with current dpi
-        min_scale = 1 / dpi * 25.4 * w2bits   # Theoretical smallest marker size with visible bits
+        min_scale = 1 / dpi * 25.4 * w2bits  # Theoretical smallest marker size with visible bits
         max_scale = A4_size_bits[1] / 8 / board_s_bits[1]
 
         nb_scales = int(np.ceil(np.log(max_scale / min_scale) / np.log(sizes_factor)) + 1)
@@ -231,8 +283,8 @@ def generate_board_svg(
         scale_ref = scales[0]
 
         for i in range(1, nb_scales):
-            x, y = positions[i-1]
-            next_x = max(x + text_width + spacing, x + board_s_bits[0] * scales[i-1] + spacing)
+            x, y = positions[i - 1]
+            next_x = max(x + text_width + spacing, x + board_s_bits[0] * scales[i - 1] + spacing)
             if max(next_x + text_width, next_x + board_s_bits[0] * scales[i]) < A4_size_bits[0] - bleed:
                 next_pos = np.array([next_x, y_ref])
             else:
@@ -243,125 +295,233 @@ def generate_board_svg(
             positions.append(next_pos)
     else:
         scales = [1.0]
-        positions = [A4_size_bits / 2.0 - board_s_bits / 2.0] # page centre
+        positions = [A4_size_bits / 2.0 - board_s_bits / 2.0]  # page centre
 
     # Start svg content
-    svg_lines = [
+    svg_content = [
         f'<svg version="1.1" width="100%" height="100%"'
         f' viewBox="0 0 {A4_size_bits[0]} {A4_size_bits[1]}" xmlns="http://www.w3.org/2000/svg">',
-        f' <rect id="background" x="0" y="0" width="{A4_size_bits[0]}"'
-        f' height="{A4_size_bits[1]}" fill="none" stroke="#000000" stroke-width="0.1"/>'
     ]
+
+    bg_rect = svg_rect(
+        indent=2,
+        label='page',
+        x=0,
+        y=0,
+        w=A4_size_bits[0],
+        h=A4_size_bits[1],
+        contour='#000000',
+        contour_width=0.1
+    )
+    svg_content.append(bg_rect)
 
     for board_pos, board_scale in zip(positions, scales):
 
         # Container group with charuco board, cutting guides and info text
-        svg_lines.append(f'  <g id="container" transform="translate({board_pos[0]}, {board_pos[1]})">')
+        svg_content.append(f'  <g id="container" transform="translate({board_pos[0]}, {board_pos[1]})">')
 
         # Add cutting guides
-        svg_lines.append(f'    <line'
-                         f' x1="{-2 * w2bits}"'
-                         f' x2="{-2 * w2bits}"'
-                         f' y1="{-2 * w2bits}"'
-                         f' y2="{-7 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{-7 * w2bits}"'
-                         f' x2="{-2 * w2bits}"'
-                         f' y1="{-2 * w2bits}"'
-                         f' y2="{-2 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' y1="{-2 * w2bits}"'
-                         f' y2="{-7 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
-                         f' y1="{-2 * w2bits}"'
-                         f' y2="{-2 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{-2 * w2bits}"'
-                         f' x2="{-2 * w2bits}"'
-                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{-7 * w2bits}"'
-                         f' x2="{-2 * w2bits}"'
-                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line'
-                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                         f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
-                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        line_indent = 4
+        cutting_line_c = 'black'
+        cutting_line_w = 0.1 * w2bits
+
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=-2 * w2bits,
+                x2=-2 * w2bits,
+                y1=-2 * w2bits,
+                y2=-7 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=-7 * w2bits,
+                x2=-2 * w2bits,
+                y1=-2 * w2bits,
+                y2=-2 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=board_s_bits[0] * board_scale + 2 * w2bits,
+                x2=board_s_bits[0] * board_scale + 2 * w2bits,
+                y1=-2 * w2bits,
+                y2=-7 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=board_s_bits[0] * board_scale + 2 * w2bits,
+                x2=board_s_bits[0] * board_scale + 7 * w2bits,
+                y1=-2 * w2bits,
+                y2=-2 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=-2 * w2bits,
+                x2=-2 * w2bits,
+                y1=board_s_bits[1] * board_scale + 2 * w2bits,
+                y2=board_s_bits[1] * board_scale + 7 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=-7 * w2bits,
+                x2=-2 * w2bits,
+                y1=board_s_bits[1] * board_scale + 2 * w2bits,
+                y2=board_s_bits[1] * board_scale + 2 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=board_s_bits[0] * board_scale + 2 * w2bits,
+                x2=board_s_bits[0] * board_scale + 2 * w2bits,
+                y1=board_s_bits[1] * board_scale + 2 * w2bits,
+                y2=board_s_bits[1] * board_scale + 7 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
+        svg_content.append(
+            svg_line(
+                indent=line_indent,
+                x1=board_s_bits[0] * board_scale + 2 * w2bits,
+                x2=board_s_bits[0] * board_scale + 7 * w2bits,
+                y1=board_s_bits[1] * board_scale + 2 * w2bits,
+                y2=board_s_bits[1] * board_scale + 2 * w2bits,
+                color=cutting_line_c,
+                width=cutting_line_w
+            )
+        )
 
         # subcontainer group with white background
-        svg_lines.append(f'    <g id="subcontainer" transform="scale({board_scale})">')
-        svg_lines.append(f'      <rect id="background" x="0" y="0"'
-                   f' width="{board_s_bits[0]}" height="{board_s_bits[1]}"'
-                   f' fill="#ffffff"/>')
+        svg_content.append(f'    <g id="subcontainer" transform="scale({board_scale})">')
+        board_bg = svg_rect(
+            indent=6,
+            x=0,
+            y=0,
+            w=board_s_bits[0],
+            h=board_s_bits[1],
+            fill="#ffffff",
+            label='background'
+        )
+        svg_content.append(board_bg)
 
         # Chessboard group
-        svg_lines.append('      <g id="chessboard">')
+        svg_content.append('      <g id="chessboard">')
+
+        # Add black squares
         cc, rr = np.where(chessboard_arr)
         for i, rc in enumerate(zip(rr, cc)):
-            svg_lines.append(f'        <rect id="{i}" x="{rc[0] * sq_l_bits}" y="{rc[1] * sq_l_bits}"'
-                       f' width="{sq_l_bits}" height="{sq_l_bits}" fill="#000000"/>')
-        svg_lines.append('      </g>')
+            black_sq = svg_rect(
+                indent=8,
+                x=rc[0] * sq_l_bits,
+                y=rc[1] * sq_l_bits,
+                w=sq_l_bits,
+                h=sq_l_bits,
+                fill="#000000",
+                label=i
+            )
+            svg_content.append(black_sq)
+        svg_content.append('      </g>')
 
         if is_charuco:
             # Aruco markers group
-            svg_lines.append('      <g id="aruco_markers">')
+            svg_content.append('      <g id="aruco_markers">')
+
+            # Add Aruco markers
             cc, rr = np.where(~chessboard_arr)
             for i, rc in enumerate(zip(rr, cc)):
                 marker = markers_dictionary.generateImageMarker(i, mk_l_bits, mk_l_bits).astype(bool)
                 py, px = np.where(marker)
-                svg_lines.append(f'        <g id="{i}">')
-                svg_lines.append(
-                    f'          <rect x="{rc[0] * sq_l_bits + margin}" y="{rc[1] * sq_l_bits + margin}"'
-                    f' width="{mk_l_bits}" height="{mk_l_bits}" fill="#000000"/>')
-                for x, y in zip(px, py):
-                    svg_lines.append(f'          <rect x="{rc[0] * sq_l_bits + x + margin}"'
-                               f' y="{rc[1] * sq_l_bits + y + margin}"'
-                               f' width="1" height="1" fill="#ffffff"/>')
-                svg_lines.append('        </g>')
+                svg_content.append(f'        <g id="{i}">')
 
-            svg_lines.append('      </g>')
-        svg_lines.append('    </g>')
+                marker_bg = svg_rect(
+                    indent=10,
+                    x=rc[0] * sq_l_bits + margin,
+                    y=rc[1] * sq_l_bits + margin,
+                    w=mk_l_bits,
+                    h=mk_l_bits,
+                    fill="#000000"
+                )
+                svg_content.append(marker_bg)
+
+                for x, y in zip(px, py):
+                    marker_white_px = svg_rect(
+                        indent=10,
+                        x=rc[0] * sq_l_bits + x + margin,
+                        y=rc[1] * sq_l_bits + y + margin,
+                        w=1,
+                        h=1,
+                        fill="#ffffff"
+                    )
+                    svg_content.append(marker_white_px)
+                svg_content.append('        </g>')
+            svg_content.append('      </g>')
+        svg_content.append('    </g>')
 
         # Add text with sizes
-        bsize_text = f'{board_scale * sq_l_w * board_rows:.1f} x {board_scale * sq_l_w * board_cols:.1f} mm'
-        sqsize_text = f'(squares: {board_scale * sq_l_w:.3f} mm)'
+        board_size_txt = svg_text(
+            text=f'{board_scale * sq_l_w * board_rows:.1f} x {board_scale * sq_l_w * board_cols:.1f} mm',
+            x=0,
+            y=board_s_bits[1] * board_scale + text_h_bits * 4,
+            font='monospace',
+            size=text_h_bits,
+            weight='bold',
+            color='#000000',
+            indent=4,
+            )
+        svg_content.append(board_size_txt)
+
+        square_size_txt = svg_text(
+            text=f'(squares: {board_scale * sq_l_w:.3f} mm)',
+            x=0,
+            y=board_s_bits[1] * board_scale + text_h_bits * 5,
+            font='monospace',
+            size=text_h_bits,
+            weight='bold',
+            color='#000000',
+            indent=4,
+        )
+        svg_content.append(square_size_txt)
 
         if is_charuco:
-            msize_text = f'(markers: {board_scale * marker_length_mm:.3f} mm)'
+            marker_size_txt = svg_text(
+                text=f'(markers: {board_scale * marker_length_mm:.3f} mm)',
+                x=0,
+                y=board_s_bits[1] * board_scale + text_h_bits * 6,
+                font='monospace',
+                size=text_h_bits,
+                weight='bold',
+                color='#000000',
+                indent=4,
+            )
+            svg_content.append(marker_size_txt)
 
-        svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 4}"'
-                   f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{bsize_text}</text>')
-        svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 5}"'
-                   f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{sqsize_text}</text>')
+        svg_content.append('  </g>')
 
-        if is_charuco:
-            svg_lines.append(f'    <text x="0" y="{board_s_bits[1] * board_scale + text_h_bits * 6}"'
-                       f' font-family="monospace" font-size="{text_h_bits}" font-weight="bold">{msize_text}</text>')
-        svg_lines.append('  </g>')
+    svg_content.append('</svg>')
 
-    svg_lines.append('</svg>')
-
-    return '\n'.join(svg_lines)
-
+    return '\n'.join(svg_content)
 
 ##
