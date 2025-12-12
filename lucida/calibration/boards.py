@@ -259,45 +259,54 @@ def generate_board_svg(
         svg_lines.append(f'  <g id="container" transform="translate({board_pos[0]}, {board_pos[1]})">')
 
         # Add cutting guides
-        svg_lines.append(f'    <line x1="{-2 * w2bits}"'
-                   f' y1="{-2 * w2bits}"'
-                   f' x2="{-2 * w2bits}"'
-                   f' y2="{-7 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{-7 * w2bits}"'
-                   f' y1="{-2 * w2bits}"'
-                   f' x2="{-2 * w2bits}"'
-                   f' y2="{-2 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}" '
-                   f' y2="{-7 * w2bits}'
-                   f' y1="{-2 * w2bits}"'
-                   f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}""'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                   f' y1="{-2 * w2bits}"'
-                   f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
-                   f' y2="{-2 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{-2 * w2bits}" y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' x2="{-2 * w2bits}"'
-                   f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{-7 * w2bits}"'
-                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' x2="{-2 * w2bits}"'
-                   f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                   f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
-        svg_lines.append(f'    <line x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
-                   f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
-                   f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
-                   f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{-2 * w2bits}"'
+                         f' x2="{-2 * w2bits}"'
+                         f' y1="{-2 * w2bits}"'
+                         f' y2="{-7 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{-7 * w2bits}"'
+                         f' x2="{-2 * w2bits}"'
+                         f' y1="{-2 * w2bits}"'
+                         f' y2="{-2 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' y1="{-2 * w2bits}"'
+                         f' y2="{-7 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
+                         f' y1="{-2 * w2bits}"'
+                         f' y2="{-2 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{-2 * w2bits}"'
+                         f' x2="{-2 * w2bits}"'
+                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{-7 * w2bits}"'
+                         f' x2="{-2 * w2bits}"'
+                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' x2="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' y2="{board_s_bits[1] * board_scale + 7 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
+        svg_lines.append(f'    <line'
+                         f' x1="{board_s_bits[0] * board_scale + 2 * w2bits}"'
+                         f' x2="{board_s_bits[0] * board_scale + 7 * w2bits}"'
+                         f' y1="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' y2="{board_s_bits[1] * board_scale + 2 * w2bits}"'
+                         f' stroke="black" stroke-width="{0.1 * w2bits}" />')
 
         # subcontainer group with white background
         svg_lines.append(f'    <g id="subcontainer" transform="scale({board_scale})">')
