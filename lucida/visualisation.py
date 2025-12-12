@@ -21,7 +21,7 @@ def truncate_colormap(cmap, minval: float = 0.0, maxval: float = 1.0, n: int = 1
     )
 
 
-def init_3d_plot(ax: Optional[Axes3D] = None, figsize: Tuple[int, int] = (12, 12)) -> Axes3D:
+def _init_plot(ax: Optional[Axes3D] = None, figsize: Tuple[int, int] = (12, 12)) -> Axes3D:
     if ax is None:
         fig = plt.figure(figsize=figsize)
         ax = fig.add_subplot(111, projection='3d')
@@ -89,7 +89,7 @@ def draw_trust_volume(
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
         
     if not trust_volume:
         return ax
@@ -145,7 +145,7 @@ def draw_cameras(
     Draws camera frustums.
     """
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     C = len(rig)
 
@@ -208,7 +208,7 @@ def draw_observations(
     Draws 2D observations projected onto the 3D frustum planes.
     """
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     points2d = xp.asarray(points2d)
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
@@ -263,7 +263,7 @@ def draw_points(
         ax: Optional[Axes3D] = None,
 ) -> Axes3D:
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     points3d = xp.asarray(points3d)
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
@@ -309,7 +309,7 @@ def draw_rays(
      Draws the camera rays extending to the depth of the 3D point.
     """
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     points2d = xp.asarray(points2d)
     points3d = xp.asarray(points3d)
@@ -400,7 +400,7 @@ def draw_object(
     Draws a rigid object (e.g. calibration pattern) based on local points and a pose T_o2w.
     """
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     pts_local = xp.asarray(object_points)
     T_o2w = xp.asarray(object_pose)
@@ -479,7 +479,7 @@ def visualise_calibration_scene(
         ax: Existing Axes3D object.
     """
 
-    ax = init_3d_plot(ax)
+    ax = _init_plot(ax)
 
     # Define view transform (matplotlib visualisation space)
     T_view = np.eye(4)
