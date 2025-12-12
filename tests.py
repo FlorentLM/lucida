@@ -1047,6 +1047,232 @@ def test_io_partial_loading():
     print("✓ test_io_partial_loading passed")
 
 
+## Geometry & Projection Tests
+
+def test_cameramodel_projection_roundtrip():
+    """Test project() and unproject() consistency on a single camera."""
+
+    # Setup Camera: 1000x1000, f=500, cx=500, cy=500
+    # Located at origin, looking down +Z
+    intr = Intrinsics.from_specs((1000, 1000), focal=50.0, sensor=(100, 100))  # 1px = 1mm for simple math
+    # f_px = 50 / (100/1000) = 500
+    assert intr.fx == 500.0
+
+    cam = CameraModel(intr, Extrinsics())  # Identity pose
+
+    # Define 3D point directly in front
+    P_world = xp.array([0.0, 0.0, 10.0])  # 10 units away on Z axis
+
+    # Project
+    uv, valid = cam.project(P_world)
+
+    assert valid, "Point should be visible"
+    assert xp.allclose(uv, [500.0, 500.0]), f"Center projection failed. Got {uv}"
+
+    # Define 3D point off-center
+    # X=10, Z=10 -> x/z = 1 -> u = 500*1 + 500 = 1000
+    P_corner = xp.array([10.0, 10.0, 10.0])
+    uv_corner, valid_corner = cam.project(P_corner)
+
+    assert xp.allclose(uv_corner, [1000.0, 1000.0]), f"Corner projection failed. Got {uv_corner}"
+
+    # Unproject (Back-projection)
+    # We need the depth of the point to unproject correctly
+    P_recovered = cam.unproject(uv_corner, depth=10.0)
+
+    assert xp.allclose(P_recovered, P_corner), f"Round trip failed. Orig: {P_corner}, Rec: {P_recovered}"
+
+    print("✓ test_cameramodel_projection_roundtrip passed")
+
+
+def test_cameramodel_raycasting():
+    """Test generation of rays from pixel coordinates."""
+
+    intr = Intrinsics.from_specs((1000, 1000), focal=10.0, sensor=(20, 20))  # fx=500
+
+    # Camera rotated 90 deg around Y-axis.
+    # In World: Camera looks towards +X.
+    # Cam Z-axis (forward) = World X-axis.
+    R_90_Y = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
+    ext = Extrinsics(R=R_90_Y, convention='c2w')  # Camera is rotated
+
+    cam = CameraModel(intr, ext)
+
+    # Raycast principal point (500, 500)
+    pixels = xp.array([[500.0, 500.0]])
+    origins, dirs = cam.raycast(pixels)
+
+    # Origin should be [0,0,0] (default tvec)
+    assert xp.allclose(origins, [0, 0, 0])
+
+    # Direction:
+    # Camera frame: [0, 0, 1] (forward)
+    # World frame: Rotated 90 deg Y -> [1, 0, 0]
+    expected_dir = [1.0, 0.0, 0.0]
+
+    assert xp.allclose(dirs[0], expected_dir, atol=1e-6), f"Ray direction incorrect. Got {dirs[0]}"
+
+    print("✓ test_cameramodel_raycasting passed")
+
+
+def test_stereo_triangulation():
+    """Test triangulation between two cameras."""
+
+    intr = Intrinsics.from_specs((1000, 1000), focal=50, sensor=(36, 24))
+
+    # Cam A at origin
+    cam_a = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, 0]), name='left')
+
+    # Cam B at X=100 (Stereo baseline)
+    # If cam is at world [100, 0, 0], then w2c tvec is [-100, 0, 0] (assuming no rotation)
+    cam_b = CameraModel(intr.copy(), Extrinsics(tvec=[-100, 0, 0]), name='right')
+
+    # True Point at [50, 0, 100] (Between cams, 100 units forward)
+    P_true = xp.array([50.0, 0.0, 100.0])
+
+    # Project to both
+    uv_a, _ = cam_a.project(P_true)
+    uv_b, _ = cam_b.project(P_true)
+
+    # Triangulate
+    P_calc = cam_a.triangulate_with(cam_b, uv_a, uv_b)
+
+    assert xp.allclose(P_true, P_calc, atol=1e-4), f"Triangulation failed. Got {P_calc}, expected {P_true}"
+
+    print("✓ test_stereo_triangulation passed")
+
+
+def test_rig_batch_projection_and_triangulation():
+    """Test vectorized project and triangulation on a Rig."""
+
+    # Create a circular rig looking at 0, 0, 0
+    cams = []
+    radius = 100.0
+    for i in range(4):
+        angle = i * (np.pi / 2)
+        x = radius * np.sin(angle)
+        z = radius * np.cos(angle)
+
+        # Parallel rig: All cameras at z=0, x varying. Looking +Z.
+        # Cam i at X = i*100
+        tvec_w2c = [-i * 100.0, 0, 0]
+
+        intr = Intrinsics.from_specs((1000, 1000), focal=50, sensor=(50, 50))
+        ext = Extrinsics(tvec=tvec_w2c)
+        cams.append(CameraModel(intr, ext, name=f'cam_{i}'))
+
+    rig = CameraRig(cams)
+
+    # Create N random points in front of cameras (Z > 0)
+    N = 10
+    points_3d = xp.random.rand(N, 3) * 100
+    points_3d[:, 2] += 200.0  # Push to Z=200 to be safe
+
+    # Project
+    # Shape should be (C, N, 2)
+    uvs, valid = rig.project(points_3d)
+
+    assert uvs.shape == (4, N, 2)
+    assert valid.shape == (4, N)
+    assert xp.all(valid), "All points should be visible in this setup"
+
+    # Triangulate back
+    points_3d_rec = rig.triangulate(uvs)
+
+    assert points_3d_rec.shape == (N, 3)
+
+    # Check accuracy
+    err = xp.linalg.norm(points_3d - points_3d_rec, axis=1).mean()
+    assert err < 1e-3, f"Batch triangulation error too high: {err}"
+
+    print("✓ test_rig_batch_projection_and_triangulation passed")
+
+
+def test_rig_raycasting_bounds():
+    """Test rig raycasting and scene bounds estimation."""
+
+    # Setup Rig: 2 cameras looking at a point
+    intr = Intrinsics.from_specs((800, 600), 50.0, sensor='Full frame')
+
+    # Cam 1 at [0,0,-100] looking at [0,0,0] -> Looking +Z
+    c1 = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, 100]), name='c1')
+
+    # Cam 2 at [0,0,100] looking at [0,0,0] -> Looking -Z (Needs rotation 180 Y)
+    # Rotate 180 Y: [-1, 0, 0; 0, 1, 0; 0, 0, -1]
+    # T_c2w = R=RotY(180), t=[0,0,100]
+    # w2c R = R.T, t = -R.T @ C
+    R_180_Y = xp.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], dtype=float)
+    t_c2w = xp.array([0, 0, 100], dtype=float)
+    t_w2c = -R_180_Y.T @ t_c2w
+    c2 = CameraModel(intr.copy(), Extrinsics(R=R_180_Y.T, tvec=t_w2c), name='c2')
+
+    rig = CameraRig([c1, c2])
+
+    # Raycast centers
+    # UV centers (400, 300)
+    uvs = xp.zeros((2, 1, 2))
+    uvs[:, :, 0] = 400
+    uvs[:, :, 1] = 300
+
+    origins, dirs = rig.raycast(uvs)
+
+    # Cam 1 origin: [0,0,-100], Dir: [0,0,1]
+    assert xp.allclose(origins[0], [0, 0, -100])
+    assert xp.allclose(dirs[0, 0], [0, 0, 1])
+
+    # Cam 2 origin: [0,0,100], Dir: [0,0,-1]
+    assert xp.allclose(origins[1], [0, 0, 100])
+    assert xp.allclose(dirs[1, 0], [0, 0, -1])
+
+    # 3. Intersect Rays (should meet at 0,0,0)
+    # We pass uvs of shape (C, 2) for single point intersection
+    uv_flat = uvs[:, 0, :]
+    intersection = rig.intersect_rays(uv_flat)
+
+    assert xp.allclose(intersection, [0, 0, 0], atol=1e-3)
+
+    # 4. Scene Bounds
+    # Should encompass the intersection point
+    bounds = rig.scene_bounds(frustum_overlap_threshold=1.0)  # Needs to be seen by both
+
+    # The center [0,0,0] should be within bounds x, y, z
+    assert bounds['z'][0] <= 0 <= bounds['z'][1]
+
+    print("✓ test_rig_raycasting_bounds passed")
+
+
+def test_distortion_handling():
+    """Verify that distortion model affects projection."""
+
+    intr_linear = Intrinsics.from_specs((1000, 1000), 50, sensor=(50, 50), distortion_model='none')
+    intr_distorted = intr_linear.copy()
+    intr_distorted.distortion_model = 'standard'
+    # Add heavy radial distortion (k1)
+    intr_distorted.D = [0.5, 0.0, 0.0, 0.0, 0.0]
+
+    ext = Extrinsics()
+
+    cam_lin = CameraModel(intr_linear, ext)
+    cam_dist = CameraModel(intr_distorted, ext)
+
+    P = xp.array([10.0, 10.0, 50.0])
+
+    uv_lin, _ = cam_lin.project(P)
+    uv_dist, _ = cam_dist.project(P)
+
+    # Distorted point should differ from linear point
+    dist = xp.linalg.norm(uv_lin - uv_dist)
+    assert dist > 1.0, "Distortion coefficients did not affect projection"
+
+    # Round trip on distorted camera
+    # Unprojecting the *distorted* UV should give back the original point
+    P_rec = cam_dist.unproject(uv_dist, depth=50.0)
+
+    assert xp.allclose(P, P_rec), "Distorted round-trip failed"
+
+    print("✓ test_distortion_handling passed")
+
+
 if __name__ == '__main__':
 
     print("\nRunning basic functionality tests...\n")
@@ -1086,3 +1312,12 @@ if __name__ == '__main__':
     test_io_rig_profiles()
     test_io_partial_loading()
     print("\n✓ All IO tests passed!")
+
+    print("\nRunning Geometry & Projection tests...\n")
+    test_cameramodel_projection_roundtrip()
+    test_cameramodel_raycasting()
+    test_stereo_triangulation()
+    test_rig_batch_projection_and_triangulation()
+    test_rig_raycasting_bounds()
+    test_distortion_handling()
+    print("\n✓ All Geometry & Projection tests passed!")
