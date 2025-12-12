@@ -794,7 +794,9 @@ class MultiviewCalibrationTool:
         points_in_world = transform_points(self._object_points, self._current_object_pose)
 
         # Project world -> image
-        return self.rig[cam_id].project(points_in_world)
+        proj_points, valid_mask = self.rig[cam_id].project(points_in_world)
+        proj_points[~valid_mask] = np.nan
+        return proj_points
 
     def clear_samples(self):
         for m in self.coverage_monitors:

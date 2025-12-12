@@ -292,7 +292,9 @@ class MonocularCalibrationTool:
 
         # CameraModel.project takes world points
         # In monocular pose estimation we treat the Board frame as the world frame, so we just pass the object points
-        return self.camera.project(self._points3d)
+        proj_points, valid_mask = self.camera.project(self._points3d)
+        proj_points[~valid_mask] = np.nan
+        return proj_points
 
     def clear_samples(self):
         self.coverage_monitor.reset()

@@ -624,7 +624,7 @@ class CameraRig(Versioned, IOMixin):
             self,
             points3d: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-    ) -> xp.ndarray:
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Projects world 3D points into all cameras.
 
@@ -633,7 +633,8 @@ class CameraRig(Versioned, IOMixin):
             cameras: Optional, subset of cameras to use
 
         Returns:
-            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2) (nan for points behind cameras)
+            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2)
+            valid_mask: Boolean mask for points in front of cameras (C, N) or (C, P, N)
         """
         self._ensure_synced()
 
@@ -647,7 +648,7 @@ class CameraRig(Versioned, IOMixin):
 
         if points3d.ndim == 2:
             # (N, 3) -> (C, N, 2)
-            points, mask = project_to_cameras(
+            return project_to_cameras(
                 points3d,
                 T_w2c=T_subset,
                 K=K_subset,
@@ -656,14 +657,13 @@ class CameraRig(Versioned, IOMixin):
             )
         else:
             # (P, N, 3) -> (C, P, N, 2)
-            points, mask = project_to_cameras_multi(
+            return project_to_cameras_multi(
                 points3d,
                 T_w2c=T_subset,
                 K=K_subset,
                 D=D_subset,
                 distortion_model=model
             )
-        return xp.where(points, mask.astype(bool), xp.nan)
 
     @synchronized
     def triangulate(
@@ -893,7 +893,7 @@ class CameraRig(Versioned, IOMixin):
             object_points3d: ArrayLike,
             T_o2w: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-    ) -> xp.ndarray:
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Projects object points through object poses into all cameras.
 
@@ -903,7 +903,8 @@ class CameraRig(Versioned, IOMixin):
             cameras: Optional, subset of cameras to use
 
         Returns:
-            points2d: Projected 2D points (C, P, N, 2), nan for invalid points.
+            points2d: Projected 2D points (C, P, N, 2)
+            valid_mask: Boolean mask (C, P, N)
         """
 
         self._ensure_synced()
@@ -917,7 +918,7 @@ class CameraRig(Versioned, IOMixin):
         T_o2w = xp.asarray(T_o2w)
         model = self.distortion_model
 
-        points, mask = project_object_to_cameras(
+        return project_object_to_cameras(
             object_points3d=object_points3d,
             T_w2c=T_subset,
             T_o2w=T_o2w,
@@ -925,7 +926,6 @@ class CameraRig(Versioned, IOMixin):
             D=D_subset,
             distortion_model=model
         )
-        return xp.where(points, mask.astype(bool), xp.nan)
 
     @synchronized
     def unproject(
