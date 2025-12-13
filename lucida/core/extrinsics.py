@@ -49,6 +49,9 @@ class Extrinsics(Versioned, IOMixin):
             stats: Optional[Dict[str, float]] = None,
             metadata: Optional[Dict[str, Any]] = None
     ):
+
+        self._identity = xp.eye(4, dtype=xp_float)
+
         self.stats = stats if stats is not None else {}
         self.covariance = xp.asarray(covariance) if covariance is not None else None
 
@@ -64,24 +67,24 @@ class Extrinsics(Versioned, IOMixin):
             T_mat = T_arr
         else:
             # Construct from components
-            T_mat = xp.eye(4, dtype=xp_float)
+            T_mat = self._identity.copy()
 
             # Resolve Rotation
             if R is not None:
                 # R was passed directly
                 R_arr = xp.asarray(R, dtype=xp_float)
-                T_mat = set_at(T_mat, (slice(3), slice(3)), R_arr)
+                T_mat = set_at(self._identity, (slice(3), slice(3)), R_arr)
 
             elif r_input is not None:
                 # rvec was passed
                 r_arr = xp.asarray(r_input, dtype=xp_float).flatten()
                 R_from_vec = rotation_matrix(r_arr)
-                T_mat = set_at(T_mat, (slice(3), slice(3)), R_from_vec)
+                T_mat = set_at(self._identity, (slice(3), slice(3)), R_from_vec)
 
             # Resolve Translation
             if t_input is not None:
                 t_arr = xp.asarray(t_input, dtype=xp_float).flatten()
-                T_mat = set_at(T_mat, (slice(3), 3), t_arr)
+                T_mat = set_at(self._identity, (slice(3), 3), t_arr)
 
         # Handle convention
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
@@ -136,6 +139,24 @@ class Extrinsics(Versioned, IOMixin):
             return self.world_to_cam(arr)
 
         return NotImplemented
+
+    @property
+    @synchronized
+    def is_valid(self) -> bool:
+        """
+        Returns True if the parameters are mathematically stable.
+        """
+        return bool(xp.all(xp.isfinite(self._T)))
+
+    @property
+    @synchronized
+    def is_set(self) -> bool:
+        """
+        This one is just an alias to is_valid.
+        Since a camera can be the origin, any valid extrinsics are considered 'set'.
+        """
+        # is_identity = xp.allclose(self._T, self._identity, atol=1e-7)
+        return self.is_valid
 
     @property
     @synchronized

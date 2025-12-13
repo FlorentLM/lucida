@@ -1,7 +1,7 @@
 from copy import deepcopy
 import cv2
 import numpy as np
-from typing import Optional, Union, Any
+from typing import Optional, Union, Any, Tuple
 
 
 class ChessBoard:
@@ -26,6 +26,11 @@ class ChessBoard:
         xx, yy = np.meshgrid(xs, ys)
         self._object_points = np.stack((xx, yy, np.zeros_like(xx)), axis=-1).reshape(-1, 3).astype(np.float32)
 
+        # Compute dimensions in real-life units
+        self._width_world = float(self.cols * self.square_length)
+        self._height_world = float(self.rows * self.square_length)
+        self._diagonal_world = float(np.linalg.norm([self._width_world, self._height_world]))
+
         self._N = self._object_points.shape[0]
 
         # Board outer corners in 3D (these ones aren't detected)
@@ -37,7 +42,8 @@ class ChessBoard:
         return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
 
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__} {self.rows}x{self.cols} (sq={self.square_length})>"
+        return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
+                f" (world units: {self.width:.2f}x{self.height:.2f}, squares={self.square_length:.2f})>")
 
     def __str__(self) -> str:
 
@@ -85,6 +91,14 @@ class ChessBoard:
         return header + "\n".join(res)
 
     @property
+    def shape(self):
+        return self.rows, self.cols
+
+    @property
+    def dimensions(self) -> Tuple[float, float]:
+        return self.width, self.height
+
+    @property
     def object_points(self) -> np.ndarray:
         """Returns the 3D locations in object-local space (X, Y, Z=0) of the inner points."""
         return self._object_points
@@ -97,6 +111,18 @@ class ChessBoard:
     @property
     def nb_points(self) -> int:
         return self._N
+
+    @property
+    def width(self) -> float:
+        return self._width_world
+
+    @property
+    def height(self) -> float:
+        return self._height_world
+
+    @property
+    def diagonal(self) -> float:
+        return self._diagonal_world
 
     def to_opencv(self):
         raise NotImplementedError()
@@ -143,7 +169,9 @@ class CharucoBoard(ChessBoard):
 
     def __repr__(self) -> str:
         return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
-                f" (sq={self.square_length}, marker={self.marker_length:.4f})>")
+                f" (world units: {self.width:.2f}x{self.height:.2f},"
+                f" squares={self.square_length:.2f},"
+                f" markers={self.marker_length:.3f})>")
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '
@@ -525,3 +553,5 @@ def generate_board_svg(
     return '\n'.join(svg_content)
 
 ##
+
+board_test = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)

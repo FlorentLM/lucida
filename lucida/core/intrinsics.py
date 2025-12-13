@@ -259,6 +259,37 @@ class Intrinsics(Versioned, IOMixin):
 
     @property
     @synchronized
+    def is_valid(self) -> bool:
+        """
+        Returns True if the parameters are mathematically stable.
+        Focal lengths must be non-zero (non-singular), image dimensions must be positive, and no NaNs.
+        """
+        # Check for numerical corruption
+        if not xp.all(xp.isfinite(self._K)) or not xp.all(xp.isfinite(self._D)):
+            return False
+        # Check for singularity (focal length near zero) to avoid div by 0 in back projection
+        if abs(self.fx) < 1e-6 or abs(self.fy) < 1e-6:
+            return False
+        # Check for valid resolution
+        if self.width <= 0 or self.height <= 0:
+            return False
+        return True
+
+    @property
+    @synchronized
+    def is_set(self) -> bool:
+        """
+        Returns True if the intrinsics are valid and not the default uninitialised values.
+        Useful to filter out cameras that haven't been estimated yet.
+        """
+        if not self.is_valid:
+            return False
+        if self._K.diagonal()[:2] <= 1:
+            return False
+        return True
+
+    @property
+    @synchronized
     def K(self) -> xp.ndarray:
         return self._K
 
