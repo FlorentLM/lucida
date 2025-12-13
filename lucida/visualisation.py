@@ -568,3 +568,131 @@ def visualise_calibration_scene(
     ax = _finalize_plot(ax, title)
 
     return ax
+
+
+def plot_spatial_metric(
+        points3d: ArrayLike,
+        metric_values: ArrayLike,
+        metric_name: str = 'Metric',
+        cmap: str = 'viridis',
+        vmax: Optional[float] = None,
+        figsize: Tuple[int, int] = (15, 5)
+) -> None:
+    """
+    Plots the 3D point cloud projected onto XY, XZ, and YZ planes,
+    colored by the provided metric values. Useful for finding spatial patterns in errors.
+    """
+    pts = np.asarray(xp.asarray(points3d))
+    vals = np.asarray(xp.asarray(metric_values))
+
+    # Handle nan in values by masking
+    mask = np.isfinite(vals) & np.all(np.isfinite(pts), axis=1)
+    pts = pts[mask]
+    vals = vals[mask]
+
+    if vmax is None:
+        vmax = np.nanpercentile(vals, 98) # robust max
+
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+
+    # XY view (top)
+    sc0 = axes[0].scatter(pts[:, 0], pts[:, 1], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    axes[0].set_title(f"{metric_name} (Top view: XY)")
+    axes[0].set_xlabel('X')
+    axes[0].set_ylabel('Y')
+    axes[0].axis('equal')
+
+    # XZ view (side 1)
+    axes[1].scatter(pts[:, 0], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    axes[1].set_title(f"{metric_name} (Side view: XZ)")
+    axes[1].set_xlabel('X')
+    axes[1].set_ylabel('Z')
+    axes[1].axis('equal')
+
+    # YZ view (side 2)
+    axes[2].scatter(pts[:, 1], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    axes[2].set_title(f"{metric_name} (Side view: YZ)")
+    axes[2].set_xlabel('Y')
+    axes[2].set_ylabel('Z')
+    axes[2].axis('equal')
+
+    fig.colorbar(sc0, ax=axes, orientation='horizontal', fraction=0.05, label=metric_name)
+    plt.show()
+
+
+def plot_metric_correlations(
+        metrics_dict: Dict[str, Any],
+        figsize: Tuple[int, int] = (14, 4)
+) -> None:
+    """
+    Plots correlations between different point quality metrics.
+    - Error vs. parallax
+    - Error vs. observation count
+    - std dev vs. error (is high error consistently high or just noisy?)
+    """
+
+    mre = np.asarray(xp.asarray(metrics_dict.get('mre_per_point', [])))
+    para = np.asarray(xp.asarray(metrics_dict.get('parallax_score', [])))
+    track = np.asarray(xp.asarray(metrics_dict.get('observation_count', [])))
+    std = np.asarray(xp.asarray(metrics_dict.get('std_per_point', [])))
+
+    if len(mre) == 0:
+        print("No per-point metrics found to plot.")
+        return
+
+    mask = np.isfinite(mre)
+    if len(para) > 0: mask &= np.isfinite(para)
+    if len(track) > 0: mask &= np.isfinite(track)
+    if len(std) > 0: mask &= np.isfinite(std)
+
+    mre = mre[mask]
+    if len(para) > 0: para = para[mask]
+    if len(track) > 0: track = track[mask]
+    if len(std) > 0: std = std[mask]
+
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+
+    # Error vs. Parallax
+    if len(para) > 0:
+        axes[0].scatter(para, mre, s=5, alpha=0.4, c='teal')
+        axes[0].set_xlabel('Parallax score (higher is better)')
+        axes[0].set_ylabel('Mean Reprojection Error (px)')
+        axes[0].set_title('Error vs. Parallax')
+        axes[0].set_ylim(0, np.percentile(mre, 98))
+        axes[0].grid(True, alpha=0.3)
+    else:
+        axes[0].text(0.5, 0.5, "No parallax data", ha='center')
+
+    # Error vs. Observation count
+    if len(track) > 0:
+        # Boxplot is better for discrete X
+        unique_tracks = np.unique(track)
+        if len(unique_tracks) < 20:
+            data_to_plot = [mre[track == t] for t in unique_tracks]
+            axes[1].boxplot(data_to_plot, positions=unique_tracks, widths=0.6, showfliers=False)
+            axes[1].set_xlabel('Observation count (cameras)')
+            axes[1].set_ylabel('Mean Reprojection Error (px)')
+            axes[1].set_title('Error vs. Observation count')
+        else:
+            axes[1].scatter(track, mre, s=5, alpha=0.4, c='purple')
+    else:
+        axes[1].text(0.5, 0.5, "No obs. count data", ha='center')
+
+    # 3. Std vs Error
+    if len(std) > 0:
+        axes[2].scatter(mre, std, s=5, alpha=0.4, c='orange')
+        axes[2].set_xlabel('Mean Reprojection Error (px)')
+        axes[2].set_ylabel('std dev of Error (px)')
+        axes[2].set_title('Consistency check')
+        # Add y=x line
+        lim = max(np.percentile(mre, 98), np.percentile(std, 98))
+        axes[2].plot([0, lim], [0, lim], 'k--', alpha=0.5, label='y=x')
+        axes[2].set_xlim(0, lim)
+        axes[2].set_ylim(0, lim)
+        axes[2].grid(True, alpha=0.3)
+        axes[2].legend()
+    else:
+        axes[2].text(0.5, 0.5, "No std data", ha='center')
+
+    plt.tight_layout()
+    plt.show()

@@ -4,14 +4,12 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from lucida.core.rig import CameraRig
-from lucida.visualisation import visualise_calibration_scene
-
+from lucida.visualisation import visualise_calibration_scene, plot_spatial_metric, plot_metric_correlations
 
 ##
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
-
 
 ##
 
@@ -19,7 +17,6 @@ if __name__ == "__main__":
 
     folder_path = Path().home() / FOLDER
     param_file = folder_path / 'camera_rig.toml'
-    vol_path = folder_path / 'volume.toml'  # TODO: this should be included in the rig's metadata
 
     if not folder_path.is_dir():
         print(f"Folder not found: {folder_path}")
@@ -73,13 +70,15 @@ if __name__ == "__main__":
         weights=vis_mask_frame
     )
 
-    error_dict = rig.reprojection_metrics(
+    metrics_dict = rig.reprojection_metrics(
         points2d=points2d_frame,
         points3d=points3d,
         visibility_mask=vis_mask_frame,
         per_point=True
     )
-    per_point_dists = error_dict['mre_per_point']
+
+    per_point_dists = metrics_dict['mre_per_point']
+    parallax = metrics_dict.get('parallax_score', None)
 
     # Print stats
     print(f"\nReprojection errors (Frame {frame_idx})")
@@ -94,6 +93,9 @@ if __name__ == "__main__":
 
         print(f"  {cam.name:<15}: {stats}")
 
+    print(f"Global MRE: {metrics_dict['mre']:.4f} px")
+    print(f"Global STD: {metrics_dict['std']:.4f} px")
+
     # Find worst point for highlighting
     max_err_per_point = np.nanmax(per_point_dists, axis=0)
     if np.all(np.isnan(max_err_per_point)):
@@ -102,6 +104,7 @@ if __name__ == "__main__":
         worst_idx = np.nanargmax(max_err_per_point)
         print(f"Worst 3D point index: {worst_idx} (Error: {max_err_per_point[worst_idx]:.4f} px)")
 
+    # 3D Scene Plot
     visualise_calibration_scene(
         rig=rig,
         points3d=points3d,
@@ -109,9 +112,33 @@ if __name__ == "__main__":
         visibility_mask=vis_mask_frame,
         trust_volume=volume,
         point_errors=per_point_dists,
-        worst_point_idx=worst_idx,
         frustum_scale=0.5,
         orientation='upright',
-        title=f"Calibration Scene (Frame {frame_idx})"
+        title=f"3D Scene (Frame {frame_idx})"
     )
+
+    # Correlation dashboard
+    print("Plotting correlations...")
+    plot_metric_correlations(metrics_dict)
+
+    # Spatial analysis of parallax
+    if parallax is not None:
+        print("Plotting spatial parallax analysis...")
+        plot_spatial_metric(
+            points3d=points3d,
+            metric_values=parallax,
+            metric_name='Parallax score (higher is better)',
+            cmap='RdYlGn'
+        )
+
+    # Spatial analysis of error
+    print("Plotting spatial error analysis...")
+    plot_spatial_metric(
+        points3d=points3d,
+        metric_values=per_point_dists,
+        metric_name='Reprojection error (px)',
+        cmap='turbo',
+        vmax=5.0  # clip extreme outliers for better contrast
+    )
+
     plt.show()
