@@ -626,7 +626,7 @@ class MultiviewCalibrationTool:
 
         model = self.rig.distortion_model
 
-        reproj, mask = project_to_cameras(
+        reproj = project_to_cameras(
             points3d=world_pts,
             T_w2c=T_w2c_new,
             K=K_subset,
@@ -634,12 +634,12 @@ class MultiviewCalibrationTool:
             distortion_model=model
         )
 
-        errors_dict = reprojection_metrics(
+        metrics_dict = reprojection_metrics(
             frame_data.points2d,
             reproj,
-            visibility_mask=frame_data.visibility_mask.astype(bool) & mask.astype(bool)
+            visibility_mask=frame_data.visibility_mask.astype(bool)
         )
-        frame_rms = errors_dict['rms_euclidean']
+        frame_rms = metrics_dict['rms_euclidean']
 
         if frame_rms > self._max_frame_rms_threshold:
             logger.debug(f"[QUALITY_REJECT] Frame {frame_data.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
@@ -788,8 +788,8 @@ class MultiviewCalibrationTool:
         points_in_world = transform_points(self._object_points, self._current_object_pose)
 
         # Project world -> image
-        proj_points, valid_mask = self.rig[cam_id].project(points_in_world)
-        proj_points[~valid_mask] = np.nan
+        proj_points = self.rig[cam_id].project(points_in_world)
+
         return proj_points
 
     def clear_samples(self):

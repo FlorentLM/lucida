@@ -253,14 +253,15 @@ class MonocularCalibrationTool:
 
         if type(self.calibration_board) == CharucoBoard:
             # Flatten to check collinearity (OpenCV logic)
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), self._current_points_ids.flatten()):
+            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(),
+                                                     self._current_points_ids.flatten()):
                 self._pose_valid = False
                 return False
 
         object_points_subset = self.calibration_board.object_points[self._current_points_ids]
 
         # Points are (1, N, 2) for solve_pnp's internal cv call
-        success, T_b2c, errors_dict = solve_pnp(
+        success, T_b2c, metrics_dict = solve_pnp(
             points3d=object_points_subset,
             points2d=self._current_image_points,
             K=self.camera.K,
@@ -271,7 +272,7 @@ class MonocularCalibrationTool:
         if success:
             with self.camera.extrinsics.locked():
                 self.camera.extrinsics.T = T_b2c
-                self.camera.extrinsics.rms = errors_dict.get('rms_euclidean')
+                self.camera.extrinsics.rms = metrics_dict.get('rms_euclidean')
             self._pose_valid = True
             return True
         else:
@@ -292,8 +293,8 @@ class MonocularCalibrationTool:
 
         # CameraModel.project takes world points
         # In monocular pose estimation we treat the Board frame as the world frame, so we just pass the object points
-        proj_points, valid_mask = self.camera.project(self._points3d)
-        proj_points[~valid_mask] = np.nan
+        proj_points = self.camera.project(self._points3d)
+
         return proj_points
 
     def clear_samples(self):

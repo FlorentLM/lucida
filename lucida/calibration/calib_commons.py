@@ -165,18 +165,18 @@ def solve_pnp(
     T = compose_transform_matrix(rvec_xp, tvec_xp)
     T_flip = compose_transform_matrix(rvec_flip_xp, tvec_xp)
 
-    reproj, _ = project(points3d_xp, T, K_xp, D_xp)
-    reproj_flip, _ = project(points3d_xp, T_flip, K_xp, D_xp)
+    reproj = project(points3d_xp, T, K_xp, D_xp)
+    reproj_flip = project(points3d_xp, T_flip, K_xp, D_xp)
 
-    errors_dict = reprojection_metrics(points2d_xp, reproj)
-    errors_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
+    metrics_dict = reprojection_metrics(points2d_xp, reproj)
+    metrics_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
 
-    if errors_dict['rms_euclidean'] <= errors_dict_flip['rms_euclidean']:
-        best_error = errors_dict
+    if metrics_dict['rms_euclidean'] <= metrics_dict_flip['rms_euclidean']:
+        best_error = metrics_dict
     else:
         best_rvec = np.asarray(rvec_flip_xp)
         best_tvec = np.asarray(tvec_xp)  # tvec is the same
-        best_error = errors_dict_flip
+        best_error = metrics_dict_flip
 
     if refine_method and refine_method.lower() != 'none':
         try:
@@ -209,12 +209,12 @@ def solve_pnp(
             K_xp = xp.asarray(K)
             D_xp = xp.asarray(D)
 
-        final_reproj, _ = project(points3d_xp, T_final, K_xp, D_xp)
-        errors_dict_final = reprojection_metrics(points2d_xp, final_reproj)
+        final_reproj = project(points3d_xp, T_final, K_xp, D_xp)
+        metrics_dict_final = reprojection_metrics(points2d_xp, final_reproj)
     else:
-        errors_dict_final = best_error
+        metrics_dict_final = best_error
 
-    return True, T_final, errors_dict_final
+    return True, T_final, metrics_dict_final
 
 
 def calibrate_camera(
