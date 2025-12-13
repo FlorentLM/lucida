@@ -1,4 +1,5 @@
-from .backend import jit, xp, _tiny, _eps
+from typing import Union
+from .backend import jit, xp, _tiny, _eps, ArrayLike
 from .ops import skew_symmetric, normalize_vector
 
 
@@ -131,8 +132,8 @@ def rotation_vector(
 
 @jit
 def matrix_from_axis_angle(
-        angle_degrees: xp.ndarray,
-        axis: xp.ndarray
+        angle_degrees: Union[float, xp.ndarray],
+        axis: ArrayLike,
 ) -> xp.ndarray:
     """
     Creates rotation matrices from angle-axis representation.
@@ -144,7 +145,7 @@ def matrix_from_axis_angle(
     Returns:
         Rotation matrices (..., 3, 3)
     """
-    angle_degrees = xp.asarray(angle_degrees)
+    angle_degrees = xp.atleast_1d(angle_degrees)
     axis = xp.asarray(axis)
 
     theta = xp.deg2rad(angle_degrees)

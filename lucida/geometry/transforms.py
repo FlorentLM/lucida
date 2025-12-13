@@ -1,6 +1,6 @@
-from typing import Tuple
+from typing import Tuple, Union
 from .rotations import rotation_matrix, matrix_from_axis_angle, flip_rotation_180, rotation_vector
-from .backend import xp, jit
+from .backend import xp, jit, ArrayLike
 from .ops import homogenize
 
 
@@ -234,8 +234,8 @@ def invert_vectors(
 @jit
 def rotate_points(
         points3d: xp.ndarray,
-        angle_degrees: xp.ndarray,
-        axis: xp.ndarray,
+        angle_degrees: Union[float, xp.ndarray],
+        axis: ArrayLike,
 ) -> xp.ndarray:
     """
     Rotates 3D points around a specific axis.
@@ -256,8 +256,8 @@ def rotate_points(
 @jit
 def rotate_pose(
         T: xp.ndarray,
-        angle_degrees: xp.ndarray,
-        axis: xp.ndarray,
+        angle_degrees: Union[float, xp.ndarray],
+        axis: ArrayLike,
 ) -> xp.ndarray:
     """
     Rotates a pose matrix T by a global rotation defined by an axis and angle.
