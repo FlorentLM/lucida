@@ -265,9 +265,10 @@ def undistort(
 def project_to_normalized(
         points3d: xp.ndarray,
         T: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray]:
+) -> xp.ndarray:
     """
     Transforms 3D points to camera frame and projects them to the normalised plane.
+    Points behind the camera (z <= 0) are set to NaN.
     """
     target_batch_dim = points3d.ndim - 1
     T = align_batch_dims(target_batch_dim, T, data_dims=2)
@@ -279,18 +280,16 @@ def project_to_normalized(
 
     z = Xc[..., 2]
 
-    # Mask logic
-    valid_mask_bool = z > 1e-4
-    valid_mask = valid_mask_bool.astype(xp.float32)
+    # Check validity (z > epsilon)
+    is_valid_z = z > 1e-4
 
-    # Project
-    z_safe = xp.where(valid_mask_bool, z, 1.0)
-    x_norm_raw = Xc[..., :2] / z_safe[..., None]
+    # Avoid division by zero/negative
+    z_safe = xp.where(is_valid_z, z, 1.0)
 
-    # Zero out invalid points
-    x_norm = xp.where(valid_mask_bool[..., None], x_norm_raw, 0.0)
+    x_norm = Xc[..., :2] / z_safe[..., None]
 
-    return x_norm, valid_mask
+    # Mask invalid points with NaN
+    return xp.where(is_valid_z[..., None], x_norm, xp.nan)
 
 
 @partial(jit, static_argnames=['distortion_model'])
@@ -300,27 +299,26 @@ def project(
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
-) -> Tuple[xp.ndarray, xp.ndarray]:
+) -> xp.ndarray:
     """
     Projects points from a source coordinate system into the image plane of a camera.
 
     Args:
         points3d: Points in the source coordinate system (..., 3)
-        T: Transform matrix (source-to-camera) (..., 4, 4) or (..., 3, 4)
+        T: Transform matrix (source-to-camera) (..., 4, 4)
         K: Camera intrinsics matrix (..., 3, 3)
         D: Camera distortion coefficients (..., D)
         distortion_model: Distortion model string
 
     Returns:
-        image_points: Projected 2D points in the image plane (..., 2)
-        valid_mask: Boolean mask indicating points strictly in front of the camera (Z > 0)
+        points2d: Projected 2D points (..., 2). Invalid points are NaN.
     """
 
     # Transform and project to normalised plane
-    x_norm, valid_mask = project_to_normalized(points3d, T)
+    # (invalid points are already NaN here)
+    x_norm = project_to_normalized(points3d, T)
 
     # Apply Distortion
-    # dist_coeffs alignment happens inside here based on x.ndim
     points_distorted = distort(x_norm, D, distortion_model)
 
     # Apply intrinsics (denormalise)
@@ -332,7 +330,7 @@ def project(
 
     image_points = points_distorted * f + c
 
-    return image_points, valid_mask
+    return image_points
 
 
 def project_to_cameras(
@@ -341,7 +339,7 @@ def project_to_cameras(
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
-):
+) -> xp.ndarray:
     """
     Project points (N, 3) to C different cameras.
 
@@ -353,10 +351,9 @@ def project_to_cameras(
 
     Returns:
         points2d: (C, N, 2)
-        valid_mask: (C, N)
     """
-    obj_exp = points3d[None, ...]        # (1, N, 3)
-    T_exp = T_w2c[:, None, :, :]         # (C, 1, 4, 4)
+    obj_exp = points3d[None, ...]  # (1, N, 3)
+    T_exp = T_w2c[:, None, :, :]  # (C, 1, 4, 4)
     return project(obj_exp, T_exp, K, D, distortion_model)
 
 
@@ -366,7 +363,7 @@ def project_to_cameras_multi(
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
-) -> Tuple[xp.ndarray, xp.ndarray]:
+) -> xp.ndarray:
     """
     Projects P temporal snapshots of a point cloud into C camera views.
 
@@ -378,16 +375,15 @@ def project_to_cameras_multi(
 
     Returns:
         points2d: (C, P, N, 2)
-        valid_mask: (C, P, N)
     """
     if points3d.ndim == 2:
         obj_exp = points3d[None, None, ...]  # (1, 1, N, 3)
     else:
-        obj_exp = points3d[None, ...]        # (1, P, N, 3)
+        obj_exp = points3d[None, ...]  # (1, P, N, 3)
 
-    T_exp = T_w2c[:, None, None, :, :]       # (C, 1, 1, 4, 4)
-    K_exp = K[:, None, None, :, :]           # (C, 1, 1, 3, 3)
-    D_exp = D[:, None, None, :]              # (C, 1, 1, D)
+    T_exp = T_w2c[:, None, None, :, :]  # (C, 1, 1, 4, 4)
+    K_exp = K[:, None, None, :, :]  # (C, 1, 1, 3, 3)
+    D_exp = D[:, None, None, :]  # (C, 1, 1, D)
 
     return project(obj_exp, T_exp, K_exp, D_exp, distortion_model)
 
@@ -400,7 +396,7 @@ def project_with_object_pose(
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
-) -> Tuple[xp.ndarray, xp.ndarray]:
+) -> xp.ndarray:
     """
     Projects 3D points from an object's local frame into a camera view by
     composing object-to-world and world-to-camera transforms.
@@ -416,7 +412,6 @@ def project_with_object_pose(
 
     Returns:
         image_points: (..., 2)
-        valid_mask: (...)
     """
     target_dim = object_points3d.ndim - 1
     T_w2c = align_batch_dims(target_dim, T_w2c, 2)
@@ -433,7 +428,7 @@ def project_object_to_cameras(
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
-):
+) -> xp.ndarray:
     """
     Projects N object points through P object poses into C cameras.
 
@@ -446,7 +441,6 @@ def project_object_to_cameras(
 
     Returns:
         points2d: (C, P, N, 2)
-        valid_mask: (C, P, N)
     """
     # Expand for broadcasting: (C, 1, 4, 4) @ (1, P, 4, 4) -> (C, P, 4, 4)
     T_w2c_exp = T_w2c[:, None, :, :]
@@ -455,7 +449,7 @@ def project_object_to_cameras(
 
     # Expand for points dimension
     obj_exp = object_points3d[None, None, :, :]  # (1, 1, N, 3)
-    T_net_exp = T_net[:, :, None, :, :]          # (C, P, 1, 4, 4)
+    T_net_exp = T_net[:, :, None, :, :]  # (C, P, 1, 4, 4)
 
     if K.ndim == 3:
         K_exp = K[:, None, None, :, :]

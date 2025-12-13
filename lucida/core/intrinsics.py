@@ -30,6 +30,7 @@ class Intrinsics(Versioned, IOMixin):
     _K: xp.ndarray = field(init=False, repr=False)
     _D: xp.ndarray = field(init=False, repr=False)
     _image_size: Tuple[int, int] = field(init=False, repr=False)
+    _image_corners: xp.ndarray = field(init=False, repr=False)
     _model: DistortionModel = field(init=False, repr=False)
 
     _K_version: int = field(init=False, repr=False, default=0)
@@ -295,7 +296,12 @@ class Intrinsics(Versioned, IOMixin):
         arr = np.array(value, dtype=np.int32).flatten()
         if arr.size < 2:
             raise ValueError("Image size must be at least (width, height)")
-        self._image_size = (int(arr[0]), int(arr[1]))
+        w, h = int(arr[0]), int(arr[1])
+        self._image_size = w, h
+        self._image_corners = xp.array([
+            [0, 0], [w, 0], [w, h], [0, h],  # the 4 corners
+            [w / 2, h / 2]  # also the center
+        ], dtype=xp_float)
 
     @property
     @synchronized
@@ -442,7 +448,12 @@ class Intrinsics(Versioned, IOMixin):
     @width.setter
     @mutates
     def width(self, value):
-        self._image_size = (int(value), self._image_size[1])
+        w, h = int(value), self._image_size[1]
+        self._image_size = w, h
+        self._image_corners = xp.array([
+            [0, 0], [w, 0], [w, h], [0, h],
+            [w / 2, h / 2]
+        ], dtype=xp_float)
 
     @property
     @synchronized
@@ -452,7 +463,20 @@ class Intrinsics(Versioned, IOMixin):
     @height.setter
     @mutates
     def height(self, value):
-        self._image_size = (self._image_size[0], int(value))
+        w, h = self._image_size[0], int(value)
+        self._image_size = w, h
+        self._image_corners = xp.array([
+            [0, 0], [w, 0], [w, h], [0, h],
+            [w / 2, h / 2]
+        ], dtype=xp_float)
+
+    @property
+    @synchronized
+    def image_corners(self) -> xp.ndarray:
+        """
+        Returns the 5 points of the image plane (top-left, top-right, bottom-right, bottom-left, centre).
+        """
+        return self._image_corners
 
     @property
     @synchronized
@@ -481,7 +505,7 @@ class Intrinsics(Versioned, IOMixin):
         return xp.sqrt(xp.abs(xp.diag(self.covariance)))
 
     @synchronized
-    def scale(self, scale_factor: float) -> 'Intrinsics':
+    def rescale(self, scale_factor: float) -> 'Intrinsics':
         """
         Returns a new Intrinsics object scaled by the given factor.
         Useful for example when working with downsampled images.

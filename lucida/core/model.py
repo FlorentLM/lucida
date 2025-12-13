@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
-from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry.backend import xp, ArrayLike, xp_float
 from lucida.core.commons import CoordinateSystem, Versioned, IOMixin, synchronized
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
@@ -95,8 +95,7 @@ class CameraModel(Versioned, IOMixin):
             )
 
         if arr.shape[-1] == 3:
-            points2d, valid_mask = self.project(arr)
-            return xp.where(valid_mask[..., None], points2d, xp.nan)
+            return self.project(arr)
 
         return NotImplemented
 
@@ -385,6 +384,12 @@ class CameraModel(Versioned, IOMixin):
         self._intrinsics.distortion_model = value
         self._check_updates()
 
+    @property
+    @synchronized
+    def image_corners(self) -> xp.ndarray:
+        self._check_updates()
+        return self._intrinsics.image_corners
+
     # TODO: Maybe expose the other properties, but that's probably not super important
 
     @synchronized
@@ -449,7 +454,7 @@ class CameraModel(Versioned, IOMixin):
     # CameraModel exclusive methods
 
     @synchronized
-    def project(self, points3d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
+    def project(self, points3d: ArrayLike) -> xp.ndarray:
         """
         Projects world 3D points into this camera.
         """
@@ -555,12 +560,13 @@ class CameraModel(Versioned, IOMixin):
         return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
 
     @synchronized
-    def reprojection_errors(
+    def reprojection_metrics(
             self,
             points2d: ArrayLike,
             points3d: ArrayLike,
             visibility_mask: Optional[ArrayLike] = None,
-            per_point: bool = False
+            per_point: bool = False,
+            include_residuals: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
         """
         Computes reprojection errors for this specific camera.
@@ -570,29 +576,28 @@ class CameraModel(Versioned, IOMixin):
             points3d: 3D points to compare to (N, 3)
             visibility_mask: Optional mask (N,)
             per_point: If True, include per-point Mean Reprojection Error in output
+            include_residuals: If True, include signed residuals
 
         Returns:
             Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
             and optional per-point ('mre_per_point')
         """
+
         self._check_updates()
 
         points2d = xp.asarray(points2d)
         points3d = xp.asarray(points3d)
 
-        points2d_reprojected, valid_proj = self.project(points3d)
-
-        is_observed = xp.isfinite(points2d[..., 0])
-        final_mask = valid_proj & is_observed
-        if visibility_mask is not None:
-            final_mask = final_mask & xp.asarray(visibility_mask)
+        # Project 3D points
+        points2d_reprojected = self.project(points3d)
 
         return reprojection_metrics(
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
-            visibility_mask=final_mask,
+            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
             per_view_errors=False,
-            per_point_errors=per_point
+            per_point_errors=per_point,
+            return_residuals=include_residuals
         )
 
     @synchronized

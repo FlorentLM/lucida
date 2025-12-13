@@ -624,7 +624,7 @@ class CameraRig(Versioned, IOMixin):
             self,
             points3d: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-    ) -> Tuple[xp.ndarray, xp.ndarray]:
+    ) -> xp.ndarray:
         """
         Projects world 3D points into all cameras.
 
@@ -633,8 +633,8 @@ class CameraRig(Versioned, IOMixin):
             cameras: Optional, subset of cameras to use
 
         Returns:
-            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2)
-            valid_mask: Boolean mask for points in front of cameras (C, N) or (C, P, N)
+            points2d: Projected 2D points (C, N, 2) or (C, P, N, 2).
+                      Invalid points (behind camera) are NaN.
         """
         self._ensure_synced()
 
@@ -808,24 +808,22 @@ class CameraRig(Versioned, IOMixin):
             include_residuals: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
         """
-        Computes reprojection errors.
+        Computes reprojection metrics.
 
         Args:
             points2d: Observed 2D points (C, N, 2)
             points3d: Optional 3D points (N, 3). If None, they are triangulated
-            weights: Optional weights (C, N) used for both triangulation (if needed)
-                     and weighted error calculation.
+            weights: Optional weights (C, N) used for triangulation (if needed)
             visibility_mask: Optional mask (C, N)
             cameras: Optional, subset of cameras to use
             per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
-            per_point: If True, include per-point Mean Reprojection Error in output
-            include_residuals: If True, include signed residuals (dx, dy) in output
+            per_point: If True, include per-point metrics in output
+            include_residuals: If True, include signed residuals
 
         Returns:
             Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
-            and optional per-point ('mre_per_point') and per-view ('rms_per_view', 'mre_per_view') errors.
+            and optional per-point ('mre_per_point'), per-view ('rms_per_view', 'mre_per_view'), and residual values.
         """
-
         self._ensure_synced()
 
         points2d = xp.asarray(points2d)
@@ -836,28 +834,22 @@ class CameraRig(Versioned, IOMixin):
         else:
             cam_centres = self.centers
 
-        # Triangulate if needed
+        # Triangulate if no 3D points passed
         if points3d is None:
             points3d = self.triangulate(
                 points2d=points2d,
                 weights=weights,
                 cameras=cameras
             )
+        points3d = xp.asarray(points3d)
 
-        # Project
-        points2d_reprojected, valid_proj = self.project(points3d, cameras=cameras)
-
-        # Determine mask
-        is_observed = xp.isfinite(points2d[..., 0])
-        final_mask = valid_proj.astype(bool) & is_observed
-
-        if visibility_mask is not None:
-            final_mask = final_mask & xp.asarray(visibility_mask)
+        # Project 3D points to all cameras
+        points2d_reprojected = self.project(points3d, cameras=cameras)
 
         return reprojection_metrics(
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
-            visibility_mask=final_mask,
+            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
             per_view_errors=per_view,
             per_point_errors=per_point,
             return_residuals=include_residuals,
@@ -902,7 +894,7 @@ class CameraRig(Versioned, IOMixin):
             object_points3d: ArrayLike,
             T_o2w: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-    ) -> Tuple[xp.ndarray, xp.ndarray]:
+    ) -> xp.ndarray:
         """
         Projects object points through object poses into all cameras.
 
@@ -913,7 +905,6 @@ class CameraRig(Versioned, IOMixin):
 
         Returns:
             points2d: Projected 2D points (C, P, N, 2)
-            valid_mask: Boolean mask (C, P, N)
         """
 
         self._ensure_synced()
@@ -948,7 +939,7 @@ class CameraRig(Versioned, IOMixin):
 
         Args:
             points2d: 2D points per camera (C, N, 2)
-            depth: Depth values - scalar or (C, N) or (C,) per camera
+            depth: Depth values: scalar, or (C, N), or (C,) per camera
             cameras: Optional, subset of cameras to use
 
         Returns:
@@ -994,8 +985,8 @@ class CameraRig(Versioned, IOMixin):
             - If 'points2d' observations are provided, triangulates 3D points and computes
             bounds based on valid observations. Precise, but requires sparse data.
 
-            - If no observations are provided, projects uses the volume where the frustums overlap.
-           Useful for initializing volumes (NeRF/Voxel) without sparse features.
+            - If no observations are provided, uses the volume where the frustums overlap.
+           Useful for initialising volumes (NeRF/Voxel) without sparse features.
 
         Args:
             points2d: Optional observations (C, N, 2): if not provided, the frustum intersection is used
@@ -1014,13 +1005,16 @@ class CameraRig(Versioned, IOMixin):
 
         # Reprojection error mode
         if points2d is not None:
+            points2d = xp.asarray(points2d)
+            weights = xp.asarray(weights)
+
             points3d = self.triangulate(
                 points2d=points2d,
                 weights=weights,
             )
 
             # Compute errors for filtering
-            errors_dict = self.reprojection_metrics(
+            metrics_dict = self.reprojection_metrics(
                 points2d=points2d,
                 points3d=points3d,
                 per_point=True
@@ -1028,7 +1022,7 @@ class CameraRig(Versioned, IOMixin):
 
             return compute_bounds(
                 points3d=points3d,
-                errors=errors_dict['mre_per_point'],
+                errors=metrics_dict['mre_per_point'],
                 error_threshold=error_threshold,
                 method=method,
                 percentile=percentile,
@@ -1063,14 +1057,9 @@ class CameraRig(Versioned, IOMixin):
             depth_steps = xp.linspace(z_min, z_max, num=5)
 
             for cam in self._cameras:
-                w, h = cam.width, cam.height
-                cam_points = xp.array([
-                    [0, 0], [w, 0], [w, h], [0, h],  # the 4 corners
-                    [w / 2, h / 2]  # also the center
-                ], dtype=xp_float)
 
                 # Unproject to 3D rays (origins, directions)
-                _, rays_d = cam.raycast(cam_points)  # (5, 3)
+                _, rays_d = cam.raycast(cam.image_corners)  # (5, 3)
                 ray_o = cam.extrinsics.center  # (3,)
 
                 # Create 3D points along rays

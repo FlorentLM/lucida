@@ -166,17 +166,15 @@ def draw_cameras(
     for i, cam in enumerate(rig):
         col = colors[i]
 
-        # Get geometry in world coordinates
-        w, h = cam.image_size
-        corners_2d = np.array([[0, 0], [w, 0], [w, h], [0, h], [0, 0]], dtype=np.float32)
-
         # Returns (5, 3) in world space
-        frustum_world = cam.unproject(corners_2d, depth=depth[i])
+        frustum_world = cam.unproject(cam.image_corners, depth=depth[i])
         center_world = cam.center
 
         # Transform world -> mpl viz
         frustum_viz = transform_points(frustum_world, view_transform)
         center_viz = transform_points(center_world[None, :], view_transform)[0]
+        frustum_viz = np.asarray(frustum_viz)
+        center_viz = np.asarray(center_viz)
 
         ax.scatter(*center_viz, color=col, s=20)
         ax.text(*center_viz, s=f" {cameras_names[i]}", color=col, fontsize=8)
