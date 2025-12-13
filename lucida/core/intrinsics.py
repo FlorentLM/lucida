@@ -284,7 +284,7 @@ class Intrinsics(Versioned, IOMixin):
         """
         if not self.is_valid:
             return False
-        if self._K.diagonal()[:2] <= 1:
+        if xp.all(self._K.diagonal()[:2]) <= 1:
             return False
         return True
 
