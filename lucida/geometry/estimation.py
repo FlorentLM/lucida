@@ -1,6 +1,6 @@
 from functools import partial
 from typing import Tuple, Optional, Dict
-from .backend import jit, xp, lax, USE_JAX, vmap
+from .backend import jit, xp, lax, USE_JAX, vmap, _tiny
 from .ops import homogenize
 from .metrics import quaternion_distance
 
@@ -8,33 +8,53 @@ from .metrics import quaternion_distance
 @jit
 def align_rigid(
         points3d_A: xp.ndarray,
-        points3d_B: xp.ndarray
+        points3d_B: xp.ndarray,
+        weights: Optional[xp.ndarray] = None
 ) -> Tuple[xp.ndarray, xp.ndarray]:
     """
     Estimates the rigid transformation (rotation R, translation t) between two
-    sets of corresponding 3D points using the Kabsch algorithm.
+    sets of corresponding 3D points using the (weighted) Kabsch algorithm.
     Finds T such that: B ~ T(A) = R @ A + t
 
     Args:
         points3d_A: Source points (..., N, 3)
         points3d_B: Destination points (..., N, 3)
+        weights: Optional weights (..., N). If None, inferred from finite points.
 
     Returns:
         R: Rotation matrix (..., 3, 3)
         t: Translation vector (..., 3)
     """
 
-    # Compute centroids (N dim)
-    centroid_A = xp.mean(points3d_A, axis=-2, keepdims=True)
-    centroid_B = xp.mean(points3d_B, axis=-2, keepdims=True)
+    # Handle weights / masks
+    if weights is None:
+        # only use points where both A and B are valid
+        valid_A = xp.all(xp.isfinite(points3d_A), axis=-1)
+        valid_B = xp.all(xp.isfinite(points3d_B), axis=-1)
+        weights = (valid_A & valid_B).astype(points3d_A.dtype)
+    else:
+        weights = weights.astype(points3d_A.dtype)
+
+    # Normalize weights to sum to 1
+    total_weight = xp.sum(weights, axis=-1, keepdims=True)
+    w_norm = weights / (total_weight + _tiny)
+    w_norm_exp = w_norm[..., None]  # (..., N, 1)
+
+    # Compute weighted centroids
+    centroid_A = xp.sum(points3d_A * w_norm_exp, axis=-2, keepdims=True)
+    centroid_B = xp.sum(points3d_B * w_norm_exp, axis=-2, keepdims=True)
 
     # Center the points
     A_centered = points3d_A - centroid_A
     B_centered = points3d_B - centroid_B
 
-    # Compute Covariance Matrix H
-    # swap axes to perform the transpose of A_centered: (..., 3, N) @ (..., N, 3) -> (..., 3, 3)
-    H = xp.matmul(xp.swapaxes(A_centered, -1, -2), B_centered)
+    # Compute weighted covariance matrix H
+    # H = (A_centered)^T * W * (B_centered)
+    # (apply weights to one side before matmul)
+    A_weighted = A_centered * w_norm_exp
+
+    # swap axes to perform the transpose of A: (..., 3, N) @ (..., N, 3) -> (..., 3, 3)
+    H = xp.matmul(xp.swapaxes(A_weighted, -1, -2), B_centered)
 
     # Find the rotation using SVD
     U, S, Vt = xp.linalg.svd(H, full_matrices=False)
@@ -51,7 +71,6 @@ def align_rigid(
     s = xp.stack([ones, ones, xp.sign(det_R)], axis=-1)  # (..., 3)
 
     # Apply scaling to U before recomputing R
-    # U is (..., 3, 3), we want to scale the 3rd column
     s_mat = s[..., None, :]
     U_corrected = U * s_mat
 
@@ -71,29 +90,48 @@ def align_rigid(
 @jit
 def align_affine(
         points3d_A: xp.ndarray,
-        points3d_B: xp.ndarray
+        points3d_B: xp.ndarray,
+        weights: Optional[xp.ndarray] = None
 ) -> Tuple[xp.ndarray, xp.ndarray]:
     """
     Estimates the affine transformation (A, t) between two sets of corresponding 3D points.
-    Finds T such that: B ~ T(A) = A @ A.T + t. Uses linear least squares.
+    Finds T such that: B ~ T(A) = A @ A.T + t. Uses Weighted Linear Least Squares.
 
     Args:
         points3d_A: Source points (..., M, 3)
         points3d_B: Destination points (..., M, 3)
+        weights: Optional weights (..., M). If None, inferred from finite points.
 
     Returns:
         A_mat: The affine transformation matrix (..., 3, 3)
         t_vec: The translation vector (..., 3)
     """
 
+    # Weights
+    if weights is None:
+        valid_A = xp.all(xp.isfinite(points3d_A), axis=-1)
+        valid_B = xp.all(xp.isfinite(points3d_B), axis=-1)
+        weights = (valid_A & valid_B).astype(points3d_A.dtype)
+    else:
+        weights = weights.astype(points3d_A.dtype)
+
+    # Broadcast weights for element-wise multiplication with coordinates
+    # Weights need to be sqrt(w) for linear least squares design matrix
+    # X_weighted = sqrt(W) * X
+    w_sqrt = xp.sqrt(weights)[..., None]  # (..., M, 1)
+
     # Construct Design Matrix X: [x, y, z, 1]
     X = homogenize(points3d_A)  # (..., M, 4)
 
-    # Solve T = (X^T X)^-1 X^T B
-    XT = xp.swapaxes(X, -1, -2)  # (..., 4, M)
+    # Apply weights
+    X_w = X * w_sqrt
+    B_w = points3d_B * w_sqrt
 
-    XTX = xp.matmul(XT, X)
-    XTB = xp.matmul(XT, points3d_B)
+    # Solve T = (X^T X)^-1 X^T B
+    XT_w = xp.swapaxes(X_w, -1, -2)  # (..., 4, M)
+
+    XTX = xp.matmul(XT_w, X_w)
+    XTB = xp.matmul(XT_w, B_w)
 
     # Solve (..., 4, 4) * T = (..., 4, 3)
     eye_reg = xp.eye(4) * 1e-6  # small regularization to diagonal for stability
@@ -136,7 +174,7 @@ def weighted_median(
     cumsum = xp.cumsum(sorted_weights, axis=-1)
 
     # Handle total weight safely (keepdims to broadcast later)
-    total_weight = xp.take(cumsum, xp.array([-1]), axis=-1) # take last element of cumsum
+    total_weight = xp.take(cumsum, xp.array([-1]), axis=-1)  # take last element of cumsum
     target = 0.5 * total_weight
 
     # Find insertion point
@@ -156,8 +194,8 @@ def weighted_median(
 @jit
 def fill_missing_points(
         points3d: xp.ndarray,
-        visibility_mask: xp.ndarray,
-        points3d_theoretical: xp.ndarray
+        points3d_theoretical: xp.ndarray,
+        visibility_mask: Optional[xp.ndarray] = None
 ) -> xp.ndarray:
     """
     Fills in missing points in a cloud using a theoretical template.
@@ -165,14 +203,18 @@ def fill_missing_points(
 
     Args:
         points3d: Observed points (N, 3)
-        visibility_mask: Visibility (N,)
         points3d_theoretical: Template points (N, 3)
+        visibility_mask: Optional visibility (N,). If None, inferred from points3d.
 
     Returns:
         Completed point cloud (N, 3)
     """
 
     N = points3d.shape[0]
+
+    if visibility_mask is None:
+        visibility_mask = xp.all(xp.isfinite(points3d), axis=-1)
+
     mask = visibility_mask.astype(xp.float32)
 
     # Design matrix [X_th | 1]
@@ -265,14 +307,16 @@ def quaternion_average(
 
     Args:
         q_stack: Input quaternions (N, 4)
-        weights: Optional weights for each quaternion (N,). Defaults to uniform.
+        weights: Optional weights for each quaternion (N,). Defaults to uniform (checking finite).
 
     Returns:
         The averaged unit quaternion (4,)
     """
 
     if weights is None:
-        weights = xp.ones(q_stack.shape[0], dtype=q_stack.dtype)
+        # default to uniform, but mask out NaNs
+        valid = xp.all(xp.isfinite(q_stack), axis=-1)
+        weights = valid.astype(q_stack.dtype)
 
     # Normalise weights
     weights = weights / (xp.sum(weights) + 1e-8)
@@ -465,7 +509,7 @@ def compute_bounds(
     safe_counts = xp.maximum(counts, 1.0)
 
     # Reliability masking
-    mean_error = xp.where(counts > 0, sums / safe_counts, xp.inf) # (P, N) or (N,)
+    mean_error = xp.where(counts > 0, sums / safe_counts, xp.inf)  # (P, N) or (N,)
     reliable_mask = mean_error < error_threshold
 
     # Check if enough points (threshold of 4 for IQR)
@@ -475,7 +519,7 @@ def compute_bounds(
     # Filter points
     # Ensure proper broadcasting if points3d has temporal dim but mask does not
     pts_clean = xp.where(reliable_mask[..., None], points3d, xp.nan)
-    axes = tuple(range(pts_clean.ndim - 1)) # all axes except last, so either a cloud of N points or P, N points
+    axes = tuple(range(pts_clean.ndim - 1))  # all axes except last, so either a cloud of N points or P, N points
 
     # Compute bounds
     if method.lower() == 'percentile':
