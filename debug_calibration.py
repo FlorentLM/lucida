@@ -74,17 +74,24 @@ if __name__ == "__main__":
         points2d=points2d_frame,
         points3d=points3d,
         visibility_mask=vis_mask_frame,
-        per_point=True
+        per_point=True,
+        include_residuals=True
     )
 
-    per_point_dists = metrics_dict['mre_per_point']
+    per_point_mean_err = metrics_dict['mre_per_point'] # (N,)
+    residuals = metrics_dict['residuals']  # (C, N, 2)
+    per_obs_error = np.linalg.norm(residuals, axis=-1)  # (C, N)
+
     parallax = metrics_dict.get('parallax_score', None)
 
     # Print stats
     print(f"\nReprojection errors (Frame {frame_idx})")
     for i, cam in enumerate(rig):
-        cam_errs = per_point_dists[i, :]
-        valid_errs = cam_errs[~np.isnan(cam_errs)]
+        cam_errs = per_obs_error[i, :]
+
+        # Filter out invalid points (residuals for invalid points are 0.0, but mask handles it)
+        # Note: We use the visibility mask to select only valid observations
+        valid_errs = cam_errs[vis_mask_frame[i, :]]
 
         if len(valid_errs) > 0:
             stats = f"Mean={np.mean(valid_errs):.4f} px, Max={np.max(valid_errs):.4f} px"
@@ -96,13 +103,12 @@ if __name__ == "__main__":
     print(f"Global MRE: {metrics_dict['mre']:.4f} px")
     print(f"Global STD: {metrics_dict['std']:.4f} px")
 
-    # Find worst point for highlighting
-    max_err_per_point = np.nanmax(per_point_dists, axis=0)
-    if np.all(np.isnan(max_err_per_point)):
+    # Find worst point for highlighting (using the per-point average)
+    if np.all(np.isnan(per_point_mean_err)):
         worst_idx = None
     else:
-        worst_idx = np.nanargmax(max_err_per_point)
-        print(f"Worst 3D point index: {worst_idx} (Error: {max_err_per_point[worst_idx]:.4f} px)")
+        worst_idx = np.nanargmax(per_point_mean_err)
+        print(f"Worst 3D point index: {worst_idx} (Error: {per_point_mean_err[worst_idx]:.4f} px)")
 
     # 3D Scene Plot
     visualise_calibration_scene(
@@ -111,7 +117,8 @@ if __name__ == "__main__":
         points2d=points2d_frame,
         visibility_mask=vis_mask_frame,
         trust_volume=volume,
-        point_errors=per_point_dists,
+        point_errors=per_obs_error,  # per-obs errors (C, N) to color rays individually per camera
+        worst_point_idx=worst_idx,
         frustum_scale=0.5,
         orientation='upright',
         title=f"3D Scene (Frame {frame_idx})"
@@ -128,14 +135,16 @@ if __name__ == "__main__":
             points3d=points3d,
             metric_values=parallax,
             metric_name='Parallax score (higher is better)',
-            cmap='RdYlGn'
+            cmap='RdYlGn',
+            vmin=0.0,
+            vmax=1.0
         )
 
     # Spatial analysis of error
     print("Plotting spatial error analysis...")
     plot_spatial_metric(
         points3d=points3d,
-        metric_values=per_point_dists,
+        metric_values=per_point_mean_err,  # mean error per point (1D) because we are plotting 1 dot per 3D point
         metric_name='Reprojection error (px)',
         cmap='turbo',
         vmax=5.0  # clip extreme outliers for better contrast

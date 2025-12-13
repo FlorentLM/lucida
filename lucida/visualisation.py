@@ -573,6 +573,7 @@ def plot_spatial_metric(
         metric_values: ArrayLike,
         metric_name: str = 'Metric',
         cmap: str = 'viridis',
+        vmin: Optional[float] = None,
         vmax: Optional[float] = None,
         figsize: Tuple[int, int] = (15, 5)
 ) -> None:
@@ -588,27 +589,30 @@ def plot_spatial_metric(
     pts = pts[mask]
     vals = vals[mask]
 
+    if vmin is None:
+        vmin = np.nanpercentile(vals, 2) # robust min
+
     if vmax is None:
         vmax = np.nanpercentile(vals, 98) # robust max
 
     fig, axes = plt.subplots(1, 3, figsize=figsize)
 
     # XY view (top)
-    sc0 = axes[0].scatter(pts[:, 0], pts[:, 1], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    sc0 = axes[0].scatter(pts[:, 0], pts[:, 1], c=vals, cmap=cmap, s=10, alpha=0.7, vmin=vmin, vmax=vmax)
     axes[0].set_title(f"{metric_name} (Top view: XY)")
     axes[0].set_xlabel('X')
     axes[0].set_ylabel('Y')
     axes[0].axis('equal')
 
     # XZ view (side 1)
-    axes[1].scatter(pts[:, 0], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    axes[1].scatter(pts[:, 0], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmin=vmin, vmax=vmax)
     axes[1].set_title(f"{metric_name} (Side view: XZ)")
     axes[1].set_xlabel('X')
     axes[1].set_ylabel('Z')
     axes[1].axis('equal')
 
     # YZ view (side 2)
-    axes[2].scatter(pts[:, 1], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmax=vmax)
+    axes[2].scatter(pts[:, 1], pts[:, 2], c=vals, cmap=cmap, s=10, alpha=0.7, vmin=vmin, vmax=vmax)
     axes[2].set_title(f"{metric_name} (Side view: YZ)")
     axes[2].set_xlabel('Y')
     axes[2].set_ylabel('Z')
