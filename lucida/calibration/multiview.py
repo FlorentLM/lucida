@@ -12,7 +12,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
 from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor
-from lucida.geometry import (project_to_cameras, reprojection_errors, quaternion_average, average_qtposes,
+from lucida.geometry import (project_to_cameras, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points)
@@ -634,7 +634,7 @@ class MultiviewCalibrationTool:
             distortion_model=model
         )
 
-        errors_dict = reprojection_errors(
+        errors_dict = reprojection_metrics(
             frame_data.points2d,
             reproj,
             visibility_mask=frame_data.visibility_mask.astype(bool) & mask.astype(bool)

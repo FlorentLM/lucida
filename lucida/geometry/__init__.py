@@ -75,7 +75,7 @@ from .estimation import (
 
 # Metrics & distances
 from .metrics import (
-    reprojection_errors,
+    reprojection_metrics,
     quaternion_distance,
     angular_distance,
     pairwise_angular_distance,

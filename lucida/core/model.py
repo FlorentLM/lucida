@@ -7,7 +7,7 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
                              projection_matrix, triangulate_from_projections, fundamental_matrix,
-                             reprojection_errors)
+                             reprojection_metrics)
 
 
 @dataclass
@@ -587,7 +587,7 @@ class CameraModel(Versioned, IOMixin):
         if visibility_mask is not None:
             final_mask = final_mask & xp.asarray(visibility_mask)
 
-        return reprojection_errors(
+        return reprojection_metrics(
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
             visibility_mask=final_mask,

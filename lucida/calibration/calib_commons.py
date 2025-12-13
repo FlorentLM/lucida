@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import (project, reprojection_errors, compose_transform_matrix, rotation_matrix,
+from lucida.geometry import (project, reprojection_metrics, compose_transform_matrix, rotation_matrix,
                              rotation_vector, flip_rotation_180)
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 
@@ -168,8 +168,8 @@ def solve_pnp(
     reproj, _ = project(points3d_xp, T, K_xp, D_xp)
     reproj_flip, _ = project(points3d_xp, T_flip, K_xp, D_xp)
 
-    errors_dict = reprojection_errors(points2d_xp, reproj)
-    errors_dict_flip = reprojection_errors(points2d_xp, reproj_flip)
+    errors_dict = reprojection_metrics(points2d_xp, reproj)
+    errors_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
 
     if errors_dict['rms_euclidean'] <= errors_dict_flip['rms_euclidean']:
         best_error = errors_dict
@@ -210,7 +210,7 @@ def solve_pnp(
             D_xp = xp.asarray(D)
 
         final_reproj, _ = project(points3d_xp, T_final, K_xp, D_xp)
-        errors_dict_final = reprojection_errors(points2d_xp, final_reproj)
+        errors_dict_final = reprojection_metrics(points2d_xp, final_reproj)
     else:
         errors_dict_final = best_error
 

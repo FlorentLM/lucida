@@ -8,7 +8,7 @@ from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
 from lucida.core.model import CameraModel
 from lucida.geometry import (rotation_vector, invert_transform, unproject, undistort, pixels_to_rays,
                              transform_vectors, projection_matrix, fundamental_matrix, project_to_cameras,
-                             project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_errors,
+                             project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_metrics,
                              intersect_rays, compute_bounds, align_rigid)
 
 
@@ -796,7 +796,7 @@ class CameraRig(Versioned, IOMixin):
         return self._F_matrix_cache[idx_a, idx_b]
 
     @synchronized
-    def reprojection_errors(
+    def reprojection_metrics(
             self,
             points2d: ArrayLike,
             points3d: Optional[ArrayLike] = None,
@@ -804,7 +804,8 @@ class CameraRig(Versioned, IOMixin):
             visibility_mask: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
             per_view: bool = False,
-            per_point: bool = False
+            per_point: bool = False,
+            include_residuals: bool = False
     ) -> Dict[str, Union[float, xp.ndarray]]:
         """
         Computes reprojection errors.
@@ -818,16 +819,24 @@ class CameraRig(Versioned, IOMixin):
             cameras: Optional, subset of cameras to use
             per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
             per_point: If True, include per-point Mean Reprojection Error in output
+            include_residuals: If True, include signed residuals (dx, dy) in output
 
         Returns:
             Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
             and optional per-point ('mre_per_point') and per-view ('rms_per_view', 'mre_per_view') errors.
         """
+
         self._ensure_synced()
 
         points2d = xp.asarray(points2d)
 
-        # Triangulate if no 3D points passed
+        if cameras is not None:
+            subset_idx = self._resolve_subset_indices(cameras)
+            cam_centres = self.centers[subset_idx]
+        else:
+            cam_centres = self.centers
+
+        # Triangulate if needed
         if points3d is None:
             points3d = self.triangulate(
                 points2d=points2d,
@@ -835,26 +844,26 @@ class CameraRig(Versioned, IOMixin):
                 cameras=cameras
             )
 
-        points3d = xp.asarray(points3d)
-
-        # Project 3D points to all cameras
+        # Project
         points2d_reprojected, valid_proj = self.project(points3d, cameras=cameras)
 
-        # Determine validity
-        # Must be geometrically valid (in front of camera) and observed in the input (not NaN)
+        # Determine mask
         is_observed = xp.isfinite(points2d[..., 0])
         final_mask = valid_proj.astype(bool) & is_observed
 
         if visibility_mask is not None:
             final_mask = final_mask & xp.asarray(visibility_mask)
 
-        # Calculate errors
-        return reprojection_errors(
+        return reprojection_metrics(
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
             visibility_mask=final_mask,
             per_view_errors=per_view,
-            per_point_errors=per_point
+            per_point_errors=per_point,
+            return_residuals=include_residuals,
+            points3d=points3d,
+            camera_centers=cam_centres,
+            view_axis=0, # Cameras are axis 0
         )
 
     @synchronized
@@ -1011,7 +1020,7 @@ class CameraRig(Versioned, IOMixin):
             )
 
             # Compute errors for filtering
-            errors_dict = self.reprojection_errors(
+            errors_dict = self.reprojection_metrics(
                 points2d=points2d,
                 points3d=points3d,
                 per_point=True
