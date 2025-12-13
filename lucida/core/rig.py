@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
+from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, Literal
 import warnings
 from collections import Counter
 
@@ -112,6 +112,20 @@ class CameraRig(Versioned, IOMixin):
         # Reading len of a tuple is atomic, but for consistency:
         with self._lock:
             return len(self._cameras)
+
+    @synchronized
+    def __matmul__(self, matrix: ArrayLike) -> 'CameraRig':
+        """
+        Returns a new Rig transformed by the matrix.
+        Usage: new_rig = old_rig @ transform_matrix
+        """
+        arr = xp.asarray(matrix)
+        if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
+            new_rig = self.copy()
+            new_rig.transform(arr)
+            return new_rig
+
+        return NotImplemented
 
     @synchronized
     def get_index(self, key: str) -> int:
@@ -1204,6 +1218,60 @@ class CameraRig(Versioned, IOMixin):
                 cam.T = cam.T @ M_inv
 
         return aligned_rig
+
+    @mutates
+    def transform(self, matrix: ArrayLike) -> None:
+        """
+        Applies a rigid transformation to the entire rig in-place.
+        """
+        M = xp.asarray(matrix, dtype=xp_float)
+
+        for cam in self._cameras:
+            cam.transform(M)
+
+    @mutates
+    def set_origin(self, target: Union[str, int, Literal['scene'], Sequence[float]]) -> None:
+        """
+        Moves the current rig's world origin (0, 0, 0) to a specific target.
+
+        Args:
+            target:
+                - str/int: Name or index of a camera. That camera becomes (0, 0, 0)
+                - 'scene': Computes the intersection of all optical axes (look-at point)
+                - Sequence[float]: A (3,) vector to become the new origin (keeping rotation)
+        """
+
+        # Case: Scene center (look-at point)
+        if isinstance(target, str) and target == 'scene':
+            pp = xp.stack([cam.c for cam in self._cameras])
+            scene_center = self.intersect_rays(pp)
+
+            M = xp.eye(4, dtype=xp_float)
+            M[:3, 3] = scene_center
+
+            self.transform(M)
+            self.metadata['origin'] = f"lookat:{scene_center.tolist()}"
+
+        # Case: Specific camera becomes origin
+        elif isinstance(target, (str, int)):
+            idx = self._resolve_idx(target)
+
+            M = self._cameras[idx].extrinsics.T_c2w
+
+            self.transform(M)
+            self.metadata['origin'] = f"camera:{self._cameras[idx].name}"
+
+        # Case: Custom coordinate
+        elif len(target) == 3:
+            vec = xp.asarray(target, dtype=xp_float)
+            M = xp.eye(4, dtype=xp_float)
+            M[:3, 3] = vec
+
+            self.transform(M)
+            self.metadata['origin'] = f"coords:{vec.tolist()}"
+
+        else:
+            raise ValueError(f"Unknown target type for set_origin: {target}")
 
     @synchronized
     def to_dict(self) -> dict:

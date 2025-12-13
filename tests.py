@@ -835,6 +835,126 @@ def test_rig_name_collision_renaming():
     print("✓ test_rig_name_collision_renaming passed")
 
 
+def test_transform_logic():
+    """
+    Test the rigid transformation logic: T_new = T_old @ M.
+    Interpretation: M is the transform from *new* 'world' to old 'world'.
+    """
+
+    # Initial state: Camera at World (0, 0, 0) facing +Z (OpenCV style)
+    # T_w2c is Identity
+    cam = CameraModel(
+        Intrinsics.from_specs((100, 100), 10, sensor='Full frame'),
+        Extrinsics(tvec=[0, 0, 0])
+    )
+
+    # We want to move the origin to X=10
+    # So the 'old origin' (where the camera is) is now at X=-10 in the new frame
+    # M (new -> old) must represent a translation of +10 along X
+    # P_old = P_new + 10  =>  P_new = P_old - 10
+
+    M = xp.eye(4)
+    M[0, 3] = 10.0  # translation +10 X
+
+    # Test in-place transform
+    cam.transform(M)
+
+    # Camera was at 0. Now it should be at -10 relative to new origin.
+    # T_w2c acts on points: P_cam = T * P_new.
+    # P_new(0) = -10. T * (-10) should be 0 (since camera is physically there).
+    # Check tvec_c2w (Camera Center in World coords)
+    assert xp.allclose(cam.tvec_c2w, [-10, 0, 0])
+
+    # Test __matmul__ operator (new object)
+    # Reset
+    cam = CameraModel(
+        Intrinsics.from_specs((100, 100), 10, sensor='Full frame'),
+        Extrinsics(tvec=[0, 0, 0])
+    )
+
+    # Apply same transform via operator
+    new_cam = cam @ M
+
+    assert xp.allclose(new_cam.tvec_c2w, [-10, 0, 0])
+    # Original should be untouched
+    assert xp.allclose(cam.tvec_c2w, [0, 0, 0])
+
+    print("✓ test_transform_logic passed")
+
+
+def test_rig_set_origin():
+    """
+    Test setting the rig origin to a camera, a coordinate, or the scene center.
+    Also verifies that the Rig lazy-sync mechanism works after transforms.
+    """
+
+    intr = Intrinsics.from_specs((1000, 1000), 10.0, sensor='Full frame')
+
+    # Cam A at [10, 0, 0]
+    # Cam B at [20, 0, 0]
+    # Look-at point (intersection) at [15, 0, 100]
+
+    # To look at [15, 0, 100], cams need rotation.
+    # For simplicity, let's keep rotation identity (looking +Z)
+    # and just place "scene center" at [15, 0, 100] manually for the test logic.
+
+    cA = CameraModel(intr.copy(), Extrinsics(tvec=[10, 0, 0], convention='c2w'), name="A")  # x=10 in world coords
+    cB = CameraModel(intr.copy(), Extrinsics(tvec=[20, 0, 0], convention='c2w'), name="B")  # x=20 in world coords
+
+    rig = CameraRig([cA, cB])
+
+    # Set origin to Camera A
+    rig.set_origin("A")
+
+    # Cam A should now be at [0, 0, 0] (Identity)
+    assert xp.allclose(rig['A'].tvec_c2w, [0, 0, 0])
+    assert xp.allclose(rig['A'].T, xp.eye(4))
+
+    # Cam B should maintain relative distance (was +10 from A, should still be +10)
+    assert xp.allclose(rig['B'].tvec_c2w, [10, 0, 0])
+
+    # Verify metadata update
+    assert rig.metadata.get('origin') == 'camera:A'
+
+    # Verify stack sync: rig.T should reflect the new values immediately
+    assert xp.allclose(rig.T[0], xp.eye(4))
+
+    # Set origin to vector
+    # Move origin to [10, 0, 0]
+    # Current B is at [10, 0, 0], so B should become [0, 0, 0]
+    rig.set_origin([10, 0, 0])
+
+    assert xp.allclose(rig['B'].tvec_c2w, [0, 0, 0], atol=1e-6)
+    assert xp.allclose(rig['A'].tvec_c2w, [-10, 0, 0], atol=1e-6)
+
+    # Set origin to scene center
+    # Cam Left at [-10, 0, 0] looking at [0, 0, 10]
+    # Cam Right at [10, 0, 0] looking at [0, 0, 10]
+
+    # Simple setup where optical axes are parallel Z+
+    # Fake the intersection test by putting cams symmetric around 0
+    c_left = CameraModel(intr.copy(), Extrinsics(tvec=[10, 0, 0]), name="L")  # pos -10
+    c_right = CameraModel(intr.copy(), Extrinsics(tvec=[-10, 0, 0]), name="R")  # pos +10
+
+    rig_scene = CameraRig([c_left, c_right])
+
+    # If we raycast centers now, they are parallel (infinite intersection)
+    # But intersect_rays handles this by finding the midpoint of the closest approach
+
+    # With parallel rays at x=-10 and x=10, intersection is at x=0
+    rig_scene.set_origin('scene')
+
+    # Verify it ran without error and updated metadata
+    assert rig_scene.metadata['origin'].startswith('lookat')
+
+    # Verify centers are still symmetric
+    c1 = rig_scene['L'].tvec_c2w
+    c2 = rig_scene['R'].tvec_c2w
+    assert xp.allclose(c1 + c2, [0, 0, 0], atol=1e-5)  # sum should be 0 if symmetric
+
+    print("✓ test_rig_set_origin passed")
+
+
 def test_no_unnecessary_P_recomputation():
     """Test that P matrix is not recomputed when only D changes."""
 
@@ -1229,6 +1349,8 @@ if __name__ == '__main__':
     test_rig_init_duplicate_instances()
     test_rig_add_duplicate_instance()
     test_rig_name_collision_renaming()
+    test_transform_logic()
+    test_rig_set_origin()
     print("\n✓ All basic functionality tests passed!")
 
     print("\nRunning thread safety tests...\n")

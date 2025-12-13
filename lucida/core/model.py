@@ -77,23 +77,20 @@ class CameraModel(Versioned, IOMixin):
         """
 
         if isinstance(other, Extrinsics):
-            return CameraModel(
-                intrinsics=self.intrinsics.copy(),
-                extrinsics=self.extrinsics @ other,
-                name=self.name,
-                metadata=self.metadata.copy()
-            )
+            # Composition
+            new_cam = self.copy()
+            new_cam.transform(other.T)
+            return new_cam
 
         arr = xp.asarray(other)
 
+        # Transformation by matrix
         if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
-            return CameraModel(
-                intrinsics=self.intrinsics.copy(),
-                extrinsics=self.extrinsics @ arr,
-                name=self.name,
-                metadata=self.metadata.copy()
-            )
+            new_cam = self.copy()
+            new_cam.transform(arr)
+            return new_cam
 
+        # Point projection
         if arr.shape[-1] == 3:
             return self.project(arr)
 
@@ -412,6 +409,11 @@ class CameraModel(Versioned, IOMixin):
     central_point = c
     w2c = world_to_cam
     c2w = cam_to_world
+
+    @synchronized
+    def transform(self, matrix: ArrayLike) -> None:
+        """Applies a rigid transformation to the camera in-place."""
+        self.extrinsics.transform(matrix)
 
     @synchronized
     def rescale(self, scale_factor: float) -> 'CameraModel':

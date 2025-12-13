@@ -115,8 +115,8 @@ class Extrinsics(Versioned, IOMixin):
             Composition: T_combined = T_outer @ T_inner
             Transformation: points_cam = T_w2c @ points_world
         """
-
         if isinstance(other, Extrinsics):
+            # Composition of two Extrinsics objects
             return Extrinsics(
                 T=self.T @ other.T,
                 convention='w2c',
@@ -125,16 +125,13 @@ class Extrinsics(Versioned, IOMixin):
 
         arr = xp.asarray(other)
 
-        # Transformation matrix (composition)
+        # Transformation by matrix (composition): returns a new object
         if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
-            # we assume this is a Transform, not 4 points
-            return Extrinsics(
-                T=self.T @ arr,
-                convention='w2c',
-                metadata=self.metadata.copy()
-            )
+            new_obj = self.copy()
+            new_obj.transform(arr)
+            return new_obj
 
-        # Points (N, 3)
+        # Point projection  (N, 3)
         if arr.shape[-1] == 3:
             return self.world_to_cam(arr)
 
@@ -337,6 +334,17 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def inverse(self) -> 'Extrinsics':
         return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
+
+    @mutates
+    def transform(self, matrix: ArrayLike) -> None:
+        """
+        Applies a rigid transformation to the extrinsics in-place.
+        """
+        M = xp.asarray(matrix, dtype=xp_float)
+        if M.shape != (4, 4):
+            raise ValueError(f"Transformation matrix must be 4x4, got {M.shape}")
+
+        self.T = self.T @ M
 
     @classmethod
     def _convert_coords(cls, T_w2c: ArrayLike, target: CoordinateSystem = 'opengl') -> xp.ndarray:
