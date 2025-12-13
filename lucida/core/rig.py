@@ -1207,37 +1207,20 @@ class CameraRig(Versioned, IOMixin):
 
     @synchronized
     def to_dict(self) -> dict:
-        return {
-            'cameras': [cam.to_dict() for cam in self._cameras],
-            'metadata': self.metadata
+        data = {
+            'cameras': [cam.to_dict() for cam in self._cameras]
         }
+
+        if self.metadata:
+            data['metadata'] = self.metadata
+
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> 'CameraRig':
-
-        # Extract definitions if they exist
-        defs = data.get('definitions', {}).get('intrinsics', {})
-
         cams = []
-        for c_data_raw in data.get('cameras', []):
 
-            c_data = c_data_raw.copy()
-
-            # Check if intrinsics is a reference string
-            if isinstance(c_data.get('intrinsics'), str):
-                ref_key = c_data['intrinsics']
-
-                if ref_key not in defs:
-                    raise KeyError(f"Intrinsics profile '{ref_key}' not found in [definitions]")
-
-                # Copy the profile data into the camera dict
-                c_data['intrinsics'] = defs[ref_key].copy()
-
-                # Store the profile name in metadata to preserve it when saving later
-                if 'metadata' not in c_data['intrinsics']:
-                    c_data['intrinsics']['metadata'] = {}
-                c_data['intrinsics']['metadata']['profile_name'] = ref_key
-
+        for c_data in data.get('cameras', []):
             cams.append(CameraModel.from_dict(c_data))
 
         return cls(

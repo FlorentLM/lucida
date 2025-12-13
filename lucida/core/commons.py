@@ -177,6 +177,7 @@ def synchronized(func):
 
 T = TypeVar('T', bound='IOMixin')
 
+
 class IOMixin(ABC):
     """Adds toml save/load capabilities to camera objects."""
 
@@ -201,21 +202,14 @@ class IOMixin(ABC):
         """
         data = self.to_dict()
 
-        # Wrap structure based on class type
-        if self.__class__.__name__ == 'CameraRig':
-            # Rig already returns {'cameras': [...], 'metadata': ...}
-            # Just map 'cameras' to TOML array of tables
-            pass
-        if self.__class__.__name__ == 'CameraModel':
-            data = {'camera': data}
-        elif self.__class__.__name__ == 'Intrinsics':
-            data = {'intrinsics': data}
-
         special_precisions = {
             'covariance': 12
         }
 
-        data.get('metadata', {})['last_modified'] = datetime.datetime.now().isoformat()
+        # Ensure metadata exists and update timestamp
+        if 'metadata' not in data:
+            data['metadata'] = {}
+        data['metadata']['last_modified'] = datetime.datetime.now().isoformat()
 
         clean_data = self._sanitize_for_toml(data, precision, special_precisions)
         toml_str = self._dump_formatted_toml(clean_data)
@@ -224,23 +218,21 @@ class IOMixin(ABC):
 
     @classmethod
     def load(cls: Type[T], path: Union[Path, str], camera_name: str = None):
-
+        """
+        Loads object from TOML.
+        Automatically detects structure based on keys present.
+        """
         data = rtoml.loads(Path(path).read_text(encoding="utf-8"))
 
         # Loading a Rig
         if cls.__name__ == 'CameraRig':
-            if 'cameras' not in data:
-                raise ValueError("File does not contain a 'cameras' array.")
-            return cls.from_dict(data)
+            if 'cameras' in data:
+                return cls.from_dict(data)
+            raise ValueError(f"File {path} does not look like a CameraRig (missing 'cameras' array).")
 
-        # Loading a specific CameraModel
+        # Loading a CameraModel
         if cls.__name__ == 'CameraModel':
-
-            # Case: Single camera file
-            if 'camera' in data:
-                return cls.from_dict(data['camera'])
-
-            # Case: Rig file, find by name
+            # Case: it's a Rig file, find specific camera
             if 'cameras' in data:
                 if camera_name is None:
                     # If only one camera exists return it, otherwise error
@@ -253,17 +245,28 @@ class IOMixin(ABC):
                     return cls.from_dict(match)
                 raise KeyError(f"Camera '{camera_name}' not found in file.")
 
-        # Loading Intrinsics independently
+            # Case: it's a single Camera file (look for child components)
+            target_data = data.get('camera', data)
+
+            if 'intrinsics' in target_data and 'extrinsics' in target_data:
+                return cls.from_dict(target_data)
+
+            raise ValueError(f"File {path} does not look like a CameraModel.")
+
+        # Loading Intrinsics
         if cls.__name__ == 'Intrinsics':
-            # Case: Direct file
+            # Case: Flat file (K, D at root) or wrapped [intrinsics]
+            target_data = data.get('intrinsics', data)
+            if 'K' in target_data and 'D' in target_data:
+                return cls.from_dict(target_data)
+
+            # Case: Inside a CameraModel file
+            if 'camera' in data:
+                return cls.from_dict(data['camera']['intrinsics'])
             if 'intrinsics' in data:
                 return cls.from_dict(data['intrinsics'])
 
-            # Case: Inside a 'camera' block
-            if 'camera' in data and 'intrinsics' in data['camera']:
-                return cls.from_dict(data['camera']['intrinsics'])
-
-            # Case: Deep inside a rig
+            # Case: inside a Rig file
             if 'cameras' in data:
                 if camera_name is None and len(data['cameras']) > 1:
                     raise ValueError("Specify 'camera_name' to load intrinsics from a rig file.")
@@ -274,6 +277,13 @@ class IOMixin(ABC):
                     if not target: raise KeyError(f"Camera '{camera_name}' not found.")
 
                 return cls.from_dict(target['intrinsics'])
+
+        # Loading Extrinsics
+        if cls.__name__ == 'Extrinsics':
+            # Similar to Intrinsics, look for 'T' or 'R'/'tvec'
+            target_data = data.get('extrinsics', data)
+            if 'T' in target_data or ('R' in target_data and 'tvec' in target_data):
+                return cls.from_dict(target_data)
 
         raise ValueError(f"Could not parse {cls.__name__} from {path}")
 

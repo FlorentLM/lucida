@@ -958,59 +958,6 @@ def test_io_rig_full():
     print("✓ test_io_rig_full passed")
 
 
-def test_io_rig_profiles():
-    """Test loading a Rig that uses 'definitions' and string references (The Profile Pattern)."""
-
-    # Manually create a TOML file with profiles
-    toml_content = """
-    [definitions.intrinsics.standard_lens]
-    model = "standard"
-    image_size = [1000, 1000]
-    K = [[500.0, 0.0, 500.0], [0.0, 500.0, 500.0], [0.0, 0.0, 1.0]]
-    D = [0.0, 0.0, 0.0, 0.0, 0.0]
-    metadata = { sensor = "profile_sensor" }
-
-    [[cameras]]
-    name = "cam_A"
-    intrinsics = "standard_lens"
-    [cameras.extrinsics]
-    tvec = [0.0, 0.0, 0.0]
-    rvec = [0.0, 0.0, 0.0]
-
-    [[cameras]]
-    name = "cam_B"
-    intrinsics = "standard_lens"
-    [cameras.extrinsics]
-    tvec = [100.0, 0.0, 0.0]
-    rvec = [0.0, 0.0, 0.0]
-    """
-
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.toml', delete=False) as tmp:
-        tmp.write(toml_content)
-        tmp_path = Path(tmp.name)
-
-    try:
-        loaded_rig = CameraRig.load(tmp_path)
-
-        # Check if intrinsics were correctly expanded
-        assert loaded_rig['cam_A'].fx == 500.0
-        assert loaded_rig['cam_B'].fx == 500.0
-        assert loaded_rig['cam_A'].width == 1000
-
-        # Check if they are distinct objects (deep copied)
-        loaded_rig['cam_A'].fx = 600.0
-        assert loaded_rig['cam_B'].fx == 500.0, "Profiles should be copied, not shared by reference after load"
-
-        # Check metadata
-        assert loaded_rig['cam_B'].intrinsics.metadata['sensor'] == "profile_sensor"
-
-    finally:
-        if tmp_path.is_file():
-            os.remove(tmp_path)
-
-    print("✓ test_io_rig_profiles passed")
-
-
 def test_io_partial_loading():
     """Test loading just one component from a full Rig file."""
 
@@ -1305,7 +1252,6 @@ if __name__ == '__main__':
     test_io_intrinsics_simple()
     test_io_cameramodel_nested()
     test_io_rig_full()
-    test_io_rig_profiles()
     test_io_partial_loading()
     print("\n✓ All IO tests passed!")
 

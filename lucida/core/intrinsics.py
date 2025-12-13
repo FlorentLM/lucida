@@ -617,11 +617,17 @@ class Intrinsics(Versioned, IOMixin):
             'D': np.asarray(self._D).tolist(),
             'image_size': list(self._image_size),
             'distortion_model': self._model,
-            'stats': self.stats,
-            'metadata': self.metadata
         }
+
         if self.covariance is not None:
             data['covariance'] = np.array(self.covariance).tolist()
+
+        if self.stats:
+            data['stats'] = self.stats
+
+        if self.metadata:
+            data['metadata'] = self.metadata
+
         return data
 
     @classmethod

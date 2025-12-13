@@ -622,12 +622,16 @@ class CameraModel(Versioned, IOMixin):
 
     @synchronized
     def to_dict(self) -> dict:
-        return {
+        data = {
             'intrinsics': self.intrinsics.to_dict(),
             'extrinsics': self.extrinsics.to_dict(),
             'name': self.name,
-            'metadata': self.metadata
         }
+
+        if self.metadata:
+            data['metadata'] = self.metadata
+
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> 'CameraModel':

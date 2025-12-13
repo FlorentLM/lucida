@@ -391,12 +391,18 @@ class Extrinsics(Versioned, IOMixin):
             'T': np.array(self._T).tolist(),
             'rvec': np.array(rotation_vector(self._T[:3, :3])).tolist(),
             'tvec': np.array(self._T[:3, 3]).tolist(),
-            'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),  # helpful to save this too
-            'stats': self.stats,
-            'metadata': self.metadata
+            'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),
         }
+
         if self.covariance is not None:
             data['covariance'] = np.array(self.covariance).tolist()
+
+        if self.stats:
+            data['stats'] = self.stats
+
+        if self.metadata:
+            data['metadata'] = self.metadata
+
         return data
 
     @classmethod
