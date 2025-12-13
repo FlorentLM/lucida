@@ -304,7 +304,7 @@ def test_resolution_scaling():
     assert intr.fx == 1000.0
 
     # Scale factor (downsample by half)
-    scaled = intr.scale(0.5)
+    scaled = intr.rescale(0.5)
 
     assert scaled.width == 500
     assert scaled.height == 250
@@ -331,7 +331,7 @@ def test_resolution_scaling():
 
     # CameraModel Wrapper
     cam = CameraModel(intr, Extrinsics())
-    cam_small = cam.scale(0.1)
+    cam_small = cam.rescale(0.1)
     assert cam_small.width == 100
 
     print("✓ test_resolution_scaling passed")
@@ -1064,20 +1064,20 @@ def test_cameramodel_projection_roundtrip():
     P_world = xp.array([0.0, 0.0, 10.0])  # 10 units away on Z axis
 
     # Project
-    uv, valid = cam.project(P_world)
+    uv = cam.project(P_world)
 
-    assert valid, "Point should be visible"
+    assert xp.all(xp.isfinite(uv)), "Point should be visible"
     assert xp.allclose(uv, [500.0, 500.0]), f"Center projection failed. Got {uv}"
 
     # Define 3D point off-center
     # X=10, Z=10 -> x/z = 1 -> u = 500*1 + 500 = 1000
     P_corner = xp.array([10.0, 10.0, 10.0])
-    uv_corner, valid_corner = cam.project(P_corner)
+    uv_corner = cam.project(P_corner)
 
     assert xp.allclose(uv_corner, [1000.0, 1000.0]), f"Corner projection failed. Got {uv_corner}"
 
     # Unproject (Back-projection)
-    # We need the depth of the point to unproject correctly
+    # need the depth of the point to unproject correctly
     P_recovered = cam.unproject(uv_corner, depth=10.0)
 
     assert xp.allclose(P_recovered, P_corner), f"Round trip failed. Orig: {P_corner}, Rec: {P_recovered}"
@@ -1090,9 +1090,9 @@ def test_cameramodel_raycasting():
 
     intr = Intrinsics.from_specs((1000, 1000), focal=10.0, sensor=(20, 20))  # fx=500
 
-    # Camera rotated 90 deg around Y-axis.
-    # In World: Camera looks towards +X.
-    # Cam Z-axis (forward) = World X-axis.
+    # Camera rotated 90 deg around Y-axis
+    # in World: Camera looks towards +X
+    # Cam Z-axis (forward) = World X-axis
     R_90_Y = [[0, 0, 1], [0, 1, 0], [-1, 0, 0]]
     ext = Extrinsics(R=R_90_Y, convention='c2w')  # Camera is rotated
 
@@ -1123,16 +1123,16 @@ def test_stereo_triangulation():
     # Cam A at origin
     cam_a = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, 0]), name='left')
 
-    # Cam B at X=100 (Stereo baseline)
+    # Cam B at X=100 (stereo baseline)
     # If cam is at world [100, 0, 0], then w2c tvec is [-100, 0, 0] (assuming no rotation)
     cam_b = CameraModel(intr.copy(), Extrinsics(tvec=[-100, 0, 0]), name='right')
 
-    # True Point at [50, 0, 100] (Between cams, 100 units forward)
+    # True Point at [50, 0, 100] (between cams, 100 units forward)
     P_true = xp.array([50.0, 0.0, 100.0])
 
     # Project to both
-    uv_a, _ = cam_a.project(P_true)
-    uv_b, _ = cam_b.project(P_true)
+    uv_a = cam_a.project(P_true)
+    uv_b = cam_b.project(P_true)
 
     # Triangulate
     P_calc = cam_a.triangulate_with(cam_b, uv_a, uv_b)
@@ -1147,11 +1147,7 @@ def test_rig_batch_projection_and_triangulation():
 
     # Create a circular rig looking at 0, 0, 0
     cams = []
-    radius = 100.0
     for i in range(4):
-        angle = i * (np.pi / 2)
-        x = radius * np.sin(angle)
-        z = radius * np.cos(angle)
 
         # Parallel rig: All cameras at z=0, x varying. Looking +Z.
         # Cam i at X = i*100
@@ -1169,8 +1165,10 @@ def test_rig_batch_projection_and_triangulation():
     points_3d[:, 2] += 200.0  # Push to Z=200 to be safe
 
     # Project
-    # Shape should be (C, N, 2)
-    uvs, valid = rig.project(points_3d)
+    uvs = rig.project(points_3d)
+
+    # Check validity
+    valid = xp.isfinite(uvs[..., 0])
 
     assert uvs.shape == (4, N, 2)
     assert valid.shape == (4, N)
@@ -1194,13 +1192,11 @@ def test_rig_raycasting_bounds():
     # Setup Rig: 2 cameras looking at a point
     intr = Intrinsics.from_specs((800, 600), 50.0, sensor='Full frame')
 
-    # Cam 1 at [0,0,-100] looking at [0,0,0] -> Looking +Z
+    # Cam 1 at [0, 0, -100] looking at [0, 0, 0] -> Looking +Z
     c1 = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, 100]), name='c1')
 
-    # Cam 2 at [0,0,100] looking at [0,0,0] -> Looking -Z (Needs rotation 180 Y)
+    # Cam 2 at [0, 0, 100] looking at [0, 0, 0] -> Looking -Z (needs rotation 180 Y)
     # Rotate 180 Y: [-1, 0, 0; 0, 1, 0; 0, 0, -1]
-    # T_c2w = R=RotY(180), t=[0,0,100]
-    # w2c R = R.T, t = -R.T @ C
     R_180_Y = xp.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], dtype=float)
     t_c2w = xp.array([0, 0, 100], dtype=float)
     t_w2c = -R_180_Y.T @ t_c2w
@@ -1216,7 +1212,7 @@ def test_rig_raycasting_bounds():
 
     origins, dirs = rig.raycast(uvs)
 
-    # Cam 1 origin: [0,0,-100], Dir: [0,0,1]
+    # Cam 1 origin: [0, 0, -100], Dir: [0, 0, 1]
     assert xp.allclose(origins[0], [0, 0, -100])
     assert xp.allclose(dirs[0, 0], [0, 0, 1])
 
@@ -1224,18 +1220,18 @@ def test_rig_raycasting_bounds():
     assert xp.allclose(origins[1], [0, 0, 100])
     assert xp.allclose(dirs[1, 0], [0, 0, -1])
 
-    # 3. Intersect Rays (should meet at 0,0,0)
+    # Intersect Rays (should meet at 0, 0, 0)
     # We pass uvs of shape (C, 2) for single point intersection
     uv_flat = uvs[:, 0, :]
     intersection = rig.intersect_rays(uv_flat)
 
     assert xp.allclose(intersection, [0, 0, 0], atol=1e-3)
 
-    # 4. Scene Bounds
+    # Scene Bounds
     # Should encompass the intersection point
     bounds = rig.scene_bounds(frustum_overlap_threshold=1.0)  # Needs to be seen by both
 
-    # The center [0,0,0] should be within bounds x, y, z
+    # The center [0, 0, 0] should be within bounds x, y, z
     assert bounds['z'][0] <= 0 <= bounds['z'][1]
 
     print("✓ test_rig_raycasting_bounds passed")
@@ -1257,8 +1253,8 @@ def test_distortion_handling():
 
     P = xp.array([10.0, 10.0, 50.0])
 
-    uv_lin, _ = cam_lin.project(P)
-    uv_dist, _ = cam_dist.project(P)
+    uv_lin = cam_lin.project(P)
+    uv_dist = cam_dist.project(P)
 
     # Distorted point should differ from linear point
     dist = xp.linalg.norm(uv_lin - uv_dist)

@@ -1070,8 +1070,8 @@ class CameraRig(Versioned, IOMixin):
             all_candidates = xp.concatenate(candidate_points, axis=0) # shape (total_candidates, 3)
 
             # Filter: which points are visible by X% of cameras?
-            _, valid_mask = self.project(all_candidates)
-            visibility_counts = xp.sum(valid_mask.astype(xp.float32), axis=0)  # (n_candidates,)
+            proj = self.project(all_candidates)
+            visibility_counts = xp.sum(xp.isfinite(proj[..., 0]).astype(xp.float32), axis=0)
 
             # Apply threshold
             required_counts = len(self) * frustum_overlap_threshold

@@ -414,10 +414,10 @@ class CameraModel(Versioned, IOMixin):
     c2w = cam_to_world
 
     @synchronized
-    def scale(self, scale_factor: float) -> 'CameraModel':
+    def rescale(self, scale_factor: float) -> 'CameraModel':
         """Returns a new CameraModel with scaled resolution."""
         return CameraModel(
-            intrinsics=self.intrinsics.scale(scale_factor),
+            intrinsics=self.intrinsics.rescale(scale_factor),
             extrinsics=self.extrinsics.copy(),
             name=self.name,
             metadata=self.metadata.copy()
