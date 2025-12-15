@@ -22,7 +22,7 @@ DEFAULT_INTRINSICS = Intrinsics.from_specs(
     distortion_model='simple'
 )
 
-PARAMETERS_FILE = "parameters.toml"
+PARAMETERS_FILE = "camera_rig.toml"
 
 # ────────────────────────────────────────────────── Helpers ───────────────────────────────────────────────────────────
 
@@ -178,7 +178,7 @@ def run_intrinsics(folder: Path,
 
                 if detection.valid:
                     registered = m.register_detection(
-                        points2d=detection.image_points,
+                        detection=detection,
                         min_area=0.1
                     )
 
@@ -388,7 +388,7 @@ def run_extrinsics(folder: Path,
                         registered = mv_tool.register_detection(
                             cam_idx=cam_idx,
                             frame_idx=frame_idx,
-                            points2d=detection.image_points,
+                            detection=detection,
                             min_area=0.1
                         )
 
