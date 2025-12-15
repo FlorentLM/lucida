@@ -626,6 +626,7 @@ class MultiviewCalibrationTool:
             distortion_model=model
         )
 
+        # Calculate mask from the dense array of NaNs
         metrics_dict = reprojection_metrics(
             sample.image_points,
             reproj,
@@ -653,10 +654,15 @@ class MultiviewCalibrationTool:
         for p, sample in enumerate(samples):
             # Fill padded arrays
             for i, c_idx in enumerate(sample.cam_indices):
-                pts[c_idx, p, :, :] = sample.image_points[i]
-                vis[c_idx, p, :] = sample.visibility_mask[i]
+                raw_points = sample.image_points[i]
+                mask = sample.visibility_mask[i]
 
-            # Initial guess for object pose
+                # Sanitize NaNs to 0.0
+                clean_points = xp.where(xp.isnan(raw_points), 0.0, raw_points)
+
+                pts[c_idx, p, :, :] = clean_points
+                vis[c_idx, p, :] = mask
+
             T_c2w = self.rig.T_c2w[sample.cam_indices]
             votes = T_c2w @ sample.T_o2c
             avg_pose = self._consensus_poses_lenient(votes)
