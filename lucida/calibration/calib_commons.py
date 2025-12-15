@@ -14,8 +14,48 @@ if TYPE_CHECKING:
 
 @dataclass
 class Detection:
-    image_points: np.ndarray
+
+    image_points: np.ndarray  # (N, 2) with NaN for undetected points
     valid: bool = True
+
+    @property
+    def detected_mask(self) -> np.ndarray:
+        """Boolean mask of which points were detected."""
+        return ~np.isnan(self.image_points).any(axis=1)
+
+    @property
+    def detected_points(self) -> np.ndarray:
+        """Only the points that were actually detected."""
+        return self.image_points[self.detected_mask]
+
+    @property
+    def detected_ids(self) -> np.ndarray:
+        """Indices of detected points."""
+        return np.where(self.detected_mask)[0]
+
+    @property
+    def nb_detected(self) -> int:
+        """Count of valid (non-NaN) points."""
+        if self.image_points is None:
+            return 0
+        return np.sum(self.detected_mask)
+
+    def get_correspondences(self, object_points_3d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Helper to get matching (3D, 2D) pairs for PnP/Calibration.
+
+        Args:
+            object_points_3d: The full set of board 3D points (N, 3)
+
+        Returns:
+            (points3d_subset, points2d_subset): Arrays of shape (M, 3) and (M, 2)
+        """
+        if len(object_points_3d) != len(self.image_points):
+            raise ValueError(f"Shape mismatch: Board has {len(object_points_3d)} pts, "
+                             f"Detection has {len(self.image_points)}")
+
+        ids = self.detected_ids
+        return object_points_3d[ids], self.detected_points
 
 
 @dataclass
@@ -89,12 +129,8 @@ def solve_pnp(
     A robust wrapper for solvePnP that handles the ambiguity of planar targets.
     It returns a single, physically plausible 4x4 pose matrix with the lowest reprojection error.
 
-    Strategy:
-        Tries to use the IPPE algorithm which is designed for planar calibration boards
-        Falls back to the robust SQPNP algorithm
-        Falls back again to the lenient iterative algorithm
-        Manually generates and checks ambiguous poses if the solver doesn't
-        Optionally refines the final pose
+    IMPORTANT: Input points must be filtered (no NaNs) and corresponding.
+    Use `Detection.get_correspondences` to prepare data for this function.
     """
 
     # OpenCV needs these as numpy arrays, no matter what's the math backend
@@ -128,7 +164,6 @@ def solve_pnp(
         raise ValueError(f"Mismatch in number of object ({n_points_3d}) and image points ({n_points_2d}).")
 
     if n_points_3d < 4:
-        # most PnP methods require at least 4 points # TODO: that's not necessarily true
         return False, None, None
 
     if K.shape != (3, 3):
@@ -218,7 +253,7 @@ def solve_pnp(
 
 
 def calibrate_camera(
-        board: Union[ChessBoard, CharucoBoard],
+        board: Union['ChessBoard', 'CharucoBoard'],
         image_points_samples: Sequence[np.ndarray],
         image_points_ids_samples: Sequence[np.ndarray],
         image_size_wh: Sequence[int],
@@ -235,6 +270,7 @@ def calibrate_camera(
 
     # Sanitize inputs for calibrateCamera:
     # Unlike solvePnP, calibrateCamera strictly expects a list of (N, 2) or (N, 1, 2)
+    # The inputs here are assumed to be "cleaned" (no NaNs) based on the ids passed in.
     clean_points = []
     clean_ids = []
 
@@ -396,17 +432,16 @@ class CoverageMonitor:
     def _get_active_cells(self, points2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
         Maps (N, 2) points to unique grid cell indices (rows, cols).
-        Filters out NaN values (undetected points).
         """
         if len(points2d) == 0:
             return np.array([], dtype=int), np.array([], dtype=int)
 
-        # Flatten if batch dim is present (1, N, 2)
+        # Flatten if batch dim is present
         if points2d.ndim == 3 and points2d.shape[0] == 1:
             points2d = points2d[0]
 
-        # Filter out points that were not detected
-        detected_points = points2d[~np.isnan(points2d).any(axis=1)]
+        valid_mask = ~np.isnan(points2d).any(axis=1)
+        detected_points = points2d[valid_mask]
 
         if len(detected_points) == 0:
             return np.array([], dtype=int), np.array([], dtype=int)

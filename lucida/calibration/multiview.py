@@ -11,7 +11,7 @@ from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
-from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor
+from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor, Detection
 from lucida.geometry import (project_to_cameras, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
@@ -21,27 +21,34 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class SingleviewDetection:
+class Observation:
     """
-    Represents a single camera's detection of the calibration object.
+    Represents a single camera's observation of the calibration object at a specific time.
+    Contains the solved pose and the detection data.
     """
     frame_idx: int
     cam_index: int
-    T_o2c: xp.ndarray       # (4, 4)
-    points2d: np.ndarray    # (N, 2)
-    points_ids: np.ndarray  # (N,)
+    T_o2c: xp.ndarray  # (4, 4)
+    detection: Detection
 
 
 @dataclass
-class MultiviewDetection:
+class MultiviewSample:
     """
-    Represents a multi-camera detection of the calibration object.
+    Represents a synchronized multi-camera observation of the calibration object.
+    Stores the data in dense arrays (consistent with the Detection class), where
+    missing points are represented by NaNs.
     """
     frame_idx: int
-    cam_indices: xp.ndarray      # Indices of cameras that saw the board, (n_C,)
-    T_o2c: xp.ndarray            # Poses in those cameras, (n_C, 4, 4)
-    points2d: xp.ndarray         # Sparse points (indexed by cam_indices 0...n_C), (n_C, N, 2)
-    visibility_mask: xp.ndarray  # Mask of valid points, (n_C, N)
+    cam_indices: xp.ndarray      # Indices of the subset of cameras that saw the board (C,)
+    T_o2c: xp.ndarray            # Poses in those cameras (C, 4, 4)
+
+    image_points: xp.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
+
+    @property
+    def visibility_mask(self) -> xp.ndarray:
+        """Boolean mask (C, N) where True indicates a valid point."""
+        return ~xp.isnan(self.image_points).any(axis=-1)
 
 
 @dataclass
@@ -133,7 +140,7 @@ class MultiviewCalibrationTool:
         self._object_poses_stack = deque(maxlen=20)
 
         # Buffers
-        self._detection_buffer: List[Dict[int, SingleviewDetection]] = [{} for _ in range(self._nb_cameras)]
+        self._detection_buffer: List[Dict[int, Observation]] = [{} for _ in range(self._nb_cameras)]
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
         # Samples for BA
@@ -167,7 +174,7 @@ class MultiviewCalibrationTool:
             self,
             cam_idx: int,
             frame_idx: int,
-            points2d: np.ndarray,
+            detection: Union[Detection, np.ndarray],
             min_area=0.1  # 10% of a grid cell
         ) -> bool:
         """
@@ -188,20 +195,22 @@ class MultiviewCalibrationTool:
         """
         # TODO: Maybe the register_detection methods (this one and the monocular one) should return more info than a bool
 
-        # Filter out points that were not detected
-        valid_mask = ~np.isnan(points2d).any(axis=1)
-        if not np.any(valid_mask):
+        if isinstance(detection, np.ndarray):
+            detection = Detection(detection)
+
+        if not detection.valid or detection.nb_detected < 4:
             return False
 
-        detected_points = points2d[valid_mask]
-        detected_ids = np.where(valid_mask)[0]
+        detected_points = detection.detected_points
 
         # Fetch intrinsics from the Rig
         cam = self.rig[cam_idx]
 
+        object_points_subset, image_points_subset = detection.get_correspondences(self.calibration_board.object_points)
+
         pose_success, T_o2c, errors_dict = solve_pnp(
-            points3d=self._object_points[detected_ids],
-            points2d=detected_points,
+            points3d=object_points_subset,
+            points2d=image_points_subset,
             K=cam.K,
             D=cam.D,
             refine_method='VVS'
@@ -213,12 +222,11 @@ class MultiviewCalibrationTool:
         self._current_frame_indices[cam_idx] = frame_idx
 
         # Buffer
-        self._detection_buffer[cam_idx][frame_idx] = SingleviewDetection(
+        self._detection_buffer[cam_idx][frame_idx] = Observation(
             frame_idx=frame_idx,
             cam_index=cam_idx,
             T_o2c=T_o2c,
-            points2d=points2d,
-            points_ids=detected_ids
+            detection=detection
         )
 
         self._min_new_area = min_area   # TODO: having to set this here is not ideal
@@ -255,21 +263,15 @@ class MultiviewCalibrationTool:
 
         return [f for f in pending_frames if f < global_min]
 
-    def _update_monitors(self, detection: MultiviewDetection, remove: bool):
+    def _update_monitors(self, sample: MultiviewSample, remove: bool):
         """
         Updates (increments/decrements) the coverage monitors for all cameras involved in a detection.
         """
-        for i, cam_idx in enumerate(detection.cam_indices):
-            # Get valid points for this specific camera
-            # detection.points2d shape is (n_C, N, 2)
-            # detection.visibility_mask shape is (n_C, N)
-
-            mask = detection.visibility_mask[i]
-            points = detection.points2d[i][mask]
-
+        for i, cam_idx in enumerate(sample.cam_indices):
+            points = sample.image_points[i]
             self.coverage_monitors[cam_idx].update(points, remove=remove)
 
-    def _estimate_poses(self, detections: List[SingleviewDetection]):
+    def _estimate_poses(self, detections: List[Observation]):
         """
         Estimates object pose from consensus and updates CameraRig.
         Syncs with coverage monitors/stack.
@@ -281,11 +283,11 @@ class MultiviewCalibrationTool:
             self._current_object_pose = None
             return
 
-        mv_det = self._consolidate_frame_data(detections)
+        sample = self._pack_observations(detections)
 
         # Identify which detecting cameras are already positioned in the rig
         # (we only use 'positioned' cameras to vote for the object pose)
-        active_indices = mv_det.cam_indices
+        active_indices = sample.cam_indices
         is_known = self._is_positioned[active_indices]  # this mask is relative to active_indices
 
         if not xp.any(is_known):
@@ -293,7 +295,7 @@ class MultiviewCalibrationTool:
 
         # Get votes for object-to-world (T_o2w)
         T_c2w_known = self.rig.T_c2w[active_indices[is_known]]
-        T_o2c_known = mv_det.T_o2c[is_known]
+        T_o2c_known = sample.T_o2c[is_known]
 
         T_o2w_votes = T_c2w_known @ T_o2c_known
 
@@ -305,23 +307,19 @@ class MultiviewCalibrationTool:
             return
 
         # Calculate new camera extrinsics (T_c2w) based on the agreed object pose
-        T_c2o_detected = invert_transform(mv_det.T_o2c)
+        T_c2o_detected = invert_transform(sample.T_o2c)
         T_c2w_detected = T_o2w @ T_c2o_detected
 
         # Quality control
-        if not self._validate_frame_quality(mv_det, T_o2w, T_c2w_detected):
+        if not self._validate_frame_quality(sample, T_o2w, T_c2w_detected):
             self._current_object_pose = None
             return
 
         # Coverage Filter: Only keep this frame if it adds new info to at least one camera
         should_add = False
 
-        for i, cam_idx in enumerate(mv_det.cam_indices):
-            # Extract points for this specific camera from the multiview packet
-            mask = mv_det.visibility_mask[i]
-            points = mv_det.points2d[i][mask]
-
-            # Check gain
+        for i, cam_idx in enumerate(sample.cam_indices):
+            points = sample.image_points[i]
             predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points)
 
             should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
@@ -352,16 +350,14 @@ class MultiviewCalibrationTool:
             popped = self._samples_stack.popleft()
             self._update_monitors(popped, remove=True)
 
-        self._samples_stack.append(mv_det)  # TODO: Maybe only store the disambiguated poses???
-        self._update_monitors(mv_det, remove=False)
+        self._samples_stack.append(sample)  # TODO: Maybe only store the disambiguated poses???
+        self._update_monitors(sample, remove=False)
 
     def refine(self) -> bool:
-        """
-        Runs Bundle Adjustment and updates the CameraRig in-place.
-        """
+        """Runs Bundle Adjustment."""
 
         if not np.all(self._is_positioned):
-            logger.error("[BA] Not all cameras are positioned yet. Keep moving the object.")
+            logger.error("[BA] Not all cameras are positioned yet.")
             return False
 
         if len(self._samples_stack) < self._min_samples:
@@ -383,15 +379,13 @@ class MultiviewCalibrationTool:
                 # Extract current state from Rig
                 current_K = self.rig.K
                 current_D = self.rig.D
-                current_T_c2w = self.rig.T_c2w  # BA wants poses (c2w)
+                current_T_c2w = self.rig.T_c2w  # BA needs poses (c2w)
                 current_obj_poses = self._ba_object_poses
-
+                img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 cov_intr_final = None
                 cov_extr_final = None
 
                 # TODO: Check if rig already has covariance info to use as a prior
-
-                img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
 
                 # Run staged BA
                 for s, config in enumerate(configs):
@@ -513,32 +507,30 @@ class MultiviewCalibrationTool:
                         except ValueError:
                             pass
 
-    def _consolidate_frame_data(self, detections: List[SingleviewDetection]) -> MultiviewDetection:
-
-        n_C = len(detections)
-        N = self._object_points.shape[0]
+    def _pack_observations(self, observations: List[Observation]) -> MultiviewSample:
+        """
+        Packs single view observations into a dense MultiviewSample.
+        """
+        n_C = len(observations)
 
         frame_indices = np.zeros(n_C, dtype=np.int32)
         cam_indices = np.zeros(n_C, dtype=np.int32)
         T_o2c = np.zeros((n_C, 4, 4), dtype=np.float32)
-        points2d = np.zeros((n_C, N, 2), dtype=np.float32)
-        visibility_mask = np.zeros((n_C, N), dtype=bool)
 
-        for i, det in enumerate(detections):
-            frame_indices[i] = det.frame_idx
-            cam_indices[i] = det.cam_index
-            T_o2c[i, :, :] = det.T_o2c
-            points2d[i, det.points_ids, :] = det.points2d
-            visibility_mask[i, det.points_ids] = True
+        pts_list = []
+        for i, obs in enumerate(observations):
+            frame_indices[i] = obs.frame_idx
+            cam_indices[i] = obs.cam_index
+            T_o2c[i, :, :] = obs.T_o2c
+            pts_list.append(xp.asarray(obs.detection.image_points))
 
-        assert np.all(frame_indices == frame_indices[0])
+        image_points = xp.stack(pts_list, axis=0)  # (n_C, N, 2)
 
-        return MultiviewDetection(
+        return MultiviewSample(
             frame_idx=int(frame_indices[0]),
             cam_indices=cam_indices,
             T_o2c=T_o2c,
-            points2d=points2d,
-            visibility_mask=visibility_mask
+            image_points=image_points
         )
 
     def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
@@ -610,7 +602,7 @@ class MultiviewCalibrationTool:
             return None
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
-    def _validate_frame_quality(self, frame_data: MultiviewDetection, T_o2w: xp.ndarray, T_c2w_new: xp.ndarray) -> bool:
+    def _validate_frame_quality(self, sample: MultiviewSample, T_o2w: xp.ndarray, T_c2w_new: xp.ndarray) -> bool:
         """
         Validates the frame by projecting the object (at estimated T_o2w) into the cameras (at inferred T_c2w_new).
         """
@@ -618,7 +610,7 @@ class MultiviewCalibrationTool:
         world_pts = transform_points(self._object_points, T_o2w)
 
         # Subset of cameras involved
-        cams = frame_data.cam_indices
+        cams = sample.cam_indices
         K_subset = self.rig.K[cams]
         D_subset = self.rig.D[cams]
 
@@ -635,17 +627,17 @@ class MultiviewCalibrationTool:
         )
 
         metrics_dict = reprojection_metrics(
-            frame_data.points2d,
+            sample.image_points,
             reproj,
-            visibility_mask=frame_data.visibility_mask.astype(bool)
+            visibility_mask=sample.visibility_mask.astype(bool)
         )
         frame_rms = metrics_dict['rms_euclidean']
 
         if frame_rms > self._max_frame_rms_threshold:
-            logger.debug(f"[QUALITY_REJECT] Frame {frame_data.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
+            logger.debug(f"[QUALITY_REJECT] Frame {sample.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
             return False
 
-        logger.debug(f"[ACCEPTED] Frame {frame_data.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
+        logger.debug(f"[ACCEPTED] Frame {sample.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
         return True
 
     def _prepare_ba_data(self, P):
@@ -658,15 +650,15 @@ class MultiviewCalibrationTool:
         vis = np.zeros((C, P, N), dtype=bool)
         poses = []
 
-        for p, det in enumerate(samples):
+        for p, sample in enumerate(samples):
             # Fill padded arrays
-            for i, c_idx in enumerate(det.cam_indices):
-                pts[c_idx, p, :, :] = det.points2d[i]
-                vis[c_idx, p, :] = det.visibility_mask[i]
+            for i, c_idx in enumerate(sample.cam_indices):
+                pts[c_idx, p, :, :] = sample.image_points[i]
+                vis[c_idx, p, :] = sample.visibility_mask[i]
 
             # Initial guess for object pose
-            T_c2w = self.rig.T_c2w[det.cam_indices]
-            votes = T_c2w @ det.T_o2c
+            T_c2w = self.rig.T_c2w[sample.cam_indices]
+            votes = T_c2w @ sample.T_o2c
             avg_pose = self._consensus_poses_lenient(votes)
 
             poses.append(avg_pose)

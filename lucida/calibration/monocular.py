@@ -1,14 +1,14 @@
 import logging
 from collections import deque
-from typing import Union, Optional, Tuple, Sequence
+from typing import Union, Optional, Sequence
 import cv2
 import numpy as np
 from scipy import stats
-from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry.backend import xp
 from lucida.core.model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, CoverageMonitor
+from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, CoverageMonitor, Detection
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +47,14 @@ class MonocularCalibrationTool:
         self._min_samples = min_samples
         self._max_samples = max_samples
 
-        # Snapshot for resetting (deep copy to ensure we don't modify this backup)
+        # Snapshot for resetting
         self._initial_intrinsics = self.camera.intrinsics.copy()
 
         # Keep the object points here to reproject quickly
-        self._points3d = xp.concatenate([np.asarray(self.calibration_board.object_points),
-                                         np.asarray(self.calibration_board.corner_points)])
+        self._points3d = xp.asarray(self.calibration_board.object_points)
 
         # Current frame state
-        self._current_image_points: Optional[np.ndarray] = None
-        self._current_points_ids: Optional[np.ndarray] = None
+        self._current_detection: Optional[Detection] = None
         self._pose_valid: bool = False
 
         # Deques to store all samples
@@ -131,43 +129,33 @@ class MonocularCalibrationTool:
 
         return scores[0] > scores[1]
 
-    @property
-    def _has_initial_guess(self) -> bool:
-        # Simple heuristic: if fx > 1.0 it is probably initialised
-        return self.camera.fx > 1.0
-
     def register_detection(
             self,
-            points2d: np.ndarray,
+            detection: Union[Detection, np.ndarray],
             min_area=0.1  # 10% of a grid cell
     ) -> bool:
         """
        Attempts to add a new detection to the calibration stack.
-
-       Behaviour:
-           1. Validates the points (checks for NaNs).
-           2. Updates internal state for `estimate_pose()` (always updates, even if rejected for calibration).
-           3. Checks coverage monitor to see if this frame adds new info.
-           4. If new info > min_area, adds to the stack.
-
        Returns:
            bool: True if the detection was *accepted* into the calibration stack (improved coverage).
-                 False if the detection was rejected (redundant, held still) or invalid.
        """
+
+        if isinstance(detection, np.ndarray):
+            detection = Detection(detection)
 
         self._min_new_area = min_area
 
-        valid_mask = ~np.isnan(points2d).any(axis=1)
-        if not np.any(valid_mask):
+        if detection.nb_detected < self._min_pts:
             self._pose_valid = False
             return False
 
-        detected_points = points2d[valid_mask]
-        detected_ids = np.where(valid_mask)[0]
+        detected_points = detection.detected_points
+        detected_ids = detection.detected_ids
 
-        # Update current state immediately so estimate_pose() works even if the sample is rejected because of coverage
-        self._current_image_points = detected_points[np.newaxis, ...]
+        # Update current state
+        self._current_detection = detection
         self._current_points_ids = detected_ids[np.newaxis, ...]
+        self._current_image_points = detected_points[np.newaxis, ...]
 
         # Check if this frame brings new coverage
         predicted_gain = self.coverage_monitor.predict_gain(detected_points)
@@ -178,12 +166,10 @@ class MonocularCalibrationTool:
         if should_add:
             # Handle rolling buffer drop-out
             if len(self._image_points_stack) == self._max_samples:
-                # we're about to drop the oldest sample
-                oldest_points = self._image_points_stack.popleft()
-                self._points_ids_stack.popleft()  # pop ids too
-
                 # Remove old points from coverage grid
-                self.coverage_monitor.update(oldest_points, remove=True)
+                oldest_points = self._image_points_stack.popleft()
+                self._points_ids_stack.popleft()
+                self.coverage_monitor.update(oldest_points[0], remove=True)
 
             # Add new sample to stack
             self._image_points_stack.append(self._current_image_points)
@@ -209,10 +195,10 @@ class MonocularCalibrationTool:
             image_points_samples=self._image_points_stack,
             image_points_ids_samples=self._points_ids_stack,
             image_size_wh=self.camera.image_size,
-            K=self.camera.K if self._has_initial_guess else None,
-            D=self.camera.D if self._has_initial_guess else None,
+            K=self.camera.K if self.camera.intrinsics.is_set else None,
+            D=self.camera.D if self.camera.intrinsics.is_set else None,
             distortion_model=self.camera.distortion_model,
-            fix_aspect_ratio=fix_aspect_ratio and self._has_initial_guess
+            fix_aspect_ratio=fix_aspect_ratio and self.camera.intrinsics.is_set
         )
 
         if not calib_results.success:
@@ -223,7 +209,7 @@ class MonocularCalibrationTool:
         update = False
 
         # if we don't have a valid calibration yet, take it
-        if not self._has_initial_guess or np.isinf(self.intrinsics_rmse_per_view).any():
+        if not self.camera.intrinsics.is_set or np.isinf(self.intrinsics_rmse_per_view).any():
             update = True
             logger.info(f"[{self.camera.name}] Computed initial intrinsics.")
 
@@ -247,23 +233,26 @@ class MonocularCalibrationTool:
     def estimate_pose(self) -> bool:
         """Estimates camera pose for the current frame."""
 
-        if self._current_image_points is None or not self._has_initial_guess:
+        if self._current_detection is None or not self.camera.intrinsics.is_set:
             self._pose_valid = False
             return False
 
+        points2d_clean = self._current_detection.detected_points
+        ids_clean = self._current_detection.detected_ids
+
         if type(self.calibration_board) == CharucoBoard:
-            # Flatten to check collinearity (OpenCV logic)
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(),
-                                                     self._current_points_ids.flatten()):
+            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), ids_clean):
                 self._pose_valid = False
                 return False
 
-        object_points_subset = self.calibration_board.object_points[self._current_points_ids]
+        object_points_subset, _ = self._current_detection.get_correspondences(
+            self.calibration_board.object_points
+        )
 
-        # Points are (1, N, 2) for solve_pnp's internal cv call
+        # Points are (1, N, 2) for solve_pnp's internal cv call compatibility
         success, T_b2c, metrics_dict = solve_pnp(
             points3d=object_points_subset,
-            points2d=self._current_image_points,
+            points2d=points2d_clean,
             K=self.camera.K,
             D=self.camera.D,
             refine_method='VVS'
@@ -280,7 +269,7 @@ class MonocularCalibrationTool:
             return False
 
     def clear_intrinsics(self):
-        """Resets intrinsics to the initial state (e.g. estimated from specs)."""
+        """Resets intrinsics to the initial state."""
         self.camera.intrinsics = self._initial_intrinsics.copy()
 
     def reproject(self, *args, **kwargs) -> Optional[xp.ndarray]:
@@ -288,7 +277,7 @@ class MonocularCalibrationTool:
         Reprojects the calibration board points onto the current frame.
         """
 
-        if not self._has_initial_guess or not self._pose_valid:
+        if not self.camera.intrinsics.is_set or not self._pose_valid:
             return None
 
         # CameraModel.project takes world points
