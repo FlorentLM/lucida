@@ -386,8 +386,57 @@ class MultiviewCalibrationTool:
         self._samples_stack.append(sample)  # TODO: Maybe only store the disambiguated poses???
         self._update_monitors(sample, remove=False)
 
-    def refine(self) -> bool:
-        """Runs Bundle Adjustment."""
+    def _get_priors(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
+        """
+        Extracts existing covariance matrices from the Rig to use as priors.
+        Returns:
+            cov_intr: (nb_sets, dim, dim)
+            cov_extr: (C - 1, 6, 6) -> origin excluded
+        """
+
+        # Extrinsics
+        extr_covs = []
+        has_extr_prior = True
+
+        for i, cam in enumerate(self.rig):
+            if i == self._origin_cam_idx:
+                continue
+
+            if cam.extrinsics.covariance is None:
+                has_extr_prior = False
+                break
+            extr_covs.append(cam.extrinsics.covariance)
+
+        prior_cov_extr = None
+        if has_extr_prior and len(extr_covs) > 0:
+            prior_cov_extr = xp.stack(extr_covs)
+
+        # Intrinsics
+        # TODO: Shared intrinsics?? Need to average
+        intr_covs = []
+        has_intr_prior = True
+
+        for cam in self.rig:
+            if cam.intrinsics.covariance is None:
+                has_intr_prior = False
+                break
+            intr_covs.append(cam.intrinsics.covariance)
+
+        prior_cov_intr = None
+        if has_intr_prior and len(intr_covs) > 0:
+            prior_cov_intr = xp.stack(intr_covs)
+
+        return prior_cov_intr, prior_cov_extr
+
+    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False) -> bool:
+        """
+        Runs Bundle Adjustment.
+
+        Args:
+            trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior
+                              and forces the use of the Rig's current distortion model for all stages.
+            trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
+        """
 
         if not np.all(self.positioned_mask):
             logger.error("[BA] Not all cameras are positioned yet.")
@@ -399,32 +448,54 @@ class MultiviewCalibrationTool:
 
         logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
-        # Prepare BA Configs
-        configs = self._create_ba_stage_configs()
+        # Extract priors
+        real_cov_intr, real_cov_extr = self._get_priors()
+
+        # Filter based on passed flags
+        prior_intr = real_cov_intr if trust_intrinsics else None
+        prior_extr = real_cov_extr if trust_extrinsics else None
+
+        # Determine strategy
+        if prior_intr is not None and prior_extr is not None:
+            # Scenario 1: Full trust (fine-tuning)
+            logger.info("[BA] Full priors detected. Running single-stage refinement.")
+            configs = [self._create_refinement_config()]
+
+        elif prior_intr is not None:
+            # Scenario 2: Perfect intrinsics, unknown extrinsics
+            # We need warm-up steps for T but we lock K/D to the prior model immediately
+            logger.info("[BA] Trusted Intrinsics. Running constrained warm-up.")
+            configs = self._create_constrained_intr_config()
+
+        else:
+            # Scenario 3: Standard (trust nothing)
+            # Graduated non-convexity mode in 3 stages (none -> simple -> target)
+            logger.info("[BA] No priors. Running standard 3-stage.")
+            configs = self._create_gnc_config()
 
         current_P = len(self._samples_stack)
 
         # try loop to avoid crashes on low memory
         while current_P >= self._min_samples:
             try:
+                # Prepare data
                 self._prepare_ba_data(current_P)
 
-                # Extract current state from Rig
                 current_K = self.rig.K
                 current_D = self.rig.D
-                current_T_c2w = self.rig.T_c2w  # BA needs poses (c2w)
+                current_T_c2w = self.rig.T_c2w
                 current_obj_poses = self._ba_object_poses
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
+
                 cov_intr_final = None
                 cov_extr_final = None
 
-                # TODO: Check if rig already has covariance info to use as a prior
-
-                # Run staged BA
+                # Run BA
                 for s, config in enumerate(configs):
                     logger.debug(f"[BA] Stage {s + 1}...")
 
-                    cov_extr, cov_intr = covariance_from_std(
+                    # Calculate synthetic covariance as fallback
+                    synth_cov_extr, synth_cov_intr = covariance_from_std(
                         nb_cameras=self._nb_cameras,
                         distortion_model=config.distortion_model,
                         fix_aspect_ratio=config.fix_aspect_ratio,
@@ -435,6 +506,20 @@ class MultiviewCalibrationTool:
                         sigma_r=config.sigma_r,
                         sigma_t=config.sigma_t
                     )
+
+                    # Select covariance to use
+                    # We only use the prior if the config matches the rig's model
+                    # Scenario 2 guarantees this match. Scenario 3 does not, so it falls back to synthetic
+
+                    cov_intr = synth_cov_intr
+                    if prior_intr is not None and config.distortion_model == self.rig.distortion_model:
+                        # Check dims just in case
+                        if prior_intr.shape[-1] == synth_cov_intr.shape[-1]:
+                            cov_intr = prior_intr
+
+                    cov_extr = synth_cov_extr
+                    if prior_extr is not None:
+                        cov_extr = prior_extr
 
                     success, results = run_bundle_adjustment(
                         K=current_K,
@@ -460,14 +545,12 @@ class MultiviewCalibrationTool:
                     )
 
                     if not success:
-                        raise RuntimeError(f"BA Stage {s} failed")
+                        logger.warning(f"[BA] Stage {s + 1} reported failure/no-convergence.")
 
                     current_K = results['K_opt']
                     current_D = results['D_opt']
                     current_T_c2w = results['camera_poses_opt']
                     current_obj_poses = results['object_poses_opt']
-
-                    # Capture covariance from the results
                     cov_intr_final = results.get('covariance_intrinsics')
                     cov_extr_final = results.get('covariance_extrinsics')
 
@@ -706,7 +789,64 @@ class MultiviewCalibrationTool:
         self._ba_visibility = xp.asarray(vis)
         self._ba_object_poses = xp.stack(poses)
 
-    def _create_ba_stage_configs(self) -> List[BundleAdjustmentConfig]:
+    def _create_refinement_config(self) -> BundleAdjustmentConfig:
+        """Scenario 1: Single stage, trust everything."""
+        return BundleAdjustmentConfig(
+            distortion_model=self.rig.distortion_model,
+            fix_intrinsics=False,
+            fix_extrinsics=False,
+            fix_object_points=True,
+            fix_object_poses=False,
+            fix_aspect_ratio=True,
+            shared_intrinsics=False,
+            radial_penalty=0.0,  # No synthetic penalty, we have real covariance
+
+            # Synthetic sigmas (used as fallback or scale reference)
+            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01, sigma_r=0.01, sigma_t=0.5
+        )
+
+    def _create_constrained_intr_config(self) -> List[BundleAdjustmentConfig]:
+        """
+        Scenario 2: Trusted intrinsics, unknown extrinsics.
+        We run 2 stages. Both use the target distortion model (to apply the prior),
+        but we relax the Extrinsics sigma significantly in the first stage.
+        """
+        model = self.rig.distortion_model
+
+        # Stage 1: Find consensus geometry
+        # High sigma_t/sigma_r allows cameras to move.
+        # Prior on K/D keeps intrinsics locked.
+        cfg_1 = BundleAdjustmentConfig(
+            distortion_model=model,
+            fix_intrinsics=False,
+            fix_extrinsics=False,
+            fix_object_points=True,
+            fix_object_poses=False,
+            fix_aspect_ratio=True,
+            shared_intrinsics=False,
+            radial_penalty=4.0,  # Keep radial penalty to prevent runaway if prior is weak
+
+            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01,  # Tight intrinsics
+            sigma_r=10.0, sigma_t=1000.0  # Loose extrinsics (Find T)
+        )
+
+        # Stage 2: Final polish
+        cfg_2 = BundleAdjustmentConfig(
+            distortion_model=model,
+            fix_intrinsics=False,
+            fix_extrinsics=False,
+            fix_object_points=True,
+            fix_object_poses=False,
+            fix_aspect_ratio=True,
+            shared_intrinsics=False,
+            radial_penalty=4.0,
+
+            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01,
+            sigma_r=0.05, sigma_t=10.0  # Tighten up extrinsics
+        )
+        return [cfg_1, cfg_2]
+
+    def _create_gnc_config(self) -> List[BundleAdjustmentConfig]:
         return [
             # Stage 1: Lock intrinsics to force geometry
             BundleAdjustmentConfig(
