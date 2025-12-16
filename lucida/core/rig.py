@@ -24,8 +24,9 @@ class CameraRig(Versioned, IOMixin):
 
     """
 
-    _cameras: Tuple[CameraModel, ...] = field(init=False, repr=False)
+    _cameras: Tuple['CameraModel', ...] = field(init=False, repr=False)
     _nti: Dict[str, int] = field(init=False, repr=False)
+    _iti: Dict[int, int] = field(init=False, repr=False)
 
     # Version tracking for lazy sync
     _camera_versions: List[Tuple[int, int, int]] = field(init=False, repr=False)  # (K_ver, D_ver, T_ver)
@@ -41,7 +42,7 @@ class CameraRig(Versioned, IOMixin):
 
     def __init__(
             self,
-            cameras: Union[CameraModel, Sequence[CameraModel]],
+            cameras: Union['CameraModel', Sequence['CameraModel']],
             metadata: Optional[Dict[str, Any]] = None
     ):
         self.metadata = metadata if metadata is not None else {}
@@ -76,7 +77,7 @@ class CameraRig(Versioned, IOMixin):
         self._initialise_cache()
         self._touch()
 
-    def _ensure_unique_name(self, cam: CameraModel, existing_names: set, default_idx: int):
+    def _ensure_unique_name(self, cam: 'CameraModel', existing_names: set, default_idx: int):
         """
         Guarantee unique names.
          - if 'unnamed', rename to 'camera_{index}'
@@ -149,7 +150,7 @@ class CameraRig(Versioned, IOMixin):
         return self._cameras[key].name
 
     @synchronized
-    def __getitem__(self, key: Union[int, str]) -> CameraModel:
+    def __getitem__(self, key: Union[int, str]) -> 'CameraModel':
         """Access to the underlying CameraModel object."""
 
         if isinstance(key, str):
@@ -159,13 +160,20 @@ class CameraRig(Versioned, IOMixin):
             return self._cameras[key]
 
     @mutates
-    def __setitem__(self, key: Union[int, str], camera: CameraModel):
+    def __setitem__(self, key: Union[int, str], camera: 'CameraModel'):
         """
         Write a camera instance to a given index / key
         """
 
         idx = self._resolve_idx(key)
         old_cam = self._cameras[idx]
+
+        # Check if this exact instance exists elsewhere in the rig
+        existing_idx = self._iti.get(id(camera))
+        if existing_idx is not None and existing_idx != idx:
+            raise ValueError(
+                f"Cannot set item: This camera instance is already at index {existing_idx}."
+            )
 
         # Respect the new camera's name but ensure uniqueness
         if camera.name != old_cam.name:
@@ -175,6 +183,12 @@ class CameraRig(Versioned, IOMixin):
             del self._nti[old_cam.name]
             self._nti[camera.name] = idx
 
+        # Update ID map
+        # Remove old ID (only if it's not the same object being re-assigned to same slot)
+        if id(old_cam) != id(camera):
+            del self._iti[id(old_cam)]
+            self._iti[id(camera)] = idx
+
         lst = list(self._cameras)
         lst[idx] = camera
         self._cameras = tuple(lst)
@@ -182,9 +196,15 @@ class CameraRig(Versioned, IOMixin):
         self._update_camera_index(idx, True, True, True)
 
     @synchronized
-    def __iter__(self) -> Iterator[CameraModel]:
+    def __iter__(self) -> Iterator['CameraModel']:
         # Return iterator over a snapshot to avoid issues if rig is modified during iteration
         return iter(self._cameras)
+
+    def __contains__(self, cam: Union['CameraModel', str]):
+        if isinstance(cam, str):
+            return cam in self._nti.keys()
+        elif isinstance(cam, CameraModel):
+            return id(cam) in self._iti.keys()
 
     def _ensure_synced(self):
         """
@@ -239,10 +259,15 @@ class CameraRig(Versioned, IOMixin):
         """
 
         self._nti = {cam.name: i for i, cam in enumerate(self._cameras)}
+        self._iti = {id(cam): i for i, cam in enumerate(self._cameras)}
 
-        # Safety: if external modification caused duplicates that weren't caught by add_camera
+        # Safety: if external modification caused duplicates that weren't caught
         if len(self._nti) != len(self._cameras):
             raise ValueError("Duplicate camera names detected. Names must be unique.")
+
+        # Safety check for duplicate instances
+        if len(self._iti) != len(self._cameras):
+            raise ValueError("Duplicate camera instances detected.")
 
         self._camera_versions = [
             (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
@@ -320,13 +345,13 @@ class CameraRig(Versioned, IOMixin):
         )
 
     @mutates
-    def add_camera(self, camera: CameraModel):
+    def add_camera(self, camera: 'CameraModel'):
         """
         Adds a camera and updates stacks without full rebuild. Renames the camera objects in place.
         """
 
         # Prevent adding the exact same object twice
-        if any(existing_cam is camera for existing_cam in self._cameras):
+        if id(camera) in self._iti:
             warnings.warn(
                 f"Camera instance (name='{camera.name}') is already in the rig. "
                 "Ignoring add_camera request.",
@@ -339,7 +364,10 @@ class CameraRig(Versioned, IOMixin):
         self._ensure_unique_name(camera, current_names, default_idx=len(self._cameras))
 
         self._cameras = self._cameras + (camera,)
-        self._nti[camera.name] = len(self._cameras) - 1
+        new_idx = len(self._cameras) - 1
+
+        self._nti[camera.name] = new_idx
+        self._iti[id(camera)] = new_idx
 
         self._camera_versions.append(
             (camera.intrinsics._K_version, camera.intrinsics._D_version, camera.extrinsics._version)
@@ -369,7 +397,11 @@ class CameraRig(Versioned, IOMixin):
         idx = self._resolve_idx(key)
 
         self._cameras = self._cameras[:idx] + self._cameras[idx + 1:]
+
+        # Rebuild maps because indices > idx have shifted
         self._nti = {c.name: i for i, c in enumerate(self._cameras)}
+        self._iti = {id(c): i for i, c in enumerate(self._cameras)}
+
         self._camera_versions.pop(idx)
 
         def _del(arr, axis=0):
@@ -468,7 +500,7 @@ class CameraRig(Versioned, IOMixin):
             indices.append(self._resolve_idx(c))
         return xp.array(indices, dtype=xp.int32)
 
-    def _expand_F_cache(self, new_cam: CameraModel):
+    def _expand_F_cache(self, new_cam: 'CameraModel'):
         """
         Linearly appends new F-matrices to the cache.
         Note: Caller must hold self._lock.
@@ -503,7 +535,7 @@ class CameraRig(Versioned, IOMixin):
         bot = xp.concatenate([F_row, F_self], axis=1)
         self._F_matrix_cache = xp.concatenate([top, bot], axis=0)
 
-    def _update_F_slices(self, idx: int, cam: CameraModel):
+    def _update_F_slices(self, idx: int, cam: 'CameraModel'):
         """
         Updates row `idx` and col `idx` of the F-matrix tensor.
         Note: Caller must hold self._lock.
