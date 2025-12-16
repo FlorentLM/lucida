@@ -210,8 +210,6 @@ def fill_missing_points(
         Completed point cloud (N, 3)
     """
 
-    N = points3d.shape[0]
-
     if visibility_mask is None:
         visibility_mask = xp.all(xp.isfinite(points3d), axis=-1)
 

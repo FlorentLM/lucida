@@ -10,6 +10,7 @@ from lucida.visualisation import visualise_calibration_scene, plot_spatial_metri
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
+METHOD = 'worst'
 
 ##
 
@@ -45,35 +46,17 @@ if __name__ == "__main__":
         plt.show()
         sys.exit(0)
 
-    # Process Scene with points
-    print("Debug points found. Calculating scene...")
-    loaded = np.load(pts_path)
-    points2d_stacked = loaded['ba_points2d']
-    visibility_masks_stacked = loaded['ba_points2d_visibility']
-
-    # Select frame
-    frame_idx = FRAME
-    if frame_idx is None:
-        # Auto-select frame with most detections across all cameras
-        detections_per_frame = np.sum(visibility_masks_stacked, axis=(0, 2))
-        frame_idx = np.argmax(detections_per_frame)
-        count = detections_per_frame[frame_idx]
-        print(f"Auto-selected frame {frame_idx} (Total {int(count)} detections)")
-
-    # Slice data for specific frame: (C, N, 2)
-    points2d_frame = points2d_stacked[:, frame_idx, :, :]
-    vis_mask_frame = visibility_masks_stacked[:, frame_idx, :]
-    points2d_frame[~vis_mask_frame] = np.nan
+    print("Debug points found.")
+    observed_points_ba = np.load(pts_path)['arr_0']
+    visibility = np.isfinite(observed_points_ba).all(axis=-1)
 
     points3d = rig.triangulate(
-        points2d_frame,
-        weights=vis_mask_frame
+        observed_points_ba,
     )
 
     metrics_dict = rig.reprojection_metrics(
-        points2d=points2d_frame,
+        points2d=observed_points_ba,
         points3d=points3d,
-        visibility_mask=vis_mask_frame,
         per_point=True,
         include_residuals=True
     )
@@ -85,13 +68,12 @@ if __name__ == "__main__":
     parallax = metrics_dict.get('parallax_score', None)
 
     # Print stats
-    print(f"\nReprojection errors (Frame {frame_idx})")
+    print(f"Reprojection errors:")
     for i, cam in enumerate(rig):
         cam_errs = per_obs_error[i, :]
 
         # Filter out invalid points (residuals for invalid points are 0.0, but mask handles it)
-        # Note: We use the visibility mask to select only valid observations
-        valid_errs = cam_errs[vis_mask_frame[i, :]]
+        valid_errs = cam_errs[np.isfinite(cam_errs)]
 
         if len(valid_errs) > 0:
             stats = f"Mean={np.mean(valid_errs):.4f} px, Max={np.max(valid_errs):.4f} px"
@@ -103,34 +85,52 @@ if __name__ == "__main__":
     print(f"Global MRE: {metrics_dict['mre']:.4f} px")
     print(f"Global STD: {metrics_dict['std']:.4f} px")
 
-    # Find worst point for highlighting (using the per-point average)
+    # Find frame with worst point, and frame with overall lowest error
     if np.all(np.isnan(per_point_mean_err)):
-        worst_idx = None
+        worst_frame_idx = None
+        worst_point_idx = None
     else:
-        worst_idx = np.nanargmax(per_point_mean_err)
-        print(f"Worst 3D point index: {worst_idx} (Error: {per_point_mean_err[worst_idx]:.4f} px)")
+        worst_indices = np.unravel_index(np.nanargmax(per_point_mean_err), per_point_mean_err.shape)
+        worst_frame_idx, worst_point_idx = int(worst_indices[0]), int(worst_indices[1])
+        print(f"Worst 3D point: frame {worst_frame_idx}, point {worst_point_idx} (Error: {per_point_mean_err[worst_indices]:.4f} px)")
 
-    # 3D Scene Plot
+    # Select frame
+    frame_idx = FRAME
+
+    if frame_idx is None:
+        if METHOD == 'worst' and worst_frame_idx is not None:
+            frame_idx = worst_frame_idx
+            print(f'Selected frame {frame_idx} because it contains the worst point.')
+        else:
+            # Auto-select frame with most detections across all cameras
+            detections_per_frame = np.sum(visibility, axis=(0, 2))
+            frame_idx = np.argmax(detections_per_frame)
+            print(f'Selected frame {frame_idx} because it contains most observations.')
+
+    points3d_frame = points3d[frame_idx, :, :]
+    points2d_frame = observed_points_ba[:, frame_idx, :, :]
+    vis_mask_frame = visibility[:, frame_idx, :]
+    per_obs_error_frame = per_obs_error[:,frame_idx, :]
+
+    # 3D scene plot for one frame
     visualise_calibration_scene(
         rig=rig,
-        points3d=points3d,
+        points3d=points3d_frame,
         points2d=points2d_frame,
         visibility_mask=vis_mask_frame,
         trust_volume=volume,
-        point_errors=per_obs_error,  # per-obs errors (C, N) to color rays individually per camera
-        worst_point_idx=worst_idx,
+        point_errors=per_obs_error_frame,
+        worst_point_idx=worst_point_idx,
         frustum_scale=0.5,
         orientation='upright',
         title=f"3D Scene (Frame {frame_idx})"
     )
 
     # Correlation dashboard
-    print("Plotting correlations...")
     plot_metric_correlations(metrics_dict)
 
     # Spatial analysis of parallax
     if parallax is not None:
-        print("Plotting spatial parallax analysis...")
         plot_spatial_metric(
             points3d=points3d,
             metric_values=parallax,
@@ -141,7 +141,6 @@ if __name__ == "__main__":
         )
 
     # Spatial analysis of error
-    print("Plotting spatial error analysis...")
     plot_spatial_metric(
         points3d=points3d,
         metric_values=per_point_mean_err,  # mean error per point (1D) because we are plotting 1 dot per 3D point

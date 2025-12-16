@@ -154,7 +154,6 @@ class MultiviewCalibrationTool:
 
         # Same thing but for post-BA (for debug, diagnostics, whatever)
         self._final_points2d: Optional[xp.ndarray] = None
-        self._final_visibility: Optional[xp.ndarray] = None
         self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
 
         # Results state
@@ -450,7 +449,7 @@ class MultiviewCalibrationTool:
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
                 self._final_points2d = self._ba_points2d
-                self._final_visibility = self._ba_visibility
+                self._final_points2d[~self._ba_visibility] = np.nan
 
                 self._is_refined = True
 
@@ -752,15 +751,8 @@ class MultiviewCalibrationTool:
         if not self._is_refined:
             return None
 
-        C, P, N, _ = self._final_points2d.shape # refined data is (C, P, N, 2)
-
-        # flatten to a single cloud of observations per camera (C, P*N, 2)
-        flat_points = self._final_points2d.reshape(C, P * N, 2)
-        flat_vis = self._final_visibility.reshape(C, P * N)
-
         self._volume_of_trust = self.rig.scene_bounds(
-            points2d=flat_points,
-            weights=flat_vis,
+            points2d=self._final_points2d.reshape(self._nb_cameras, -1, 2),
             error_threshold=threshold,
             iqr_factor=iqr_factor
         )
@@ -848,5 +840,5 @@ class MultiviewCalibrationTool:
         return self._is_refined
 
     @property
-    def observed_points(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
-        return self._final_points2d, self._final_visibility
+    def observed_points(self) -> Optional[xp.ndarray]:
+        return self._final_points2d

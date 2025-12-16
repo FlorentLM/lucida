@@ -167,7 +167,7 @@ def draw_cameras(
         col = colors[i]
 
         # Returns (5, 3) in world space
-        frustum_world = cam.unproject(cam.image_corners, depth=depth[i])
+        frustum_world = cam.unproject(cam.image_corners[:4], depth=depth[i])
         center_world = cam.center
 
         # Transform world -> mpl viz
@@ -498,12 +498,14 @@ def visualise_calibration_scene(
             ax=ax
         )
 
-    draw_cameras(
-        rig,
-        depth=depths,
-        view_transform=T_view,
-        ax=ax
-    )
+    if points3d is not None:
+        draw_points(
+            points3d,
+            errors=point_errors,
+            worst_point_idx=worst_point_idx,
+            view_transform=T_view,
+            ax=ax
+        )
 
     if object_points is not None and object_pose is not None:
         draw_object(
@@ -525,15 +527,6 @@ def visualise_calibration_scene(
             ax=ax
         )
 
-    if points3d is not None:
-        draw_points(
-            points3d,
-            errors=point_errors,
-            worst_point_idx=worst_point_idx,
-            view_transform=T_view,
-            ax=ax
-        )
-
     if points3d is not None and points2d is not None:
         draw_rays(
             points2d,
@@ -545,6 +538,13 @@ def visualise_calibration_scene(
             view_transform=T_view,
             ax=ax
         )
+
+    draw_cameras(
+        rig,
+        depth=depths,
+        view_transform=T_view,
+        ax=ax
+    )
 
     # Overlay stats
     if point_errors is not None:
@@ -581,11 +581,11 @@ def plot_spatial_metric(
     Plots the 3D point cloud projected onto XY, XZ, and YZ planes,
     colored by the provided metric values. Useful for finding spatial patterns in errors.
     """
-    pts = np.asarray(xp.asarray(points3d))
-    vals = np.asarray(xp.asarray(metric_values))
+    pts = np.asarray(points3d)
+    vals = np.asarray(metric_values)
 
     # Handle nan in values by masking
-    mask = np.isfinite(vals) & np.all(np.isfinite(pts), axis=1)
+    mask = np.isfinite(vals) & np.isfinite(pts).all(axis=-1)
     pts = pts[mask]
     vals = vals[mask]
 

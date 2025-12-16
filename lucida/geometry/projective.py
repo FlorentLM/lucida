@@ -244,7 +244,7 @@ def undistort(
     z_rect = pts_rectified[..., 2:3]
 
     # Check for points behind the camera or at z=0 (singularities)
-    is_valid_z = z_rect > 1e-6  # slightly larger epsilon than _tiny for stability in division
+    is_valid_z = z_rect > 1e-6
 
     # Avoid division by zero for invalid points (they are masked later anyways)
     safe_z = xp.where(is_valid_z, z_rect, 1.0)
@@ -561,7 +561,6 @@ def triangulate_from_projections(
     pts_flat = points2d.reshape(C, -1, 2)
 
     valid_observations = xp.isfinite(pts_flat[..., 0])
-    n_obs = xp.sum(valid_observations, axis=0)
 
     u = xp.where(valid_observations, pts_flat[..., 0], 0.0)
     v = xp.where(valid_observations, pts_flat[..., 1], 0.0)
@@ -572,6 +571,10 @@ def triangulate_from_projections(
         # Flatten weights to match points (C, M)
         w_flat = xp.asarray(weights).reshape(C, -1)
         w = xp.where(valid_observations, w_flat, 0.0)
+
+    # Valid count based on weights:
+    # if a weight is 0.0, it is treated it as not observed
+    n_obs = xp.sum((w > _tiny).astype(xp.float32), axis=0)
 
     # P_mats (C, 3, 4) -> broadcast to (C, M, 3, 4) if needed
     P0 = P[:, None, 0, :]  # (C, 1, 4)

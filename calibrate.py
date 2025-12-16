@@ -445,8 +445,8 @@ def run_extrinsics(folder: Path,
 
         if save_debug_points:
             points_save_path = work_dir / 'ba_points.npz'
-            ba_points2d, ba_points2d_visibility = mv_tool.observed_points
-            np.savez(points_save_path, ba_points2d=ba_points2d, ba_points2d_visibility=ba_points2d_visibility)
+            ba_points2d = mv_tool.observed_points
+            np.savez(points_save_path, ba_points2d)
 
         return True
 

@@ -61,13 +61,16 @@ def reprojection_metrics(
     """
     Calculates various reprojection error metrics.
 
+    Invalid points (masked out or NaN) result in NaNs in per-point/per-view outputs,
+    and are excluded from global RMS calculations.
+
     Args:
         points2d_observed: Observed 2D image points (..., N, 2). Usually (C, N, 2)
         points2d_reprojected: Reprojected 2D image points (..., N, 2)
         visibility_mask: Optional explicit Boolean mask (..., N)
         per_view_errors: If True, include 'rms_per_view' and 'mre_per_view' in output
         per_point_errors: If True, include 'mre_per_point', 'observation_count', 'std_per_point'
-        return_residuals: If True, include 'residuals' (dx, dy) in output
+        return_residuals: If True, include 'residuals' (dx, dy) in output. Invalid residuals are NaN.
         view_axis: The axis representing the different views/cameras (default 0).
         points3d: Optional (..., N, 3). Required for parallax calculation.
         camera_centers: Optional (..., C, 3). Required for parallax calculation.
@@ -85,7 +88,7 @@ def reprojection_metrics(
 
     # Combine with explicit mask if provided
     if visibility_mask is not None:
-        final_mask = visibility_mask & is_valid
+        final_mask = visibility_mask.astype(bool) & is_valid
     else:
         final_mask = is_valid
 
@@ -98,15 +101,15 @@ def reprojection_metrics(
     dist = xp.sqrt(sq_diff)  # (..., N)
 
     # Zero-out invalid/invisible points
-    sq_diff_masked = xp.where(final_mask, sq_diff, 0.0)
-    dist_masked = xp.where(final_mask, dist, 0.0)
+    sq_diff_safe = xp.where(final_mask, sq_diff, 0.0)
+    dist_safe = xp.where(final_mask, dist, 0.0)
 
     # Global count
     total_count = xp.sum(final_mask.astype(xp.float32))
     safe_total_count = xp.maximum(total_count, 1.0)
 
     # Global metrics
-    total_sse = xp.sum(sq_diff_masked)
+    total_sse = xp.sum(sq_diff_safe)
 
     # Euclidean RMS (standard PnP metric)
     rms_euclidean = xp.sqrt(total_sse / safe_total_count)
@@ -115,7 +118,7 @@ def reprojection_metrics(
     rms_component = xp.sqrt(total_sse / (2.0 * safe_total_count))
 
     # Mean Reprojection Error (human readable)
-    mre = xp.sum(dist_masked) / safe_total_count
+    mre = xp.sum(dist_safe) / safe_total_count
 
     # Global Standard Deviation
     variance = (rms_euclidean ** 2) - (mre ** 2)
@@ -130,26 +133,32 @@ def reprojection_metrics(
     }
 
     if return_residuals:
-        results['residuals'] = xp.where(final_mask[..., None], diff, 0.0)
+        # NaNs for invalid points so they don't look like perfect 0.0 error
+        results['residuals'] = xp.where(final_mask[..., None], diff, xp.nan)
 
     if per_point_errors:
         # Assuming shape (C, N) where view_axis=0, sum over 0
         count_per_point = xp.sum(final_mask.astype(xp.float32), axis=view_axis)
+
+        # Mask for points that have no valid observations
+        has_data = count_per_point > 0
         safe_point_counts = xp.maximum(count_per_point, 1.0)
 
         results['observation_count'] = count_per_point
 
         # Mean Reprojection Error per point
-        sum_dist_per_point = xp.sum(dist_masked, axis=view_axis)
+        sum_dist_per_point = xp.sum(dist_safe, axis=view_axis)
         mre_per_point = sum_dist_per_point / safe_point_counts
-        results['mre_per_point'] = mre_per_point
+        # Set undefined points to NaN
+        results['mre_per_point'] = xp.where(has_data, mre_per_point, xp.nan)
 
         # Standard Deviation per point
-        sum_sq_dist_per_point = xp.sum(sq_diff_masked, axis=view_axis)
+        sum_sq_dist_per_point = xp.sum(sq_diff_safe, axis=view_axis)
         mean_sq_dist = sum_sq_dist_per_point / safe_point_counts
         variance_per_point = mean_sq_dist - (mre_per_point ** 2)
         variance_per_point = xp.maximum(variance_per_point, 0.0)  # numerical safety
-        results['std_per_point'] = xp.sqrt(variance_per_point)
+
+        results['std_per_point'] = xp.where(has_data, xp.sqrt(variance_per_point), xp.nan)
 
         # Parallax
         if points3d is not None and camera_centers is not None:
@@ -165,18 +174,18 @@ def reprojection_metrics(
         points_axis = -1
 
         count_per_view = xp.sum(final_mask.astype(xp.float32), axis=points_axis)
+        has_data_view = count_per_view > 0
         safe_view_counts = xp.maximum(count_per_view, 1.0)
-        valid_view_mask = count_per_view > 0
 
         # RMS per view
-        sse_per_view = xp.sum(sq_diff_masked, axis=points_axis)
+        sse_per_view = xp.sum(sq_diff_safe, axis=points_axis)
         rms_per_view = xp.sqrt(sse_per_view / safe_view_counts)
-        results['rms_per_view'] = xp.where(valid_view_mask, rms_per_view, xp.nan)
+        results['rms_per_view'] = xp.where(has_data_view, rms_per_view, xp.nan)
 
         # MRE per view
-        sum_dist_per_view = xp.sum(dist_masked, axis=points_axis)
+        sum_dist_per_view = xp.sum(dist_safe, axis=points_axis)
         mre_per_view = sum_dist_per_view / safe_view_counts
-        results['mre_per_view'] = xp.where(valid_view_mask, mre_per_view, xp.nan)
+        results['mre_per_view'] = xp.where(has_data_view, mre_per_view, xp.nan)
 
     return results
 
@@ -223,13 +232,12 @@ def parallax_score(
 
     # Mask out invisible cameras (set direction to 0)
     # visibility_mask: (C, ..., N)
-    valid_dirs = xp.where(visibility_mask[..., None], dirs, 0.0)
+    valid_dirs = xp.where(visibility_mask.astype(bool)[..., None], dirs, 0.0)
     counts = xp.sum(visibility_mask.astype(xp.float32), axis=0)  # sum over C (axis 0)
 
     # Magnitude of the *mean direction vector*
     # valid_dirs (C, ..., N, 3)
     # Sum over C (axis 0) aggregates cameras for each point
-
     safe_counts = xp.maximum(counts, 1.0)
     mean_vector = xp.sum(valid_dirs, axis=0) / safe_counts[..., None]
 

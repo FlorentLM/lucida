@@ -1020,6 +1020,8 @@ class CameraRig(Versioned, IOMixin):
         # Reprojection error mode
         if points2d is not None:
             points2d = xp.asarray(points2d)
+            visibility = xp.isfinite(points2d).all(axis=-1)
+
             weights = xp.asarray(weights) if weights is not None else None
 
             points3d = self.triangulate(
