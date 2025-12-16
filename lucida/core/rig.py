@@ -1020,7 +1020,7 @@ class CameraRig(Versioned, IOMixin):
         # Reprojection error mode
         if points2d is not None:
             points2d = xp.asarray(points2d)
-            weights = xp.asarray(weights)
+            weights = xp.asarray(weights) if weights is not None else None
 
             points3d = self.triangulate(
                 points2d=points2d,
@@ -1098,8 +1098,8 @@ class CameraRig(Versioned, IOMixin):
                 survivors = all_candidates
 
             # Compute bounds
-            mins = xp.min(survivors, axis=0)
-            maxs = xp.max(survivors, axis=0)
+            mins = xp.nanmin(survivors, axis=0)
+            maxs = xp.nanmax(survivors, axis=0)
 
             return {
                 'x': (float(mins[0]), float(maxs[0])),

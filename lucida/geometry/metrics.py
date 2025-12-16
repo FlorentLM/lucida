@@ -77,14 +77,17 @@ def reprojection_metrics(
     """
 
     # Infer validity from data
-    # Check if x-coordinate is finite. (..., N)
+    # Check if observation is finite and if projection is finite
+    # (projection can be NaN if point is behind camera)
     is_valid_observation = xp.isfinite(points2d_observed[..., 0])
+    is_valid_projection = xp.isfinite(points2d_reprojected[..., 0])
+    is_valid = is_valid_observation & is_valid_projection
 
     # Combine with explicit mask if provided
     if visibility_mask is not None:
-        final_mask = visibility_mask & is_valid_observation
+        final_mask = visibility_mask & is_valid
     else:
-        final_mask = is_valid_observation
+        final_mask = is_valid
 
     # Calculate raw differences (residuals)
     diff = points2d_observed - points2d_reprojected
@@ -145,12 +148,16 @@ def reprojection_metrics(
         sum_sq_dist_per_point = xp.sum(sq_diff_masked, axis=view_axis)
         mean_sq_dist = sum_sq_dist_per_point / safe_point_counts
         variance_per_point = mean_sq_dist - (mre_per_point ** 2)
-        variance_per_point = xp.maximum(variance_per_point, 0.0) # numerical safety
+        variance_per_point = xp.maximum(variance_per_point, 0.0)  # numerical safety
         results['std_per_point'] = xp.sqrt(variance_per_point)
 
         # Parallax
         if points3d is not None and camera_centers is not None:
-            results['parallax_score'] = parallax_score(points3d, camera_centers, final_mask)
+            results['parallax_score'] = parallax_score(
+                points3d=points3d,
+                camera_centers=camera_centers,
+                visibility_mask=final_mask
+            )
 
     if per_view_errors:
         # Summing over points: last dimension of the batch excluding coords
@@ -187,45 +194,44 @@ def parallax_score(
     0.0: No parallax (cameras are effectively collinear/at the same spot relative to the point)
 
     Args:
-        points3d: The 3D points (..., 3)
-        camera_centers: Camera optical centers (..., 3)
-        visibility_mask: Which cameras see which point (..., C, N)
+        points3d: The 3D points (..., N, 3)
+        camera_centers: Camera optical centres (C, 3) or (..., C, 3)
+        visibility_mask: Which cameras see which point (C, ..., N)
 
     Returns:
         Parallax score (..., N)
     """
 
-    # data_dims=2 so that (N, 3) and (C, 3) are treated as the atomic data blocks.
-    pts_batch_rank = max(0, points3d.ndim - 2)
-    cam_batch_rank = max(0, camera_centers.ndim - 2)
-    target_rank = max(pts_batch_rank, cam_batch_rank)
+    # We want C to be the first dimension to broadcast against mask correctly
+    pts_expanded = points3d[None, ...]  # (1, ..., N, 3)
 
-    points3d = align_batch_dims(target_rank, points3d, data_dims=2)  # (..., N, 3)
-    camera_centers = align_batch_dims(target_rank, camera_centers, data_dims=2)  # (..., C, 3)
+    # points3d rank is (ndim - 1) (coordinates)
+    # for instance (N, 3) -> 1 dim gap, (P, N, 3) -> 2 dim gap
+    batch_rank_pts = points3d.ndim - 1
+    centers_expanded = camera_centers
 
-    # Compute vectors from points to cameras
-    # points3d: (..., N, 3) -> (..., 1, N, 3)
-    # camera_centers: (..., C, 3) -> (..., C, 1, 3)
-    # vecs: (..., C, N, 3)
-    vecs = camera_centers[..., :, None, :] - points3d[..., None, :, :]
+    # We assume camera_centers ends with (... C, 3)
+    for _ in range(batch_rank_pts):
+        centers_expanded = centers_expanded[..., None, :]
 
-    # Normalize to unit direction vectors
+    # Calculate vectors (C, ..., N, 3)
+    vecs = centers_expanded - pts_expanded
+
+    # Normalise to unit direction vectors
     dists = xp.linalg.norm(vecs, axis=-1, keepdims=True)
     dirs = vecs / (dists + _tiny)
 
     # Mask out invisible cameras (set direction to 0)
-    # visibility_mask: (..., C, N)
+    # visibility_mask: (C, ..., N)
     valid_dirs = xp.where(visibility_mask[..., None], dirs, 0.0)
-    counts = xp.sum(visibility_mask.astype(xp.float32), axis=-2)  # Sum over C
+    counts = xp.sum(visibility_mask.astype(xp.float32), axis=0)  # sum over C (axis 0)
 
     # Magnitude of the *mean direction vector*
-    # valid_dirs (..., C, N, 3)
-    # Axis -1: coords (3)
-    # Axis -2: N (points)
-    # Axis -3: C (cameras) <- summing here aggregates cameras for each point
+    # valid_dirs (C, ..., N, 3)
+    # Sum over C (axis 0) aggregates cameras for each point
 
     safe_counts = xp.maximum(counts, 1.0)
-    mean_vector = xp.sum(valid_dirs, axis=-3) / safe_counts[..., None]
+    mean_vector = xp.sum(valid_dirs, axis=0) / safe_counts[..., None]
 
     magnitude = xp.linalg.norm(mean_vector, axis=-1)
 
