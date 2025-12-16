@@ -280,7 +280,6 @@ class Intrinsics(Versioned, IOMixin):
     def is_set(self) -> bool:
         """
         Returns True if the intrinsics are valid and not the default uninitialised values.
-        Useful to filter out cameras that haven't been estimated yet.
         """
         if not self.is_valid:
             return False

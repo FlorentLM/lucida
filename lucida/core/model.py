@@ -410,6 +410,16 @@ class CameraModel(Versioned, IOMixin):
     w2c = world_to_cam
     c2w = cam_to_world
 
+    @property
+    @synchronized
+    def is_valid(self) -> bool:
+        return self.intrinsics.is_valid and self.extrinsics.is_valid
+
+    @property
+    @synchronized
+    def is_set(self) -> bool:
+        return self.intrinsics.is_set and self.extrinsics.is_set
+
     @synchronized
     def transform(self, matrix: ArrayLike) -> None:
         """Applies a rigid transformation to the camera in-place."""

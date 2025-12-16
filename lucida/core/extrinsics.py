@@ -149,11 +149,12 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def is_set(self) -> bool:
         """
-        This one is just an alias to is_valid.
-        Since a camera can be the origin, any valid extrinsics are considered 'set'.
+        Returns True if the extrinsics are valid and not identity.
         """
-        # is_identity = xp.allclose(self._T, self._identity, atol=1e-7)
-        return self.is_valid
+        if not self.is_valid:
+            return False
+        is_identity = xp.allclose(self._T, self._identity, atol=1e-6)
+        return not is_identity
 
     @property
     @synchronized

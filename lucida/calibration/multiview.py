@@ -108,7 +108,7 @@ class MultiviewCalibrationTool:
 
         self.rig = rig
         self._nb_cameras = len(self.rig)
-        self.origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
+        self._origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
 
         self.calibration_board = calibration_board
 
@@ -127,21 +127,6 @@ class MultiviewCalibrationTool:
 
         # 3D object model (pushed to backend)
         self._object_points = xp.asarray(calibration_board.object_points, dtype=xp.float32)
-
-        # 'Positioned' state: which cameras have been 'found' relative to the origin
-        self._is_positioned = np.zeros(self._nb_cameras, dtype=bool)
-
-        identity = xp.eye(4)
-        for i, cam in enumerate(self.rig):
-            # A camera is positioned if it is the origin, or if its transform is not Identity
-            if i == self.origin_cam_idx or not np.allclose(cam.T, identity, atol=1e-6):
-                self._is_positioned[i] = True
-
-        # Ensure origin camera is actually at Identity in the Rig
-        self.rig[self.origin_cam_idx].extrinsics.T = identity
-
-        # If priors were loaded, ensure origin is marked positioned regardless of the above
-        self._is_positioned[self.origin_cam_idx] = True
 
         # Object pose tracking (for 180 flip disambiguation)
         self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
@@ -284,9 +269,11 @@ class MultiviewCalibrationTool:
         Syncs with coverage monitors/stack.
         """
 
+        positioned_cams = self.positioned_mask
+
         # Can't do anything if the origin is not established
         # (but the init should have taken care of this, this just hsandles edge cases where a reset happened)
-        if not np.any(self._is_positioned):
+        if not np.any(positioned_cams):
             self._current_object_pose = None
             return
 
@@ -295,7 +282,7 @@ class MultiviewCalibrationTool:
         # Identify which detecting cameras are already positioned in the rig
         # (we only use 'positioned' cameras to vote for the object pose)
         active_indices = sample.cam_indices
-        is_known = self._is_positioned[active_indices]  # this mask is relative to active_indices
+        is_known = positioned_cams[active_indices]  # this mask is relative to active_indices
 
         if not xp.any(is_known):
             return
@@ -344,12 +331,11 @@ class MultiviewCalibrationTool:
         # Update CameraRig extrinsics
         with self.rig.locked():
             for i, cam_idx in enumerate(active_indices):
-                if cam_idx == self.origin_cam_idx:
+                if cam_idx == self._origin_cam_idx:
                     continue  # dont update origin
 
                 # T_c2w_detected[i] is the new world position for camera cam_idx
                 self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
-                self._is_positioned[cam_idx] = True
 
         # Store for BA with rolling buffer management
         if len(self._samples_stack) == self._samples_stack.maxlen:
@@ -363,7 +349,7 @@ class MultiviewCalibrationTool:
     def refine(self) -> bool:
         """Runs Bundle Adjustment."""
 
-        if not np.all(self._is_positioned):
+        if not np.all(self.positioned_mask):
             logger.error("[BA] Not all cameras are positioned yet.")
             return False
 
@@ -419,7 +405,7 @@ class MultiviewCalibrationTool:
                         visibility_mask=self._ba_visibility,
                         object_points=self._object_points,
                         object_poses=current_obj_poses,
-                        origin_cam_idx=self.origin_cam_idx,
+                        origin_cam_idx=self._origin_cam_idx,
                         distortion_model=config.distortion_model,
                         fix_intrinsics=config.fix_intrinsics,
                         fix_extrinsics=config.fix_extrinsics,
@@ -489,7 +475,7 @@ class MultiviewCalibrationTool:
 
             # Map optimization indices (0..N-1) back to rig indices
             # The BA removes the origin camera from the optimization vector
-            optim_indices = [i for i in range(self._nb_cameras) if i != self.origin_cam_idx]
+            optim_indices = [i for i in range(self._nb_cameras) if i != self._origin_cam_idx]
 
             for i, cam in enumerate(self.rig):
                 cam.intrinsics.K = K_stack[i]
@@ -503,7 +489,7 @@ class MultiviewCalibrationTool:
                     cam.intrinsics.covariance = cov_intr_stack[idx]
 
                 if cov_extr_stack is not None:
-                    if i == self.origin_cam_idx:
+                    if i == self._origin_cam_idx:
                         # The origin is fixed, so 0 variance
                         cam.extrinsics.covariance = None
                     else:
@@ -795,6 +781,15 @@ class MultiviewCalibrationTool:
             m.reset()
         self._samples_stack.clear()
         self._object_poses_stack.clear()
+
+    @property
+    def positioned_mask(self) -> np.ndarray:
+        """
+        Dynamically check which cameras have valid extrinsics relative to the origin.
+        """
+        mask = np.array([cam.extrinsics.is_set for cam in self.rig], dtype=bool)
+        mask[self._origin_cam_idx] = True
+        return mask
 
     @property
     def sample_count(self) -> int:
