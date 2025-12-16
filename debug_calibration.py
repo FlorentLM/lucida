@@ -10,7 +10,7 @@ from lucida.visualisation import visualise_calibration_scene, plot_spatial_metri
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
-METHOD = 'worst'
+METHOD = 'worst_frame'
 
 ##
 
@@ -58,6 +58,7 @@ if __name__ == "__main__":
         points2d=observed_points_ba,
         points3d=points3d,
         per_point=True,
+        per_view=True,
         include_residuals=True
     )
 
@@ -85,27 +86,30 @@ if __name__ == "__main__":
     print(f"Global MRE: {metrics_dict['mre']:.4f} px")
     print(f"Global STD: {metrics_dict['std']:.4f} px")
 
-    # Find frame with worst point, and frame with overall lowest error
+
     if np.all(np.isnan(per_point_mean_err)):
-        worst_frame_idx = None
+        worst_indices = None
         worst_point_idx = None
     else:
         worst_indices = np.unravel_index(np.nanargmax(per_point_mean_err), per_point_mean_err.shape)
-        worst_frame_idx, worst_point_idx = int(worst_indices[0]), int(worst_indices[1])
-        print(f"Worst 3D point: frame {worst_frame_idx}, point {worst_point_idx} (Error: {per_point_mean_err[worst_indices]:.4f} px)")
+        worst_point_idx = int(worst_indices[1])
+        print(f"Worst 3D point: frame {worst_indices[0]}, point {worst_point_idx} (Error: {per_point_mean_err[worst_indices]:.4f} px)")
 
     # Select frame
-    frame_idx = FRAME
-
-    if frame_idx is None:
-        if METHOD == 'worst' and worst_frame_idx is not None:
-            frame_idx = worst_frame_idx
+    if FRAME is None:
+        if METHOD == 'worst_point' and worst_indices is not None:
+            frame_idx = int(worst_indices[0])
             print(f'Selected frame {frame_idx} because it contains the worst point.')
+        elif METHOD == 'worst_frame':
+            frame_idx = int(np.argmin(np.nansum(metrics_dict['mre_per_view'], axis=0)))
+            print(f'Selected frame {frame_idx} because it is the worst one.')
         else:
             # Auto-select frame with most detections across all cameras
             detections_per_frame = np.sum(visibility, axis=(0, 2))
             frame_idx = np.argmax(detections_per_frame)
             print(f'Selected frame {frame_idx} because it contains most observations.')
+    else:
+        frame_idx = FRAME
 
     points3d_frame = points3d[frame_idx, :, :]
     points2d_frame = observed_points_ba[:, frame_idx, :, :]

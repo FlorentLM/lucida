@@ -273,12 +273,17 @@ def draw_points(
 
     if errors is not None:
         errors = np.asarray(errors)
-        if errors.ndim == 2:
-            errors = np.nanmean(errors, axis=0)
+        valid = np.isfinite(errors)
+        if valid.any():
+            if errors.ndim == 2:
+                absent = np.all(~valid, axis=0)
+                computable_errors = np.nanmean(errors[:, ~absent], axis=0)
+                errors = np.full(errors.shape[1], np.nan)
+                errors[~absent] = computable_errors
 
-        cmap = truncate_colormap(plt.cm.brg, 0.45, 1.0).reversed()
-        norm = matplotlib.colors.Normalize(vmin=0, vmax=5.0)
-        ax.scatter(xs, ys, zs, c=errors, cmap=cmap, norm=norm, s=10, alpha=1.0, label='3D points')
+            cmap = truncate_colormap(plt.cm.brg, 0.45, 1.0).reversed()
+            norm = matplotlib.colors.Normalize(vmin=0, vmax=5.0)
+            ax.scatter(xs, ys, zs, c=errors, cmap=cmap, norm=norm, s=10, alpha=1.0, label='3D points')
     else:
         ax.scatter(xs, ys, zs, color=default_color, s=10, alpha=0.8, label='3D points')
 
@@ -550,15 +555,28 @@ def visualise_calibration_scene(
     if point_errors is not None:
         camera_names = [c.name for c in rig]
         stats_text = "Per-camera errors (px):\n"
+
+        point_errors = np.asarray(point_errors)
+
         for i, cam_name in enumerate(camera_names):
-            if i < point_errors.shape[0]:
-                mean_err = np.nanmean(point_errors[i])
-                max_err = np.nanmax(point_errors[i])
-                min_err = np.nanmin(point_errors[i])
+            errors = point_errors[i]
+            valid = np.isfinite(errors)
+            if valid.any():
+                if errors.ndim == 2:
+                    absent = np.all(~valid, axis=0)
+                    computable_errors = np.nanmean(errors[:, ~absent], axis=0)
+                    errors = np.full(errors.shape[1], np.nan)
+                    errors[~absent] = computable_errors
+
+                mean_err = np.nanmean(errors)
+                max_err = np.nanmax(errors)
+                min_err = np.nanmin(errors)
 
                 stats_text += (f"{cam_name:>10}: Mean={mean_err if np.isfinite(mean_err) else '-':.2f}, "
                                f"Max={max_err if np.isfinite(max_err) else '-':.2f}, "
                                f"Min={min_err if np.isfinite(min_err) else '-':.2f}\n")
+            else:
+                stats_text += (f"{cam_name:>10}: No observations\n")
 
         ax.text2D(0.02, 0.98, stats_text, transform=ax.transAxes, fontsize=9, verticalalignment='top',
                   family='monospace', bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
