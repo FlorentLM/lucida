@@ -1,6 +1,40 @@
 from functools import partial
-from typing import Optional, Dict, Union
-from .backend import jit, xp, align_batch_dims, _tiny, _eps
+from typing import Optional, Dict, Union, Tuple
+from .backend import jit, xp, ArrayLike, xp_float, align_batch_dims, _tiny, _eps
+
+
+def safe_nanmean(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    arr = xp.asarray(arr)
+
+    is_valid = xp.isfinite(arr)
+    arr_safe = xp.where(is_valid, arr, 0.0)
+    sums = xp.sum(arr_safe, axis=axis)
+    counts = xp.sum(is_valid.astype(xp_float), axis=axis)
+    safe_counts = xp.maximum(counts, 1.0)
+    result = sums / safe_counts
+
+    return xp.where(counts > 0, result, xp.nan)
+
+def safe_nanmin(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    arr = xp.asarray(arr)
+
+    is_valid = xp.isfinite(arr)
+    arr_safe = xp.where(is_valid, arr, xp.inf)
+    min_val = xp.min(arr_safe, axis=axis)
+    has_data = xp.any(is_valid, axis=axis)
+
+    return xp.where(has_data, min_val, xp.nan)
+
+
+def safe_nanmax(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    arr = xp.asarray(arr)
+
+    is_valid = xp.isfinite(arr)
+    arr_safe = xp.where(is_valid, arr, -xp.inf)
+    max_val = xp.max(arr_safe, axis=axis)
+    has_data = xp.any(is_valid, axis=axis)
+
+    return xp.where(has_data, max_val, xp.nan)
 
 
 @jit

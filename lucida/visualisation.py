@@ -1,4 +1,4 @@
-from typing import Optional, Any, Dict, Sequence, Tuple, Union
+from typing import Optional, Any, Dict, Sequence, Tuple
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
@@ -7,7 +7,7 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
 from lucida import CameraRig
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import intersect_rays, transform_points, homogenize
+from lucida.geometry import intersect_rays, transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
 
 CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2', '#073b4c', '#ee6c4d']
@@ -276,10 +276,7 @@ def draw_points(
         valid = np.isfinite(errors)
         if valid.any():
             if errors.ndim == 2:
-                absent = np.all(~valid, axis=0)
-                computable_errors = np.nanmean(errors[:, ~absent], axis=0)
-                errors = np.full(errors.shape[1], np.nan)
-                errors[~absent] = computable_errors
+                errors = safe_nanmean(errors, axis=0)
 
             cmap = truncate_colormap(plt.cm.brg, 0.45, 1.0).reversed()
             norm = matplotlib.colors.Normalize(vmin=0, vmax=5.0)
@@ -473,7 +470,7 @@ def visualise_calibration_scene(
         points2d: Observed points (C, N, 2).
         visibility_mask: Mask of valid observations (C, N).
         trust_volume: Dictionary defining the volume of trust.
-        point_errors: Per-camera per-point errors (C, N) for coloring.
+        point_errors: Per-camera per-point errors (C, N) for colouring.
         worst_point_idx: Index of the worst point to highlight.
         object_points: Local coordinates of calibration board points (N, 3).
         object_pose: Transform T_o2w (4, 4) of the calibration board.
@@ -562,21 +559,15 @@ def visualise_calibration_scene(
             errors = point_errors[i]
             valid = np.isfinite(errors)
             if valid.any():
-                if errors.ndim == 2:
-                    absent = np.all(~valid, axis=0)
-                    computable_errors = np.nanmean(errors[:, ~absent], axis=0)
-                    errors = np.full(errors.shape[1], np.nan)
-                    errors[~absent] = computable_errors
-
-                mean_err = np.nanmean(errors)
-                max_err = np.nanmax(errors)
-                min_err = np.nanmin(errors)
+                mean_err = np.asarray(safe_nanmean(errors))
+                max_err = np.asarray(safe_nanmin(errors))
+                min_err = np.asarray(safe_nanmax(errors))
 
                 stats_text += (f"{cam_name:>10}: Mean={mean_err if np.isfinite(mean_err) else '-':.2f}, "
                                f"Max={max_err if np.isfinite(max_err) else '-':.2f}, "
                                f"Min={min_err if np.isfinite(min_err) else '-':.2f}\n")
             else:
-                stats_text += (f"{cam_name:>10}: No observations\n")
+                stats_text += f"{cam_name:>10}: No observations\n"
 
         ax.text2D(0.02, 0.98, stats_text, transform=ax.transAxes, fontsize=9, verticalalignment='top',
                   family='monospace', bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))

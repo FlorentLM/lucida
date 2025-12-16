@@ -79,5 +79,8 @@ from .metrics import (
     quaternion_distance,
     angular_distance,
     pairwise_angular_distance,
-    segment_distance
+    segment_distance,
+    safe_nanmean,
+    safe_nanmin,
+    safe_nanmax
 )
