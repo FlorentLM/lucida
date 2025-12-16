@@ -128,18 +128,28 @@ class CameraRig(Versioned, IOMixin):
         return NotImplemented
 
     @synchronized
-    def get_index(self, key: str) -> int:
-        idx = self._nti.get(key)
-        if idx is None:
-            raise KeyError(f"Camera '{key}' not found.")
-        return idx
+    def get_index(self, key: Union[int, str]) -> int:
+        if isinstance(key, str):
+            idx = self._nti.get(key)
+            if idx is None:
+                raise KeyError(f"Camera '{key}' not found.")
+            return idx
+        else:
+            n_cams = len(self)
+            if key >= n_cams:
+                raise KeyError(f"Index {key} is out of bounds in rig with {n_cams} cameras.")
+            return int(key)
 
     @synchronized
-    def get_name(self, key: int) -> int:
+    def get_name(self, key: Union[int, str]) -> str:
+        if isinstance(key, str):
+            if key not in self._nti.keys():
+                raise KeyError(f"Camera '{key}' not found.")
+            return key
         return self._cameras[key].name
 
     @synchronized
-    def __getitem__(self, key: Union[int, str, slice]) -> CameraModel:
+    def __getitem__(self, key: Union[int, str]) -> CameraModel:
         """Access to the underlying CameraModel object."""
 
         if isinstance(key, str):

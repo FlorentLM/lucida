@@ -105,6 +105,14 @@ def test_basic_rig_mechanics():
 
     rig.save('example.toml')
 
+    # These should be pass through
+    name_key = 'avocado'
+    idx_key = 2
+    idx_returned = rig.get_index(idx_key)
+    name_returned = rig.get_name(name_key)
+
+    assert name_key == name_returned and idx_key == idx_returned
+
     # Round trip of camera name / index
     idx = rig.get_index('avocado')
 
