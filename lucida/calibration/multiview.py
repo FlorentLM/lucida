@@ -173,11 +173,9 @@ class MultiviewCalibrationTool:
         if new_orig_idx == self._origin_cam_idx:
             return
 
-        # Call rig set_origin and get the transform matrix used (new world -> old world)
+        # Call rig set_origin and get the transform matrix used (old world -> new world)
         T_old2new = self.rig.set_origin(new_origin_cam, return_transform=True)
 
-        # Update the Rig
-        self.rig.set_origin(new_orig_idx)
         self._origin_cam_idx = new_orig_idx
 
         # Update current pose
