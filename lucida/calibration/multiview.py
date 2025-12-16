@@ -130,10 +130,18 @@ class MultiviewCalibrationTool:
 
         # 'Positioned' state: which cameras have been 'found' relative to the origin
         self._is_positioned = np.zeros(self._nb_cameras, dtype=bool)
-        self._is_positioned[self.origin_cam_idx] = True
+
+        identity = xp.eye(4)
+        for i, cam in enumerate(self.rig):
+            # A camera is positioned if it is the origin, or if its transform is not Identity
+            if i == self.origin_cam_idx or not np.allclose(cam.T, identity, atol=1e-6):
+                self._is_positioned[i] = True
 
         # Ensure origin camera is actually at Identity in the Rig
-        self.rig[self.origin_cam_idx].extrinsics.T = np.eye(4)
+        self.rig[self.origin_cam_idx].extrinsics.T = identity
+
+        # If priors were loaded, ensure origin is marked positioned regardless of the above
+        self._is_positioned[self.origin_cam_idx] = True
 
         # Object pose tracking (for 180 flip disambiguation)
         self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
