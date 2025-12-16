@@ -1273,18 +1273,25 @@ class CameraRig(Versioned, IOMixin):
             cam.transform(M)
 
     @mutates
-    def set_origin(self, target: Union[str, int, Literal['scene'], Sequence[float]]) -> None:
+    def set_origin(
+            self,
+            target: Union[str, int, 'CameraModel', Literal['scene'], Sequence[float]],
+            return_transform: bool = False
+    ) -> Optional[xp.ndarray]:
         """
         Moves the current rig's world origin (0, 0, 0) to a specific target.
 
         Args:
             target:
                 - str/int: Name or index of a camera. That camera becomes (0, 0, 0)
+                - CameraModel: The camera to become the origin (it doesn't have to be part of the rig).
                 - 'scene': Computes the intersection of all optical axes (look-at point)
                 - Sequence[float]: A (3,) vector to become the new origin (keeping rotation)
+             return_transform: If True, returns the 4x4 matrix 'T_old2new' that maps
+                              points from the old coordinate system to the new one.
         """
 
-        # Case: Scene center (look-at point)
+        # Case A: Scene center (look-at point)
         if isinstance(target, str) and target == 'scene':
             pp = xp.stack([cam.c for cam in self._cameras])
             scene_center = self.intersect_rays(pp)
@@ -1295,16 +1302,30 @@ class CameraRig(Versioned, IOMixin):
             self.transform(M)
             self.metadata['origin'] = f"lookat:{scene_center.tolist()}"
 
-        # Case: Specific camera becomes origin
-        elif isinstance(target, (str, int)):
-            idx = self._resolve_idx(target)
+        # Case B: Specific camera (by object, name, or index)
+        elif isinstance(target, (str, int, CameraModel)):
 
-            M = self._cameras[idx].extrinsics.T_c2w
+            if isinstance(target, CameraModel):
+                cam_target = target
+
+                if cam_target in self:
+                    # If the camera is part of the rig already, use its name
+                    name_str = f"camera:{cam_target.name}"
+                else:
+                    # Otherwise use its position
+                    name_str = f"coords:{cam_target.center.tolist()}"
+            else:
+                idx = self._resolve_idx(target)
+                cam_target = self._cameras[idx]
+                name_str = f"camera:{cam_target.name}"
+
+            # The transform to apply to the rig is the camera's current T_c2w
+            M = cam_target.extrinsics.T_c2w
 
             self.transform(M)
-            self.metadata['origin'] = f"camera:{self._cameras[idx].name}"
+            self.metadata['origin'] = name_str
 
-        # Case: Custom coordinate
+        # Case C: Custom coordinate
         elif len(target) == 3:
             vec = xp.asarray(target, dtype=xp_float)
             M = xp.eye(4, dtype=xp_float)
@@ -1315,6 +1336,8 @@ class CameraRig(Versioned, IOMixin):
 
         else:
             raise ValueError(f"Unknown target type for set_origin: {target}")
+
+        return invert_transform(M) if return_transform else None
 
     @synchronized
     def to_dict(self) -> dict:

@@ -162,6 +162,48 @@ class MultiviewCalibrationTool:
         return (f"<{self.__class__.__name__} ({refined}, rig_size={rig_size}, "
                 f"samples={samples}/{self._samples_stack.maxlen})>")
 
+    def update_origin(self, new_origin_cam: Union[str, int]):
+        """
+        Updates the origin camera index and all related data.
+        """
+
+        new_origin_name = self.rig.get_name(new_origin_cam)
+        new_orig_idx = self.rig.get_index(new_origin_cam) if isinstance(new_origin_cam, str) else new_origin_cam
+
+        if new_orig_idx == self._origin_cam_idx:
+            return
+
+        # Call rig set_origin and get the transform matrix used (new world -> old world)
+        T_old2new = self.rig.set_origin(new_origin_cam, return_transform=True)
+
+        # Update the Rig
+        self.rig.set_origin(new_orig_idx)
+        self._origin_cam_idx = new_orig_idx
+
+        # Update current pose
+        if self._current_object_pose is not None:
+            self._current_object_pose = T_old2new @ self._current_object_pose
+
+        # Update the history stack
+        new_stack = deque(maxlen=self._object_poses_stack.maxlen)
+        for pose in self._object_poses_stack:
+            new_stack.append(T_old2new @ pose)
+        self._object_poses_stack = new_stack
+
+        # Update refined poses if they exist
+        if self._refined_object_poses is not None:
+            self._refined_object_poses = T_old2new @ self._refined_object_poses
+
+            # Recompute VoT with new world coordinates
+            if self._final_points2d is not None:
+                # Use previous threshold from metadata if available, else default
+                thresh = self.rig.metadata.get('volume_err_thresh', 1.5)
+                self._compute_vot(threshold=thresh)
+        else:
+            self._volume_of_trust = None
+
+        logger.info(f"[MultiviewTool] Origin updated to {new_origin_name}. Transformed {len(new_stack)} poses.")
+
     def register_detection(
             self,
             cam_idx: int,
@@ -798,7 +840,7 @@ class MultiviewCalibrationTool:
 
     @property
     def buffered_count(self) -> int:
-        """Total number of frames currently buffered waiting for synchronization."""
+        """Total number of frames currently buffered waiting for synchronisation."""
         return sum(len(buf) for buf in self._detection_buffer)
 
     @property
