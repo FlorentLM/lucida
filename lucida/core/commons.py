@@ -12,12 +12,7 @@ ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 
 CoordinateSystem = Literal['opencv', 'colmap', 'opengl', 'blender', 'nerf']
 
 
-class SensorConverter:
-    # TODO: Unused for now but could be useful
-
-    def __init__(self):
-
-        self.sensors: Dict[str, Tuple[float, float]] = {
+sensors: Dict[str, Tuple[float, float]] = {
             '1/10"': (1.28, 0.96),
             '1/8"': (1.60, 1.20),
             '1/4"': (3.20, 2.40),
@@ -65,6 +60,13 @@ class SensorConverter:
             '645 medium-format': (42.00, 56.00),
             'IMAX': (70.41, 52.63),
         }
+
+class SensorConverter:
+    # TODO: Unused for now but could be useful
+
+    def __init__(self):
+
+        self.sensors = sensors
 
         # Pre-calculate diagonals for reverse lookup efficiency
         # Format: {diagonal_mm: 'name'}

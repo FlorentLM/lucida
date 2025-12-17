@@ -1,5 +1,4 @@
 import warnings
-from pathlib import Path
 import threading
 import time
 import tempfile
