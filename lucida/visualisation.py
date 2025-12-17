@@ -8,7 +8,7 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
 from lucida import CameraRig, CameraModel
 from lucida.calibration.covariance import covariance_to_correlation
-from lucida.core.commons import coordinate_systems, dist_coeffs_names
+from lucida.core.commons import coordinate_systems, dist_coeffs_names, CoordinateSystem
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
@@ -513,6 +513,7 @@ def visualise_calibration_scene(
         object_pose: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
         title: Optional[str] = None,
+        orientation: Optional['CoordinateSystem'] = 'matplotlib',
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -534,7 +535,7 @@ def visualise_calibration_scene(
 
     ax = _init_plot(ax)
 
-    T_view = xp.asarray(coordinate_systems['matplotlib'])
+    T_view = xp.asarray(coordinate_systems[orientation]) if orientation is not None else xp.eye(4)
 
     # Draw elements
 

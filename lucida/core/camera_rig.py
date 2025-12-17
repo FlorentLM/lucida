@@ -6,6 +6,9 @@ from collections import Counter
 from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.core.camera_model import CameraModel
+from lucida.core.extrinsics import Extrinsics
+from lucida.core.intrinsics import Intrinsics
+from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
                              project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
                              triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid)
@@ -918,7 +921,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return_residuals=include_residuals,
             points3d=points3d,
             camera_centers=cam_centres,
-            view_axis=0, # Cameras are axis 0
+            view_axis=0,  # Cameras are axis 0
         )
 
     @synchronized
@@ -1104,7 +1107,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             proj = self.project(all_candidates)  # (C, N, 2)
             visibility_counts = xp.sum(xp.isfinite(proj[..., 0]).astype(xp.float32), axis=0)
 
-            required_counts = max(len(self) * frustum_overlap_threshold, 2.0) # ensure at least 2 cameras if threshold yields 0 or 1
+            # Ensure at least 2 cameras if threshold yields 0 or 1
+            required_counts = max(len(self) * frustum_overlap_threshold, 2.0)
             survivors = all_candidates[visibility_counts >= required_counts]
 
             if survivors.shape[0] == 0:
@@ -1164,6 +1168,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             'z': (float(g_min[2]), float(g_max[2]))
         }
 
+    # ──────────────── Coord changes ────────────────
+
     @synchronized
     def align_rig(
             self,
@@ -1191,8 +1197,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """
 
         # Reconstruct scene in both coordinate systems
-        P_ref = self.triangulate(points2d, weights=weights) # 'self' world coordinates
-        P_other = other_rig.triangulate(points2d_other, weights=weights_other) # 'other' world coordinates
+        P_ref = self.triangulate(points2d, weights=weights)  # 'self' world coordinates
+        P_other = other_rig.triangulate(points2d_other, weights=weights_other)  # 'other' world coordinates
 
         # We need points that successfully triangulated in *both* rigs
         valid_both = xp.all(xp.isfinite(P_ref), axis=-1) & xp.all(xp.isfinite(P_other), axis=-1)
@@ -1209,8 +1215,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         aligned_rig = other_rig.copy()
         aligned_rig.transform(invert_transform(M))  # Transform rig via inverse of coordinate transform
         return aligned_rig
-
-    # ──────────────── Coord changes ────────────────
 
     @mutates
     def transform(self, matrix: ArrayLike) -> None:
@@ -1287,7 +1291,100 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             raise ValueError(f"Unknown target type: {target}")
 
         return invert_transform(M) if return_transform else None
-    
+
+    @synchronized
+    def to_coordinate_system(self, target: CoordinateSystem) -> 'CameraRig':
+        """
+        Returns a new CameraRig with all cameras converted to the target coordinate system.
+
+        Args:
+            target: The target coordinate system (e.g., 'opencv', 'opengl', 'nerf')
+
+        Returns:
+            A new CameraRig instance in the target coordinate system
+        """
+
+        T_stack_new = self._matrix_to_system(self.T, target)
+
+        new_cameras = []
+
+        axis_desc = systems_axes_desc.get(target.lower(), 'unknown')
+
+        for i, cam in enumerate(self._cameras):
+
+            cam_meta = cam.metadata.copy()
+            cam_meta['coordinate_system'] = target
+            cam_meta['axes'] = axis_desc
+
+            new_cam = CameraModel(
+                intrinsics=cam.intrinsics.copy(),
+                extrinsics=Extrinsics(T=T_stack_new[i]),
+                name=cam.name,
+                metadata=cam_meta
+            )
+            new_cameras.append(new_cam)
+
+        rig_meta = self.metadata.copy()
+        rig_meta['coordinate_system'] = target
+        rig_meta['axes'] = axis_desc
+
+        return CameraRig(cameras=new_cameras, metadata=rig_meta)
+
+    @classmethod
+    def from_coordinate_system(
+            cls,
+            T: ArrayLike,
+            intrinsics: Union[Intrinsics, Sequence[Intrinsics]],
+            source: CoordinateSystem,
+            convention: ExtrinsicsConvention = 'w2c',
+            names: Optional[Sequence[str]] = None
+    ) -> 'CameraRig':
+        """
+        Creates a CameraRig from a stack of matrices in a specific coordinate system.
+
+        Args:
+            T: A (N, 4, 4) stack of matrices in the 'source' coordinate system
+            intrinsics: Either a single Intrinsics object shared by all cameras,
+                        or a sequence of Intrinsics objects of length N
+            source: The coordinate system of the input matrices (e.g., 'nerf', 'blender')
+            convention: Whether input T is 'w2c' (default) or 'c2w'
+            names: Optional list of names for the cameras
+
+         Returns:
+            A new CameraRig instance
+        """
+
+        T_internal_stack = cls._matrix_from_system(T, source, convention)
+        C = T_internal_stack.shape[0]
+
+        # Intrinsics
+        if isinstance(intrinsics, Sequence) and not isinstance(intrinsics, Intrinsics):
+            if len(intrinsics) != C:
+                raise ValueError(
+                    f"Length of intrinsics list ({len(intrinsics)}) must match number of transforms ({C}).")
+            intrin_list = list(intrinsics)
+        else:
+            # Single object shared (copy it for safety so they can diverge later if needed)
+            intrin_list = [intrinsics.copy() for _ in range(C)]
+
+        # Handle Names
+        if names is None:
+            names = [f"camera_{i}" for i in range(C)]
+        elif len(names) != C:
+            raise ValueError(f"Length of names list ({len(names)}) must match number of transforms ({C}).")
+
+        # Create Models
+        cameras = []
+        for i in range(C):
+            cam = CameraModel(
+                intrinsics=intrin_list[i],
+                extrinsics=Extrinsics(T=T_internal_stack[i]),
+                name=names[i]
+            )
+            cameras.append(cam)
+
+        return cls(cameras=cameras)
+
     # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized

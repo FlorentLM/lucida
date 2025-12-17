@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.core.commons import CoordinateSystem, DistortionModel
+from lucida.core.commons import CoordinateSystem, DistortionModel, ExtrinsicsConvention, systems_axes_desc
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
@@ -401,12 +401,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._intrinsics.distortion_model = value
         self._check_updates()
 
-    # ──────────────── Coord changes ────────────────
-
-    @synchronized
-    def transform(self, matrix: ArrayLike) -> None:
-        """Applies a rigid transformation to the camera in-place."""
-        self.extrinsics.transform(matrix)
+    # ──────────────── Intrinsics changes ────────────────
 
     @synchronized
     def rescale(self, scale_factor: float) -> 'CameraModel':
@@ -428,13 +423,68 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             metadata=self.metadata.copy()
         )
 
+    # ──────────────── Coord changes ────────────────
+
     @synchronized
-    def to_coordinate_system(self, convention: 'CoordinateSystem' = 'opencv') -> xp.ndarray:
+    def transform(self, matrix: ArrayLike) -> None:
+        """Applies a rigid transformation to the camera in-place."""
+        self.extrinsics.transform(matrix)
+
+    @synchronized
+    def to_coordinate_system(self, target: CoordinateSystem) -> 'CameraModel':
         """
-        Returns the 4x4 world-to-camera transformation matrix converted to the
-        'target' coordinate system (e.g. 'blender', 'matplotlib').
+        Returns a new CameraModel converted to the target coordinate system.
+        Useful for exporting cameras to external software (NeRF, Blender, Colmap, etc.).
+        The metadata is updated with the target system name and axis description.
+
+        Args:
+            target: The target coordinate system (e.g., 'opencv', 'opengl', 'nerf')
+
+        Returns:
+            A new CameraModel instance in the target coordinate system
         """
-        return self.extrinsics.to_coordinate_system(convention)
+        T_new = self._matrix_to_system(self.T, target)
+
+        meta = self.metadata.copy()
+        meta['coordinate_system'] = target
+        meta['axes'] = systems_axes_desc.get(target.lower(), 'unknown')
+
+        return CameraModel(
+            intrinsics=self.intrinsics.copy(),
+            extrinsics=Extrinsics(T=T_new),  # internal T is now the target basis T
+            name=self.name,
+            metadata=meta
+        )
+
+    @classmethod
+    def from_coordinate_system(
+            cls,
+            T: ArrayLike,
+            intrinsics: Intrinsics,
+            source: CoordinateSystem,
+            convention: ExtrinsicsConvention = 'w2c',
+            name: str = 'unnamed'
+    ) -> 'CameraModel':
+        """
+        Creates a CameraModel from a matrix defined in a specific coordinate system.
+
+        Args:
+            T: A 4x4 transformation matrix in the 'source' coordinate system
+            intrinsics: The camera intrinsics object
+            source: The coordinate system of the input matrix (e.g., 'nerf', 'blender')
+            convention: The convention of the input matrix. Either 'w2c' (world-to-camera)
+                        or 'c2w' (camera-to-world). Defaults to 'w2c'.
+            name: Optional name for the camera, defaults to 'unnamed'
+
+        Returns:
+            A new CameraModel instance
+        """
+        T_internal = cls._matrix_from_system(T, source, convention)
+        return cls(
+            intrinsics=intrinsics,
+            extrinsics=Extrinsics(T=T_internal),
+            name=name
+        )
 
     # ──────────────── Methods ────────────────
 

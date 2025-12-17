@@ -9,7 +9,10 @@ DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism',
 
 ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
 
-CoordinateSystem = Literal['matplotlib', 'opencv', 'colmap', 'opengl', 'blender', 'nerf']
+CoordinateSystem = Literal['lucida', 'opencv', 'colmap', 'opengl', 'blender', 'godot', 'maya',
+'mitsuba', 'nerf', 'pytorch3d', '3dsmax', 'autocad', 'sketchup', 'cryengine', 'matplotlib',
+'unity', 'lightwave', 'cinema4d', 'directx', 'unreal']
+
 
 
 def dist_coeffs_names(model: 'DistortionModel'):
@@ -186,23 +189,124 @@ class SensorConverter:
         return best_name
 
 
-# Matrices that convert *from* lucida (= OpenCV standard) *to* CoordinateSystems target
+# ──────────────────────────────── Coordinates transformations ────────────────────────────────
 
+
+# Matrices that convert from lucida to CoordinateSystems target
 coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
 
-    # OpenCV / Colmap: X-Right, Y-Down, Z-Forward
-  **dict.fromkeys(['opencv', 'colmap'],
-                  xp.eye(4, dtype=xp_float)
-                  ),
+    # Group 1: Computer vision standard
+    # Target: X-Right, Y-Down, Z-Forward
+    **dict.fromkeys(['lucida', 'opencv', 'colmap'],
+                    xp.array([
+                        [1, 0, 0, 0],   # identity matrix, no change
+                        [0, 1, 0, 0],
+                        [0, 0, 1, 0],
+                        [0, 0, 0, 1]
+                    ], dtype=xp_float)),
 
-    # Matplotlib, OpenGL / Blender / NeRF: X-Right, Y-Up, Z-Back
-    # (= rotation of 180 deg around X-axis = this effectively flips Y and Z axes)
-  **dict.fromkeys(['matplotlib', 'opengl', 'blender', 'nerf'],
-                  xp.array([
-                      [1, 0, 0, 0],
-                      [0, -1, 0, 0],
-                      [0, 0, -1, 0],
-                      [0, 0, 0, 1]
-                  ], dtype=xp_float)
-                  )
+    # Group 2: Computer graphics standard
+    # Target: X-Right, Y-Up, Z-Back
+    # Transformation: Rotate 180 deg around X-axis
+    **dict.fromkeys(['opengl', 'blender', 'godot', 'maya', 'mitsuba', 'nerf'],
+                    xp.array([
+                        [1,  0,  0,  0],
+                        [0, -1,  0,  0],
+                        [0,  0, -1,  0],
+                        [0,  0,  0,  1]
+                    ], dtype=xp_float)),
+
+    # Group 3: PyTorch3D
+    # Target: X-Left, Y-Up, Z-Forward
+    # Transformation: Rotate 180 deg around Z-axis (relative to OpenGL), 
+    # or reflect X and Y relative to Lucida
+    'pytorch3d': xp.array([
+        [-1,  0,  0,  0],
+        [ 0, -1,  0,  0],
+        [ 0,  0,  1,  0],
+        [ 0,  0,  0,  1]
+    ], dtype=xp_float),
+
+    # Group 4: Engineering / CAD / Plotting
+    # Target: X-Right, Y-Forward, Z-Up
+    # Transformation: Rotate -90 deg around X-axis
+    **dict.fromkeys(['3dsmax', 'autocad', 'sketchup', 'cryengine', 'matplotlib'],
+                    xp.array([
+                        [1,  0,  0,  0],
+                        [0,  0,  1,  0],
+                        [0, -1,  0,  0],
+                        [0,  0,  0,  1]
+                    ], dtype=xp_float)),
+
+    # Group 5: Left-Handed Y-Up
+    # Target: X-Right, Y-Up, Z-Forward
+    # Transformation: Flip Y-axis
+    # Note: Determinant is -1 (Reflection)
+    **dict.fromkeys(['unity', 'lightwave', 'cinema4d', 'directx'],
+                    xp.array([
+                        [1,  0,  0,  0],
+                        [0, -1,  0,  0],
+                        [0,  0,  1,  0],
+                        [0,  0,  0,  1]
+                    ], dtype=xp_float)
+                    ),
+
+    # Group 6: Left-handed Z-Up
+    # Target: X-Forward, Y-Right, Z-Up
+    # Transformation:
+    #   Source X (Right)   -> Target Y (Right)
+    #   Source Y (Down)    -> Target -Z (Down)
+    #   Source Z (Forward) -> Target X (Forward)
+    'unreal': xp.array([
+        [0,  0,  1,  0],
+        [1,  0,  0,  0],
+        [0, -1,  0,  0],
+        [0,  0,  0,  1]
+    ], dtype=xp_float),
+}
+
+# Mapping for metadata descriptions
+systems_axes_desc: Dict['CoordinateSystem', str] = {
+
+    # ─── Left handed ───
+
+    # +Y up, +X right, +Z look dir
+    'unity': 'X-Right, Y-Up, Z-Forward',
+    'lightwave': 'X-Right, Y-Up, Z-Forward',
+    'cinema4d': 'X-Right, Y-Up, Z-Forward',
+    'directx': 'X-Right, Y-Up, Z-Forward',
+
+    # +Z up, +Y right, +X look dir
+    'unreal': 'X-Forward, Y-Right, Z-Up',
+
+    # ─── Right handed ───
+
+    # +Y up, +X right, -Z look dir
+    # The standard "Computer graphics" convention
+    'opengl': 'X-Right, Y-Up, Z-Back',
+    'blender': 'X-Right, Y-Up, Z-Back', # Only for cameras/matrices!! Blender is otherwise X-Right, Y-Forward, Z-Up
+    'godot': 'X-Right, Y-Up, Z-Back',   # Vector3.FORWARD is (0, 0, -1)
+    'maya': 'X-Right, Y-Up, Z-Back',
+    'mitsuba': 'X-Right, Y-Up, Z-Back', # Mitsuba 2/3
+    'nerf': 'X-Right, Y-Up, Z-Back',
+
+    # +Y up, -X right, +Z look dir
+    # "Computer graphics" convention *but rotated 180 deg around Y*
+    # so X points left relative to the screen/viewer
+    'pytorch3d': 'X-Left, Y-Up, Z-Forward',
+
+    # +Z up, +X right, +Y look dir
+    # The standard "Engineering/CAD" convention
+    '3dsmax': 'X-Right, Y-Forward, Z-Up',
+    'autocad': 'X-Right, Y-Forward, Z-Up',
+    'sketchup': 'X-Right, Y-Forward, Z-Up',
+    'cryengine': 'X-Right, Y-Forward, Z-Up',
+    'matplotlib': 'X-Right, Y-Forward, Z-Up',
+
+    # -Y up, +X right, +Z look dir
+    # The standard "Computer vision" convention
+    'lucida': 'X-Right, Y-Down, Z-Forward',
+    'opencv': 'X-Right, Y-Down, Z-Forward',
+    'colmap': 'X-Right, Y-Down, Z-Forward',
+
 }

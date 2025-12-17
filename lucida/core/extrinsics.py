@@ -2,7 +2,7 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Union, cast, Tuple
 import numpy as np
 
-from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, coordinate_systems
+from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, coordinate_systems, systems_axes_desc
 from lucida.core.mixins import ExtrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.geometry import rotation_matrix, rotation_vector, invert_transform
@@ -334,36 +334,51 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         self.T = self.T @ M
 
+    @synchronized
+    def to_coordinate_system(self, target: CoordinateSystem) -> 'Extrinsics':
+        """
+        Returns a new Extrinsics object converted to the target coordinate system.
+
+        The resulting object contains the transformation matrix expressed in the
+        target basis. It injects the coordinate system name and axis description into the metadata.
+
+        Args:
+            target: The target coordinate system (e.g., 'opencv', 'opengl', 'nerf')
+
+        Returns:
+            A new Extrinsics instance in the target coordinate system
+        """
+        T_new = self._matrix_to_system(self._T, target)
+
+        meta = self.metadata.copy()
+        meta['coordinate_system'] = target
+        meta['axes'] = systems_axes_desc.get(target.lower(), 'unknown')
+
+        return Extrinsics(T=T_new, convention='w2c', metadata=meta)
+
     @classmethod
     def from_coordinate_system(
             cls,
             T: ArrayLike,
             source: CoordinateSystem,
             convention: ExtrinsicsConvention = 'w2c'
-        ) -> 'Extrinsics':
+    ) -> 'Extrinsics':
         """
-        Creates an Extrinsics object from a matrix in a specific coordinate system.
+        Creates an Extrinsics object from a matrix defined in a specific coordinate system.
+
+        Automatically converts the input matrix into the standard internal representation
+        (OpenCV-style world-to-camera).
 
         Args:
-            T: A world-to-camera matrix (unless convention='c2w') in the 'source' coordinate system
-            source: The coordinate system of the input matrix (e.g., 'nerf')
-            convention: Whether input T is 'w2c' (default) or 'c2w'
+            T: A 4x4 transformation matrix (or array-like)
+            source: The coordinate system of the input matrix (e.g., 'nerf', 'blender')
+            convention: The convention of the input matrix. Either 'w2c' (world-to-camera)
+                        or 'c2w' (camera-to-world). Defaults to 'w2c'.
+
+        Returns:
+            A new Extrinsics instance (normalised to internal coordinate system)
         """
-
-        T_conversion = coordinate_systems.get(cast(CoordinateSystem, source.lower()))
-        if T_conversion is None:
-            raise ValueError(f"Unknown coordinate system: {source}")
-
-        T_arr = xp.asarray(T, dtype=xp_float)
-
-        if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
-            T_w2c_source = invert_transform(T_arr)
-        else:
-            T_w2c_source = T_arr
-
-        # Apply the conversion matrix on the left
-        T_internal = T_conversion @ T_w2c_source
-
+        T_internal = cls._matrix_from_system(T, source, convention)
         return cls(T=T_internal, convention='w2c')
 
     # ──────────────── (De)serialisation and copy ────────────────

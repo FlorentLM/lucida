@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Tuple, Union, cast, TypeVar, Dict, Any, Type
 import numpy as np
 import rtoml
-from lucida.geometry.backend import xp, ArrayLike
+from lucida.geometry.backend import xp, ArrayLike, xp_float
 from lucida.geometry import invert_transform, rotation_vector, transform_points
-from lucida.core.commons import CoordinateSystem, coordinate_systems
+from lucida.core.commons import CoordinateSystem, coordinate_systems, ExtrinsicsConvention
 
 
 class Versioned:
@@ -546,22 +546,71 @@ class ExtrinsicsAccessorMixin(ABC):
     def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
         return transform_points(xp.asarray(points3d), self.T_c2w)
 
-    def to_coordinate_system(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
+    # ──────────────── Static logic for coord systems ────────────────
+
+    @staticmethod
+    def _matrix_to_system(
+            T: ArrayLike,
+            target: CoordinateSystem
+    ) -> xp.ndarray:
         """
-        Returns the 4x4 world-to-camera transformation matrix (or stack of) converted to the 'target' coordinate system.
+        Helper: Computes the matrix in the 'target' coordinate system from a T matrix in the internal coordinate system.
 
         Args:
-            target: 'matplotlib', 'opencv', 'colmap', 'opengl', 'blender', 'nerf'
-        """
+            T: The internal coordinate 4x4 or (N, 4, 4) world-to-camera matrix
+            target: The target coordinate system
 
+        Returns:
+            (4 x 4) or (N x 4 x 4) world-to-camera convention in the target basis
+        """
         T_conversion = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
         if T_conversion is None:
             raise ValueError(f"Unknown coordinate system: {target}")
 
-        if self.T.ndim == 3:
-            return T_conversion[None, ...] @ self.T
+        T_arr = xp.asarray(T, dtype=xp_float)
 
-        return T_conversion @ self.T
+        # T_target = T_conversion @ T_internal
+        if T_arr.ndim == 3:
+            return T_conversion[None, ...] @ T_arr
+
+        return T_conversion @ T_arr
+
+    @staticmethod
+    def _matrix_from_system(
+            T: ArrayLike,
+            source: CoordinateSystem,
+            convention: ExtrinsicsConvention = 'w2c'
+    ) -> xp.ndarray:
+        """
+        Helper: Converts a foreign matrix (or stack) into the internal (world-to-camera) matrix.
+
+        Args:
+            T: The input 4x4 or (N, 4, 4) matrix
+            source: The source coordinate system
+            convention: 'w2c' (world-to-camera) or 'c2w' (camera-to-world).
+
+        Returns:
+            (4 x 4) or (N x 4 x 4) array
+        """
+        T_conversion = coordinate_systems.get(cast(CoordinateSystem, source.lower()))
+        if T_conversion is None:
+            raise ValueError(f"Unknown coordinate system: {source}")
+
+        T_arr = xp.asarray(T, dtype=xp_float)
+
+        # If input is c2w, invert first to get w2c in the source system
+        if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
+            T_w2c_source = invert_transform(T_arr)
+        else:
+            T_w2c_source = T_arr
+
+        # T_internal = T_conversion @ T_source
+        if T_w2c_source.ndim == 3:
+            T_internal = T_conversion[None, ...] @ T_w2c_source
+        else:
+            T_internal = T_conversion @ T_w2c_source
+
+        return T_internal
 
     # ──────────────── Aliases ────────────────
     t = tvec
