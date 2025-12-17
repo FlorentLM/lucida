@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from scipy import stats
 from lucida.geometry.backend import xp
-from lucida.core.model import CameraModel
+from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, CoverageMonitor, Detection

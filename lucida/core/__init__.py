@@ -1,5 +1,5 @@
 from .commons import DistortionModel
 from .intrinsics import Intrinsics
 from .extrinsics import Extrinsics
-from .model import CameraModel
-from .rig import CameraRig
+from .camera_model import CameraModel
+from .camera_rig import CameraRig

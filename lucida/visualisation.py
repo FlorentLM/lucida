@@ -135,7 +135,6 @@ def draw_cameras(
         rig: CameraRig,
         depth: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
-        cameras_names: Optional[Sequence[str]] = None,
         colors: Optional[Sequence[str]] = None,
         title: Optional[str] = None,
         view_transform: Optional[ArrayLike] = None,
@@ -160,8 +159,6 @@ def draw_cameras(
 
     if colors is None:
         colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
-    if cameras_names is None:
-        cameras_names = [cam.name for cam in rig]
 
     for i, cam in enumerate(rig):
         col = colors[i]
@@ -177,7 +174,7 @@ def draw_cameras(
         center_viz = np.asarray(center_viz)
 
         ax.scatter(*center_viz, color=col, s=20)
-        ax.text(*center_viz, s=f" {cameras_names[i]}", color=col, fontsize=8)
+        ax.text(*center_viz, s=f" {rig.names[i]}", color=col, fontsize=8)
 
         # Frustum face
         face = Poly3DCollection([frustum_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
@@ -550,12 +547,11 @@ def visualise_calibration_scene(
 
     # Overlay stats
     if point_errors is not None:
-        camera_names = [c.name for c in rig]
         stats_text = "Per-camera errors (px):\n"
 
         point_errors = np.asarray(point_errors)
 
-        for i, cam_name in enumerate(camera_names):
+        for i, cam_name in enumerate(rig.names):
             errors = point_errors[i]
             valid = np.isfinite(errors)
             if valid.any():

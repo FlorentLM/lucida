@@ -5,7 +5,7 @@ from collections import Counter
 
 from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.core.model import CameraModel
+from lucida.core.camera_model import CameraModel
 from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays,
                              transform_vectors, fundamental_matrix, project_to_cameras,
                              project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_metrics,
@@ -109,10 +109,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__} (cameras={len(self)})>"
 
+    @synchronized
     def __len__(self) -> int:
-        # Reading len of a tuple is atomic, but for consistency:
-        with self._lock:
-            return len(self._cameras)
+        return len(self._cameras)
 
     @synchronized
     def __matmul__(self, matrix: ArrayLike) -> 'CameraRig':
@@ -131,7 +130,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @synchronized
     def __getitem__(self, key: Union[int, str]) -> 'CameraModel':
         """Access to the underlying CameraModel object."""
-
         if isinstance(key, str):
             idx = self.get_index(key)
             return self._cameras[idx]
@@ -641,8 +639,21 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
         )
 
+    # ──────────────── Rig exclusive properties ────────────────
+
+    @property
+    @synchronized
+    def cameras(self) -> Tuple[str, ...]:
+        return tuple(c.name for c in self)
+
+    @property
+    @synchronized
+    def names(self) -> Tuple['CameraModel', ...]:
+        return tuple(self._cameras)
+
     # Just a smol alias for convenience
     @property
+    @synchronized
     def centers(self):
         return self.center
 

@@ -3,14 +3,15 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-from lucida.core.rig import CameraRig
+from lucida.core.camera_rig import CameraRig
 from lucida.visualisation import visualise_calibration_scene, plot_spatial_metric, plot_metric_correlations
 
 ##
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
-METHOD = 'worst_frame'
+# METHOD = 'worst_frame'
+METHOD = ''
 
 ##
 

@@ -6,7 +6,7 @@ import gc
 import numpy as np
 
 from lucida.geometry.backend import xp
-from lucida.core.rig import CameraRig
+from lucida.core.camera_rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
