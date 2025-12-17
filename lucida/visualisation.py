@@ -783,14 +783,15 @@ def plot_parameter_correlations(
     if has_intr:
         cov_I = np.asarray(camera.intrinsics.covariance)
         corr_I = covariance_to_correlation(cov_I)
-        labels_I = ['fx', 'fy', 'cx', 'cy'] + dist_coeffs_names(camera.distortion_model)
+        coeffs_names = dist_coeffs_names(camera.distortion_model)
+        labels_I = ['fx', 'fy', 'cx', 'cy'] + coeffs_names
 
         # Truncate labels if matrix size doesn't match expected model (e.g. partial calibration)
         if len(labels_I) != corr_I.shape[0]:
             labels_I = labels_I[:corr_I.shape[0]]
 
         im1 = axes[0].imshow(corr_I, cmap=cmap, vmin=-1, vmax=1)
-        axes[0].set_title(f"Intrinsics Correlation\n({camera.distortion_model})")
+        axes[0].set_title(f"Intrinsics Correlation\n{camera.distortion_model.title()} model ({', '.join(coeffs_names)})")
 
         # Ticks
         axes[0].set_xticks(range(len(labels_I)))
@@ -808,17 +809,17 @@ def plot_parameter_correlations(
 
         plt.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
     else:
-        axes[0].text(0.5, 0.5, "No Intrinsics Covariance", ha='center')
+        axes[0].text(0.5, 0.5, "No Intrinsics covariance", ha='center')
         axes[0].axis('off')
 
     # Extrinsics
     if has_extr:
         cov_E = np.asarray(camera.extrinsics.covariance)
         corr_E = covariance_to_correlation(cov_E)
-        labels_E = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz']
+        labels_E = ['rx', 'ry', 'rz', 'tx', r'$\tau$y', r'$\tau$z']
 
         im2 = axes[1].imshow(corr_E, cmap=cmap, vmin=-1, vmax=1)
-        axes[1].set_title("Extrinsics Correlation\n(Lie Algebra se3)")
+        axes[1].set_title("Extrinsics Correlation\nLie Algebra SE(3)")
 
         axes[1].set_xticks(range(6))
         axes[1].set_yticks(range(6))
@@ -837,5 +838,6 @@ def plot_parameter_correlations(
         axes[1].text(0.5, 0.5, "No Extrinsics Covariance", ha='center')
         axes[1].axis('off')
 
+    plt.suptitle(f"Correlation matrices: Camera {camera.name}")
     plt.tight_layout()
     plt.show()

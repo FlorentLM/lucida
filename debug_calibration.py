@@ -4,7 +4,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from lucida.core.camera_rig import CameraRig
-from lucida.visualisation import visualise_calibration_scene, plot_spatial_metric, plot_metric_correlations
+from lucida.visualisation import (visualise_calibration_scene, plot_spatial_metric,
+                                  plot_metric_correlations, plot_parameter_correlations)
+
 
 ##
 
@@ -153,7 +155,5 @@ if __name__ == "__main__":
         vmax=5.0  # clip extreme outliers for better contrast
     )
 
-from lucida.visualisation import plot_parameter_correlations
-
-# Pass a single camera model (since intrinsics are usually per-camera)
-plot_parameter_correlations(rig[0])
+    for cam in rig:
+        plot_parameter_correlations(cam)
