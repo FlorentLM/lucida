@@ -547,6 +547,12 @@ class ExtrinsicsAccessorMixin(ABC):
         return transform_points(xp.asarray(points3d), self.T_c2w)
 
     def to_format(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
+        """
+        Returns the 4x4 world-to-camera transformation matrix converted to the 'target' coordinate system.
+
+        Args:
+            target: 'opencv', 'colmap', 'opengl', 'blender', 'nerf', 'matplotlib'
+        """
         mat = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
         if mat is None:
             raise ValueError(f"Unknown coordinate system: {target}")

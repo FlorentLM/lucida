@@ -352,14 +352,12 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @classmethod
     def from_format(cls, T: ArrayLike, source: CoordinateSystem, convention: ExtrinsicsConvention = 'w2c') -> 'Extrinsics':
         """
-        Creates an Extrinsics object from a matrix in a specific format
-        (e.g. loaded from a NeRF transforms.json)
+        Creates an Extrinsics object from a matrix in a specific coordinate system.
 
         Args:
-            T: A world-to-camera matrix with 'source' coordinate system
-            source: The coordinate system of the passed Transform matrix ('opencv', 'colmap', 'opengl', 'blender', 'nerf')
+            T: A world-to-camera matrix (unless convention='c2w') in the 'source' coordinate system
+            source: The coordinate system of the input matrix (e.g., 'nerf')
             convention: Whether input T is 'w2c' (default) or 'c2w'
-                        Note: NeRF/Blender transforms are usually 'c2w'
         """
         T_arr = xp.asarray(T, dtype=xp_float)
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):

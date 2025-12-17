@@ -432,7 +432,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     def to_format(self, convention: 'CoordinateSystem' = 'opencv') -> xp.ndarray:
         """
         Returns the 4x4 world-to-camera transformation matrix converted to the
-        'target' coordinate system.
+        'target' coordinate system (e.g. 'blender', 'matplotlib').
         """
         return self.extrinsics.to_format(convention)
 

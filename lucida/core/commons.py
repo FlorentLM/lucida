@@ -175,9 +175,9 @@ coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
                   xp.eye(4, dtype=xp_float)
                   ),
 
-    # OpenGL / Blender / NeRF: X-Right, Y-Up, Z-Back
-    # (= rotation of 180 deg around X-axis)
-  **dict.fromkeys(['opengl', 'blender', 'nerf'],
+    # Matplotlib, OpenGL / Blender / NeRF: X-Right, Y-Up, Z-Back
+    # (= rotation of 180 deg around X-axis = this effectively flips Y and Z axes)
+  **dict.fromkeys(['matplotlib', 'opengl', 'blender', 'nerf'],
                   xp.array([
                       [1, 0, 0, 0],
                       [0, -1, 0, 0],
