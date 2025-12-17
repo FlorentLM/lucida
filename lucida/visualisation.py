@@ -541,6 +541,7 @@ def visualise_calibration_scene(
 # ──────────────── Metrics and stats ────────────────
 
 
+
 def plot_spatial_metric(
         points3d: ArrayLike,
         metric_values: ArrayLike,
@@ -605,3 +606,66 @@ def plot_metric_correlations(
     - std dev vs. error (is high error consistently high or just noisy?)
     """
 
+    mre = np.asarray(xp.asarray(metrics_dict.get('mre_per_point', [])))
+    para = np.asarray(xp.asarray(metrics_dict.get('parallax_score', [])))
+    track = np.asarray(xp.asarray(metrics_dict.get('observation_count', [])))
+    std = np.asarray(xp.asarray(metrics_dict.get('std_per_point', [])))
+
+    if len(mre) == 0:
+        print("No per-point metrics found to plot.")
+        return
+
+    mask = np.isfinite(mre)
+    if len(para) > 0: mask &= np.isfinite(para)
+    if len(track) > 0: mask &= np.isfinite(track)
+    if len(std) > 0: mask &= np.isfinite(std)
+
+    mre = mre[mask]
+    if len(para) > 0: para = para[mask]
+    if len(track) > 0: track = track[mask]
+    if len(std) > 0: std = std[mask]
+
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+
+    # Error vs. Parallax
+    if len(para) > 0:
+        axes[0].scatter(para, mre, s=5, alpha=0.4, c='teal')
+        axes[0].set_xlabel('Parallax score (higher is better)')
+        axes[0].set_ylabel('Mean Reprojection Error (px)')
+        axes[0].set_title('Error vs. Parallax')
+        axes[0].set_ylim(0, np.percentile(mre, 98))
+        axes[0].grid(True, alpha=0.3)
+    else:
+        axes[0].text(0.5, 0.5, "No parallax data", ha='center')
+
+    # Error vs. Observation count
+    if len(track) > 0:
+        unique_tracks = np.unique(track)
+        if len(unique_tracks) < 20:
+            data_to_plot = [mre[track == t] for t in unique_tracks]
+            axes[1].boxplot(data_to_plot, positions=unique_tracks, widths=0.6, showfliers=False)
+            axes[1].set_xlabel('Observation count (cameras)')
+            axes[1].set_ylabel('Mean Reprojection Error (px)')
+            axes[1].set_title('Error vs. Observation count')
+        else:
+            axes[1].scatter(track, mre, s=5, alpha=0.4, c='purple')
+    else:
+        axes[1].text(0.5, 0.5, "No obs. count data", ha='center')
+
+    # std vs. error
+    if len(std) > 0:
+        axes[2].scatter(mre, std, s=5, alpha=0.4, c='orange')
+        axes[2].set_xlabel('Mean Reprojection Error (px)')
+        axes[2].set_ylabel('std dev of Error (px)')
+        axes[2].set_title('Consistency check')
+        lim = max(np.percentile(mre, 98), np.percentile(std, 98))
+        axes[2].plot([0, lim], [0, lim], 'k--', alpha=0.5, label='y=x')
+        axes[2].set_xlim(0, lim)
+        axes[2].set_ylim(0, lim)
+        axes[2].grid(True, alpha=0.3)
+        axes[2].legend()
+    else:
+        axes[2].text(0.5, 0.5, "No std data", ha='center')
+
+    plt.tight_layout()
+    plt.show()
