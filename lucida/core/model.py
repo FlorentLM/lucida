@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
-from lucida.geometry.backend import xp, ArrayLike, xp_float
-from lucida.core.commons import CoordinateSystem, Versioned, IOMixin, synchronized
+from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin
+from lucida.geometry.backend import xp, ArrayLike
+from lucida.core.commons import CoordinateSystem
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
@@ -11,7 +12,7 @@ from lucida.geometry import (project, unproject, undistort, pixels_to_rays, tran
 
 
 @dataclass
-class CameraModel(Versioned, IOMixin):
+class CameraModel(Versioned, IOMixin, CameraMixin):
     """
     Represents a fully defined camera.
     Provides convenience methods for projection, back-projection and many things related.
@@ -124,10 +125,15 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def P(self) -> xp.ndarray:
-        """The 3x4 Projection Matrix P = K @ [R|t]."""
-        self._check_updates()
-        return self._P
+    def is_valid(self) -> bool:
+        return self.intrinsics.is_valid and self.extrinsics.is_valid
+
+    @property
+    @synchronized
+    def is_set(self) -> bool:
+        return self.intrinsics.is_set and self.extrinsics.is_set
+
+    # ──────────────── Main properties ────────────────
 
     @property
     @synchronized
@@ -155,7 +161,21 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def f(self) -> xp.ndarray:
+    def T(self) -> xp.ndarray:
+        self._check_updates()
+        return self._extrinsics.T
+
+    @T.setter
+    @synchronized
+    def T(self, value: ArrayLike):
+        self._extrinsics.T = value
+        self._check_updates()
+
+    # ──────────────── Derived properties ────────────────
+
+    @property
+    @synchronized
+    def f(self) -> float:
         self._check_updates()
         return self._intrinsics.f
 
@@ -167,7 +187,7 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def fx(self) -> xp.ndarray:
+    def fx(self) -> float:
         self._check_updates()
         return self._intrinsics.fx
 
@@ -179,7 +199,7 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def fy(self) -> xp.ndarray:
+    def fy(self) -> float:
         self._check_updates()
         return self._intrinsics.fy
 
@@ -191,7 +211,19 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def cx(self) -> xp.ndarray:
+    def skew(self) -> float:
+        self._check_updates()
+        return self._intrinsics.skew
+
+    @skew.setter
+    @synchronized
+    def skew(self, value: float):
+        self._intrinsics.skew = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def cx(self) -> float:
         self._check_updates()
         return self._intrinsics.cx
 
@@ -203,7 +235,7 @@ class CameraModel(Versioned, IOMixin):
 
     @property
     @synchronized
-    def cy(self) -> xp.ndarray:
+    def cy(self) -> float:
         self._check_updates()
         return self._intrinsics.cy
 
@@ -223,18 +255,6 @@ class CameraModel(Versioned, IOMixin):
     @synchronized
     def c(self, value: Sequence[float]):
         self._intrinsics.c = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def T(self) -> xp.ndarray:
-        self._check_updates()
-        return self._extrinsics.T
-
-    @T.setter
-    @synchronized
-    def T(self, value: ArrayLike):
-        self._extrinsics.T = value
         self._check_updates()
 
     @property
@@ -381,44 +401,7 @@ class CameraModel(Versioned, IOMixin):
         self._intrinsics.distortion_model = value
         self._check_updates()
 
-    @property
-    @synchronized
-    def image_corners(self) -> xp.ndarray:
-        self._check_updates()
-        return self._intrinsics.image_corners
-
-    # TODO: Maybe expose the other properties, but that's probably not super important
-
-    @synchronized
-    def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
-        """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
-        return self._extrinsics.world_to_cam(points3d)
-
-    @synchronized
-    def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
-        """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
-        return self._extrinsics.cam_to_world(points3d)
-
-    # Aliases to the aliases...
-    tvec_w2c = t = tvec
-    rvec_w2c = r = rvec
-    R_w2c = R
-    T_w2c = T
-    pos = position = centre = center = tvec_c2w
-    f_px = focal_px = f
-    central_point = c
-    w2c = world_to_cam
-    c2w = cam_to_world
-
-    @property
-    @synchronized
-    def is_valid(self) -> bool:
-        return self.intrinsics.is_valid and self.extrinsics.is_valid
-
-    @property
-    @synchronized
-    def is_set(self) -> bool:
-        return self.intrinsics.is_set and self.extrinsics.is_set
+    # ──────────────── Coord changes ────────────────
 
     @synchronized
     def transform(self, matrix: ArrayLike) -> None:
@@ -453,6 +436,8 @@ class CameraModel(Versioned, IOMixin):
         """
         return self.extrinsics.to_format(convention)
 
+    # ──────────────── Methods ────────────────
+
     @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:
         """Removes lens distortion from 2D points."""
@@ -463,7 +448,7 @@ class CameraModel(Versioned, IOMixin):
         """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
         return self._intrinsics.distort(points2d)
 
-    # CameraModel exclusive methods
+    # ──────────────── Full camera methods ────────────────
 
     @synchronized
     def project(self, points3d: ArrayLike) -> xp.ndarray:
@@ -631,6 +616,8 @@ class CameraModel(Versioned, IOMixin):
             K_pair=(self.K, other.K),
             T_w2c_pair=(self.extrinsics.T_w2c, other.extrinsics.T_w2c)
         )
+
+    # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized
     def to_dict(self) -> dict:

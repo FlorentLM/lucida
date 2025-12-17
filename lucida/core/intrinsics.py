@@ -2,15 +2,16 @@ import difflib
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
-from lucida.core.commons import Versioned, IOMixin, DistortionModel, synchronized, sensors, common_resolutions, mutates
+from lucida.core.commons import DistortionModel, sensors
 import numpy as np
 
+from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.geometry import undistort, distort, normalize_pixel_coordinates
 
 
 @dataclass
-class Intrinsics(Versioned, IOMixin):
+class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     """
     Intrinsic camera parameters.
 
@@ -30,7 +31,6 @@ class Intrinsics(Versioned, IOMixin):
     _K: xp.ndarray = field(init=False, repr=False)
     _D: xp.ndarray = field(init=False, repr=False)
     _image_size: Tuple[int, int] = field(init=False, repr=False)
-    _image_corners: xp.ndarray = field(init=False, repr=False)
     _model: DistortionModel = field(init=False, repr=False)
 
     _K_version: int = field(init=False, repr=False, default=0)
@@ -215,23 +215,12 @@ class Intrinsics(Versioned, IOMixin):
         """
         Estimates image size based on principal point (cx, cy).
         """
-        tolerance = 50.0  # in pixels
-
-        centers = common_resolutions / 2.0
         principal_point = np.asarray(self.c)
 
-        distances = np.linalg.norm(centers - principal_point, axis=1)
+        rounded = np.round(principal_point).astype(int) * 2
+        rounded[rounded % 2 != 0] += 1
 
-        best_match = np.argmin(distances)
-        if distances[best_match] < tolerance:
-            res = common_resolutions[best_match]
-            h, w = int(res[0]), int(res[1])
-
-        else:
-            rounded = np.round(principal_point).astype(int) * 2
-            rounded[rounded % 2 != 0] += 1
-
-            h, w = int(rounded[0]), int(rounded[1])
+        h, w = int(rounded[0]), int(rounded[1])
         warnings.warn(f'Image dimensions were not passed. Automatically determined from (cx, cy): {h, w}.')
         return h, w
 
@@ -264,16 +253,7 @@ class Intrinsics(Versioned, IOMixin):
         Returns True if the parameters are mathematically stable.
         Focal lengths must be non-zero (non-singular), image dimensions must be positive, and no NaNs.
         """
-        # Check for numerical corruption
-        if not xp.all(xp.isfinite(self._K)) or not xp.all(xp.isfinite(self._D)):
-            return False
-        # Check for singularity (focal length near zero) to avoid div by 0 in back projection
-        if abs(self.fx) < 1e-6 or abs(self.fy) < 1e-6:
-            return False
-        # Check for valid resolution
-        if self.width <= 0 or self.height <= 0:
-            return False
-        return True
+        return self._is_valid_intrinsics
 
     @property
     @synchronized
@@ -281,11 +261,10 @@ class Intrinsics(Versioned, IOMixin):
         """
         Returns True if the intrinsics are valid and not the default uninitialised values.
         """
-        if not self.is_valid:
-            return False
-        if xp.any(self._K.diagonal()[:2] <= 1):
-            return False
-        return True
+        return self._is_set_intrinsics
+
+    # ──────────────── Main properties ────────────────
+    # K, D, image_size are the "source of truth" properties needed by the Mixin
 
     @property
     @synchronized
@@ -328,10 +307,6 @@ class Intrinsics(Versioned, IOMixin):
             raise ValueError("Image size must be at least (width, height)")
         w, h = int(arr[0]), int(arr[1])
         self._image_size = w, h
-        self._image_corners = xp.array([
-            [0, 0], [w, 0], [w, h], [0, h],  # the 4 corners
-            [w / 2, h / 2]  # also the center
-        ], dtype=xp_float)
 
     @property
     @synchronized
@@ -357,21 +332,12 @@ class Intrinsics(Versioned, IOMixin):
                 # Invalidate the covariance: previous stats no longer apply to new parameter set
                 self.covariance = None
 
-    @property
-    @synchronized
-    def skew(self) -> float:
-        return float(self._K[0, 1])
-
-    @skew.setter
-    @mutates
-    def skew(self, value: float):
-        set_at(self.K, (0, 1), value)
-        self._K_version += 1
+    # ──────────────── Derived properties ────────────────
 
     @property
     @synchronized
     def fx(self) -> float:
-        return float(self._K[0, 0])
+        return float(super().fx)
 
     @fx.setter
     @mutates
@@ -382,7 +348,7 @@ class Intrinsics(Versioned, IOMixin):
     @property
     @synchronized
     def fy(self) -> float:
-        return float(self._K[1, 1])
+        return float(super().fy)
 
     @fy.setter
     @mutates
@@ -393,7 +359,7 @@ class Intrinsics(Versioned, IOMixin):
     @property
     @synchronized
     def f(self) -> float:
-        return float(self._K.diagonal()[:2].mean())
+        return float(super().f)
 
     @f.setter
     @mutates
@@ -421,21 +387,21 @@ class Intrinsics(Versioned, IOMixin):
         self._K = set_at(self._K, (1, 1), new_fy)
         self._K_version += 1
 
-    f_px = focal_px = f
-
     @property
     @synchronized
-    def fov(self) -> Tuple[float, float]:
-        """Returns approximate (horizontal, vertical) field of view (in degrees)."""
-        fov_hv = np.degrees(2 * np.arctan(0.5 * np.array(self._image_size) / (self._K[0, 0], self._K[1, 1])))
-        return fov_hv[0], fov_hv[1]
+    def skew(self) -> float:
+        return float(super().skew)
 
-    field_of_view = fov
+    @skew.setter
+    @mutates
+    def skew(self, value: float):
+        set_at(self.K, (0, 1), value)
+        self._K_version += 1
 
     @property
     @synchronized
     def c(self) -> xp.ndarray:
-        return xp.asarray(self._K[:2, 2])
+        return super().c
 
     @c.setter
     @mutates
@@ -446,12 +412,10 @@ class Intrinsics(Versioned, IOMixin):
         self.cy = value[1]
         self._K_version += 1
 
-    central_point = c
-
     @property
     @synchronized
     def cx(self) -> float:
-        return float(self._K[0, 2])
+        return super().cx
 
     @cx.setter
     @mutates
@@ -462,7 +426,7 @@ class Intrinsics(Versioned, IOMixin):
     @property
     @synchronized
     def cy(self) -> float:
-        return float(self._K[1, 2])
+        return super().cy
 
     @cy.setter
     @mutates
@@ -473,40 +437,26 @@ class Intrinsics(Versioned, IOMixin):
     @property
     @synchronized
     def width(self) -> int:
-        return self._image_size[0]
+        return super().width
 
     @width.setter
     @mutates
     def width(self, value):
         w, h = int(value), self._image_size[1]
         self._image_size = w, h
-        self._image_corners = xp.array([
-            [0, 0], [w, 0], [w, h], [0, h],
-            [w / 2, h / 2]
-        ], dtype=xp_float)
 
     @property
     @synchronized
     def height(self) -> int:
-        return self._image_size[1]
+        return super().height
 
     @height.setter
     @mutates
     def height(self, value):
         w, h = self._image_size[0], int(value)
         self._image_size = w, h
-        self._image_corners = xp.array([
-            [0, 0], [w, 0], [w, h], [0, h],
-            [w / 2, h / 2]
-        ], dtype=xp_float)
 
-    @property
-    @synchronized
-    def image_corners(self) -> xp.ndarray:
-        """
-        Returns the 5 points of the image plane (top-left, top-right, bottom-right, bottom-left, centre).
-        """
-        return self._image_corners
+    # ──────────────── Stats ────────────────
 
     @property
     @synchronized
@@ -533,6 +483,8 @@ class Intrinsics(Versioned, IOMixin):
             return None
         # abs just in case of tiny negative numerical errors in diagonal
         return xp.sqrt(xp.abs(xp.diag(self.covariance)))
+
+    # ──────────────── Methods ────────────────
 
     @synchronized
     def rescale(self, scale_factor: float) -> 'Intrinsics':
@@ -608,6 +560,8 @@ class Intrinsics(Versioned, IOMixin):
         xy_distorted = points2d_norm * radial + tangential
 
         return xy_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
+
+    # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized
     def to_dict(self) -> dict:

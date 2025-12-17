@@ -3,17 +3,17 @@ from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, 
 import warnings
 from collections import Counter
 
+from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.core.commons import Versioned, IOMixin, synchronized, mutates
 from lucida.core.model import CameraModel
-from lucida.geometry import (rotation_vector, invert_transform, unproject, undistort, pixels_to_rays,
-                             transform_vectors, projection_matrix, fundamental_matrix, project_to_cameras,
+from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays,
+                             transform_vectors, fundamental_matrix, project_to_cameras,
                              project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_metrics,
                              intersect_rays, compute_bounds, align_rigid)
 
 
 @dataclass
-class CameraRig(Versioned, IOMixin):
+class CameraRig(Versioned, IOMixin, CameraMixin):
     """
     A collection of CameraModel objects.
     Automatically synchronizes internal stacked arrays when cameras are modified.
@@ -129,27 +129,6 @@ class CameraRig(Versioned, IOMixin):
         return NotImplemented
 
     @synchronized
-    def get_index(self, key: Union[int, str]) -> int:
-        if isinstance(key, str):
-            idx = self._nti.get(key)
-            if idx is None:
-                raise KeyError(f"Camera '{key}' not found.")
-            return idx
-        else:
-            n_cams = len(self)
-            if key >= n_cams:
-                raise KeyError(f"Index {key} is out of bounds in rig with {n_cams} cameras.")
-            return int(key)
-
-    @synchronized
-    def get_name(self, key: Union[int, str]) -> str:
-        if isinstance(key, str):
-            if key not in self._nti.keys():
-                raise KeyError(f"Camera '{key}' not found.")
-            return key
-        return self._cameras[key].name
-
-    @synchronized
     def __getitem__(self, key: Union[int, str]) -> 'CameraModel':
         """Access to the underlying CameraModel object."""
 
@@ -205,6 +184,27 @@ class CameraRig(Versioned, IOMixin):
             return cam in self._nti.keys()
         elif isinstance(cam, CameraModel):
             return id(cam) in self._iti.keys()
+
+    @synchronized
+    def get_index(self, key: Union[int, str]) -> int:
+        if isinstance(key, str):
+            idx = self._nti.get(key)
+            if idx is None:
+                raise KeyError(f"Camera '{key}' not found.")
+            return idx
+        else:
+            n_cams = len(self)
+            if key >= n_cams:
+                raise KeyError(f"Index {key} is out of bounds in rig with {n_cams} cameras.")
+            return int(key)
+
+    @synchronized
+    def get_name(self, key: Union[int, str]) -> str:
+        if isinstance(key, str):
+            if key not in self._nti.keys():
+                raise KeyError(f"Camera '{key}' not found.")
+            return key
+        return self._cameras[key].name
 
     def _ensure_synced(self):
         """
@@ -556,6 +556,8 @@ class CameraRig(Versioned, IOMixin):
         self._F_matrix_cache = set_at(self._F_matrix_cache, (idx, slice(None)), F_row[0])
         self._F_matrix_cache = set_at(self._F_matrix_cache, (slice(None), idx), F_col[:, 0])
 
+    # ──────────────── Main properties ────────────────
+
     @property
     @synchronized
     def K(self) -> xp.ndarray:
@@ -573,6 +575,14 @@ class CameraRig(Versioned, IOMixin):
     def D(self) -> xp.ndarray:
         self._ensure_synced()
         return self._D_stack
+
+    @property
+    @synchronized
+    def image_size(self) -> xp.ndarray:
+        """
+        Returns the image resolutions of all cameras as an (N, 2) array.
+        """
+        return xp.array([c.image_size for c in self._cameras], dtype=xp.int32)
 
     @property
     @synchronized
@@ -610,6 +620,8 @@ class CameraRig(Versioned, IOMixin):
         # Force cache update since D_stack size might change
         self._ensure_synced()
 
+    # ──────────────── Derived properties ────────────────
+
     @property
     @synchronized
     def F(self) -> Optional[xp.ndarray]:
@@ -629,51 +641,12 @@ class CameraRig(Versioned, IOMixin):
             T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
         )
 
+    # Just a smol alias for convenience
     @property
-    @synchronized
-    def R(self) -> xp.ndarray:
-        self._ensure_synced()
-        return self._T_stack[:, :3, :3]
+    def centers(self):
+        return self.center
 
-    @property
-    @synchronized
-    def tvec(self) -> xp.ndarray:
-        self._ensure_synced()
-        return self._T_stack[:, :3, 3]
-
-    @property
-    @synchronized
-    def rvec(self) -> xp.ndarray:
-        self._ensure_synced()
-        return rotation_vector(self.R)
-
-    @property
-    @synchronized
-    def centers(self) -> xp.ndarray:
-        self._ensure_synced()
-        R_t = xp.swapaxes(self.R, -1, -2)
-        return -xp.einsum('nij,nj->ni', R_t, self.tvec)
-
-    @property
-    @synchronized
-    def P(self) -> xp.ndarray:
-        """Projection matrices (C, 3, 4)."""
-        self._ensure_synced()
-        return projection_matrix(self._K_stack, self._T_stack)
-
-    @property
-    @synchronized
-    def T_c2w(self) -> xp.ndarray:
-        """Camera-to-world transforms (C, 4, 4)."""
-        self._ensure_synced()
-        return invert_transform(self._T_stack)
-
-    T_w2c = T
-    R_w2c = R
-    rvec_w2c = r = rvec
-    tvec_w2c = t = tvec
-
-    # TODO: maybe expose more (cam-to-world, world-to-cam etc)
+    # ──────────────── Full rig methods ────────────────
 
     @synchronized
     def project(
@@ -1262,6 +1235,8 @@ class CameraRig(Versioned, IOMixin):
 
         return aligned_rig
 
+    # ──────────────── Coord changes ────────────────
+
     @mutates
     def transform(self, matrix: ArrayLike) -> None:
         """
@@ -1338,6 +1313,8 @@ class CameraRig(Versioned, IOMixin):
             raise ValueError(f"Unknown target type for set_origin: {target}")
 
         return invert_transform(M) if return_transform else None
+
+    # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized
     def to_dict(self) -> dict:

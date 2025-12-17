@@ -2,13 +2,14 @@ from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Union, cast, Tuple
 import numpy as np
 
-from lucida.core.commons import Versioned, IOMixin, ExtrinsicsConvention, CoordinateSystem, synchronized, mutates, coordinate_systems
+from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, coordinate_systems
+from lucida.core.mixins import ExtrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, transform_points
+from lucida.geometry import rotation_matrix, rotation_vector, invert_transform
 
 
 @dataclass
-class Extrinsics(Versioned, IOMixin):
+class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     """
     Extrinsic camera parameters.
     Always stores the world-to-camera (w2c) transformation T internally.
@@ -143,7 +144,7 @@ class Extrinsics(Versioned, IOMixin):
         """
         Returns True if the parameters are mathematically stable.
         """
-        return bool(xp.all(xp.isfinite(self._T)))
+        return self._is_valid_extrinsics
 
     @property
     @synchronized
@@ -151,10 +152,9 @@ class Extrinsics(Versioned, IOMixin):
         """
         Returns True if the extrinsics are valid and not identity.
         """
-        if not self.is_valid:
-            return False
-        is_identity = xp.allclose(self._T, self._identity, atol=1e-6)
-        return not is_identity
+        return self._is_set_extrinsics
+
+    # ──────────────── Main properties ────────────────
 
     @property
     @synchronized
@@ -170,11 +170,13 @@ class Extrinsics(Versioned, IOMixin):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T = arr
 
+    # ──────────────── Derived properties (world-to-camera) ────────────────
+
     @property
     @synchronized
     def R(self) -> xp.ndarray:
         """3x3 Rotation matrix (world -> camera)."""
-        return self._T[:3, :3]
+        return super().R
 
     @R.setter
     @mutates
@@ -191,7 +193,7 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def tvec(self) -> xp.ndarray:
         """Translation vector (world -> camera)."""
-        return self._T[:3, 3]
+        return super().tvec
 
     @tvec.setter
     @mutates
@@ -205,7 +207,7 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def rvec(self) -> xp.ndarray:
         """Rotation vector (world -> camera)."""
-        return rotation_vector(self._T[:3, :3])
+        return super().rvec
 
     @rvec.setter
     @mutates
@@ -215,13 +217,13 @@ class Extrinsics(Versioned, IOMixin):
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self.R = rotation_matrix(arr)
 
-    # Camera-to-world (camera pose) properties
+    # ──────────────── Derived properties (camera-to-world) ────────────────
 
     @property
     @synchronized
     def T_c2w(self) -> xp.ndarray:
         """4x4 Transformation matrix (camera -> world)."""
-        return invert_transform(self._T)
+        return super().T_c2w
 
     @T_c2w.setter
     @mutates
@@ -235,7 +237,7 @@ class Extrinsics(Versioned, IOMixin):
     @synchronized
     def R_c2w(self) -> xp.ndarray:
         """3x3 Rotation matrix (camera -> world)."""
-        return self._T[:3, :3].T
+        return super().R_c2w
 
     @R_c2w.setter
     @mutates
@@ -255,7 +257,7 @@ class Extrinsics(Versioned, IOMixin):
         Translation vector (camera -> world).
         This represents the XYZ position of the camera center.
         """
-        return -self._T[:3, :3].T @ self._T[:3, 3]
+        return super().tvec_c2w
 
     @tvec_c2w.setter
     @mutates
@@ -268,7 +270,7 @@ class Extrinsics(Versioned, IOMixin):
     @property
     @synchronized
     def rvec_c2w(self) -> xp.ndarray:
-        return rotation_vector(self._T[:3, :3].T)
+        return super().rvec_c2w
 
     @rvec_c2w.setter
     @mutates
@@ -277,6 +279,8 @@ class Extrinsics(Versioned, IOMixin):
         if arr.size != 3:
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self.R = rotation_matrix(arr.T)
+
+    # ──────────────── Stats ────────────────
 
     @property
     @synchronized
@@ -313,24 +317,7 @@ class Extrinsics(Versioned, IOMixin):
 
         return std_rot, std_trans
 
-    @synchronized
-    def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
-        """Transforms points from 'world' to 'camera' frame (3D to 3D)."""
-        return transform_points(xp.asarray(points3d), self._T)
-
-    @synchronized
-    def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
-        """Transforms points from 'camera' to 'world' frame (3D to 3D)."""
-        return transform_points(xp.asarray(points3d), invert_transform(self._T))
-
-    # Aliases
-    tvec_w2c = t = tvec
-    rvec_w2c = r = rvec
-    R_w2c = R
-    T_w2c = T
-    pos = position = centre = center = tvec_c2w
-    w2c = world_to_cam
-    c2w = cam_to_world
+    # ──────────────── Coord changes ────────────────
 
     @synchronized
     def inverse(self) -> 'Extrinsics':
@@ -362,17 +349,6 @@ class Extrinsics(Versioned, IOMixin):
             raise ValueError(f"Unknown coordinate system: {target}")
         return mat @ T
 
-    @synchronized
-    def to_format(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
-        """
-        Returns a copy of the current Transform matrix with the axis flipped/rotated
-        for the target coordinate system.
-
-        Args:
-            target: The convention to convert to ('opencv', 'colmap', 'opengl', 'blender', 'nerf')
-        """
-        return self._convert_coords(self.T, target)
-
     @classmethod
     def from_format(cls, T: ArrayLike, source: CoordinateSystem, convention: ExtrinsicsConvention = 'w2c') -> 'Extrinsics':
         """
@@ -393,6 +369,8 @@ class Extrinsics(Versioned, IOMixin):
         # Apply the conversion matrix M on the left
         T_internal = cls._convert_coords(T_w2c_source, source)
         return cls(T=T_internal, convention='w2c')
+
+    # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized
     def to_dict(self) -> dict:
