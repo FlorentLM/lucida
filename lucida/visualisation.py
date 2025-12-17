@@ -7,6 +7,7 @@ from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
 from lucida import CameraRig
+from lucida.core.commons import coordinate_systems
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
@@ -61,6 +62,92 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
 
 
 # ──────────────── 3D plots for the geometry ────────────────
+
+
+def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float = 1.0):
+    """Generates the wireframe mesh for a 3D Gaussian ellipsoid."""
+
+    covariance = np.ndarray(covariance)
+    center = np.ndarray(center)
+
+    # Eigen decomposition
+    vals, vecs = np.linalg.eigh(covariance)
+
+    # Order by size
+    order = vals.argsort()[::-1]
+    vals, vecs = vals[order], vecs[:, order]
+
+    # Calculate radii (std dev * scale)
+    radii = np.sqrt(vals) * scale
+
+    # Generate unit sphere
+    u = np.linspace(0.0, 2.0 * np.pi, 20)
+    v = np.linspace(0.0, np.pi, 20)
+    x = np.outer(np.cos(u), np.sin(v))
+    y = np.outer(np.sin(u), np.sin(v))
+    z = np.outer(np.ones_like(u), np.cos(v))
+
+    # Transform sphere to ellipsoid
+    # scale -> rotate -> translate
+    for i in range(len(x)):
+        for j in range(len(x)):
+            [x[i, j], y[i, j], z[i, j]] = np.dot([x[i, j], y[i, j], z[i, j]] * radii, vecs.T) + center
+    return x, y, z
+
+
+def draw_covariance(
+        rig: CameraRig,
+        scale: float = 3.0,  # 3-sigma
+        color: str = 'orange',
+        alpha: float = 0.2,
+        title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
+        ax: Optional[Axes3D] = None
+) -> Axes3D:
+    """
+    Draws uncertainty ellipsoids around camera centers based on their extrinsics covariance.
+
+    Args:
+        scale: Multiplier for standard deviation (e.g. 3.0 for 99.7% confidence).
+    """
+
+    ax = _init_plot(ax)
+
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+
+    for cam in rig:
+        if cam.extrinsics.covariance is None:
+            continue
+
+        # Extract Covariance
+        # The covariance in Extrinsics is 6x6 [rx, ry, rz, tx, ty, tz]
+        covariance = np.asarray(cam.extrinsics.covariance)
+        pos_cov = covariance[3:6, 3:6]  # we only want the position uncertainty
+
+        # This covariance is in the frame of the definition (w2c)
+        # However visualisation is in world coordinates (c2w)
+        # -> so rotate the covariance ellipsoid by R^T (cam-to-world rotation)
+        R_c2w = np.asarray(cam.R_c2w)
+        pos_cov_world = R_c2w @ pos_cov @ R_c2w.T
+
+        center_world = np.asarray(cam.center)
+
+        X, Y, Z = _generate_ellipsoid(pos_cov_world, center_world, scale=scale)
+
+        # Transform to mpl viz frame
+        # Flatten, transform, reshape
+        sh = X.shape
+        xyz = np.stack([X.flatten(), Y.flatten(), Z.flatten()], axis=1)
+        xyz_viz = transform_points(xyz, view_transform)
+
+        X_viz = xyz_viz[:, 0].reshape(sh)
+        Y_viz = xyz_viz[:, 1].reshape(sh)
+        Z_viz = xyz_viz[:, 2].reshape(sh)
+
+        ax.plot_wireframe(X_viz, Y_viz, Z_viz, color=color, alpha=alpha, linewidth=0.5)
+
+    ax = _finalize_plot(ax, title)
+    return ax
 
 
 def draw_aabb(
@@ -420,7 +507,6 @@ def visualise_calibration_scene(
         worst_point_idx: Optional[int] = None,
         object_points: Optional[ArrayLike] = None,
         object_pose: Optional[ArrayLike] = None,
-        orientation: Optional[str] = None,
         frustum_scale: float = 0.5,
         title: Optional[str] = None,
         ax: Optional[Axes3D] = None
@@ -438,19 +524,13 @@ def visualise_calibration_scene(
         worst_point_idx: Index of the worst point to highlight.
         object_points: Local coordinates of calibration board points (N, 3).
         object_pose: Transform T_o2w (4, 4) of the calibration board.
-        orientation: 'upright' flips Y and Z for better MPL interaction.
         frustum_scale: Scale of camera frustums in the plot.
         ax: Existing Axes3D object.
     """
 
     ax = _init_plot(ax)
 
-    # Define view transform (matplotlib visualisation space)
-    T_view = np.eye(4)
-    if orientation == 'upright':
-        T_view[1, 1] = -1
-        T_view[2, 2] = -1
-    T_view = xp.asarray(T_view)
+    T_view = xp.asarray(coordinate_systems['matplotlib'])
 
     # Draw elements
 
@@ -509,6 +589,12 @@ def visualise_calibration_scene(
     draw_cameras(
         rig,
         depth=viz_depths,
+        view_transform=T_view,
+        ax=ax
+    )
+
+    draw_covariance(
+        rig,
         view_transform=T_view,
         ax=ax
     )

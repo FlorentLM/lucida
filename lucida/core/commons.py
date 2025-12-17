@@ -9,7 +9,7 @@ DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism',
 
 ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 'cam-to-world', 'camera-to-world']
 
-CoordinateSystem = Literal['opencv', 'colmap', 'opengl', 'blender', 'nerf']
+CoordinateSystem = Literal['matplotlib', 'opencv', 'colmap', 'opengl', 'blender', 'nerf']
 
 
 sensors: Dict[str, Tuple[float, float]] = {
