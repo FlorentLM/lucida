@@ -9,20 +9,6 @@ ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 
 CoordinateSystem = Literal['opencv', 'colmap', 'opengl', 'blender', 'nerf']
 
 
-
-inches = 1/4
-
-def to_diag(inches):
-    inches
-
-    lim = 1/2
-    if inches >= lim:
-        factor = 1.5875
-    else:
-        factor = 1.4111
-    return (inches * 25.4) / factor
-
-
 # Values from https://www.digicamdb.com/sensor-sizes/
 # TODO: Add online lookup?
 sensors: Dict[str, Tuple[float, float]] = {
