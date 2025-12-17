@@ -2,7 +2,7 @@ import difflib
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
-from lucida.core.commons import DistortionModel, sensors
+from lucida.core.commons import DistortionModel, sensors, dist_coeffs_names
 import numpy as np
 
 from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
@@ -31,7 +31,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     _K: xp.ndarray = field(init=False, repr=False)
     _D: xp.ndarray = field(init=False, repr=False)
     _image_size: Tuple[int, int] = field(init=False, repr=False)
-    _model: DistortionModel = field(init=False, repr=False)
+    _model: 'DistortionModel' = field(init=False, repr=False)
 
     _K_version: int = field(init=False, repr=False, default=0)
     _D_version: int = field(init=False, repr=False, default=0)
@@ -50,7 +50,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             K: ArrayLike,
             D: Optional[ArrayLike] = None,
             image_size: Optional[ArrayLike] = None,
-            distortion_model: DistortionModel = 'standard',
+            distortion_model: 'DistortionModel' = 'standard',
             covariance: Optional[ArrayLike] = None,
             stats: Optional[Dict[str, float]] = None,
             metadata: Optional[Dict[str, Any]] = None
@@ -225,20 +225,11 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         return h, w
 
     @staticmethod
-    def _conform_dist_coeffs(model: DistortionModel, D: Optional[ArrayLike] = None) -> xp.ndarray:
+    def _conform_dist_coeffs(model: 'DistortionModel', D: Optional[ArrayLike] = None) -> xp.ndarray:
 
         arr = xp.asarray(D, dtype=xp_float).flatten() if D is not None else xp.array([0.0], dtype=xp_float)
 
-        known_models = {
-            'none': 0,          # no distortion
-            'simple': 4,        # k1, k2, p1, p2
-            'standard': 5,      # k1, k2, p1, p2, k3
-            'rational': 8,      # k1, k2, p1, p2, k3, k4, k5, k6
-            'thinprism': 12,    # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
-            'tilted': 14,       # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
-            'fisheye': 4,       # k1, k2, k3, k4  (Kannala-Brandt model)
-        }
-        req_len = known_models.get(model, 5)
+        req_len = len(dist_coeffs_names(model))
 
         if arr.size < req_len:
             pad_width = req_len - arr.size
@@ -310,12 +301,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def distortion_model(self) -> DistortionModel:
+    def distortion_model(self) -> 'DistortionModel':
         return self._model
 
     @distortion_model.setter
     @mutates
-    def distortion_model(self, value: DistortionModel):
+    def distortion_model(self, value: 'DistortionModel'):
         new_model = cast(DistortionModel, value.lower())
 
         if not hasattr(self, '_model'):
@@ -481,8 +472,9 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         """
         if self.covariance is None:
             return None
+
         # abs just in case of tiny negative numerical errors in diagonal
-        return xp.sqrt(xp.abs(xp.diag(self.covariance)))
+        return xp.asarray(xp.sqrt(xp.abs(xp.diag(self.covariance))))
 
     # ──────────────── Methods ────────────────
 

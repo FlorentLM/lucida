@@ -10,7 +10,8 @@ from lucida.core.camera_rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.bundle_adjustment import covariance_from_std, run_bundle_adjustment
+from lucida.calibration.covariance import covariance_from_std
+from lucida.calibration.bundle_adjustment import run_bundle_adjustment
 from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor, Detection
 from lucida.geometry import (project_to_cameras, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,

@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.core.commons import CoordinateSystem
+from lucida.core.commons import CoordinateSystem, DistortionModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
@@ -391,7 +391,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
-    def distortion_model(self) -> str:
+    def distortion_model(self) -> 'DistortionModel':
         self._check_updates()
         return self._intrinsics.distortion_model
 
@@ -429,12 +429,12 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def to_format(self, convention: 'CoordinateSystem' = 'opencv') -> xp.ndarray:
+    def to_coordinate_system(self, convention: 'CoordinateSystem' = 'opencv') -> xp.ndarray:
         """
         Returns the 4x4 world-to-camera transformation matrix converted to the
         'target' coordinate system (e.g. 'blender', 'matplotlib').
         """
-        return self.extrinsics.to_format(convention)
+        return self.extrinsics.to_coordinate_system(convention)
 
     # ──────────────── Methods ────────────────
 

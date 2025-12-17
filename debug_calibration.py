@@ -41,7 +41,6 @@ if __name__ == "__main__":
         visualise_calibration_scene(
             rig=rig,
             trust_volume=volume,
-            orientation='upright',
             title=f"Calibration Setup: {folder_path.name}"
         )
         plt.show()
@@ -153,3 +152,8 @@ if __name__ == "__main__":
         cmap='turbo',
         vmax=5.0  # clip extreme outliers for better contrast
     )
+
+from lucida.visualisation import plot_parameter_correlations
+
+# Pass a single camera model (since intrinsics are usually per-camera)
+plot_parameter_correlations(rig[0])

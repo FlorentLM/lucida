@@ -263,14 +263,14 @@ def test_coordinate_systems():
     # Convert to OpenGL (X-R, Y-U, Z-B)
     # This involves a 180 deg rotation around X.
     # Diagonal should become [1, -1, -1, 1]
-    T_gl = ext.to_format('opengl')
+    T_gl = ext.to_coordinate_system('opengl')
 
     expected_diag = xp.array([1.0, -1.0, -1.0, 1.0])
     assert xp.allclose(xp.diag(T_gl), expected_diag), "Conversion to OpenGL incorrect"
 
     # Load from OpenGL
     # If we load that matrix back specifying it is opengl, we should get identity internal
-    ext_loaded = Extrinsics.from_format(T_gl, source='opengl')
+    ext_loaded = Extrinsics.from_coordinate_system(T_gl, source='opengl')
     assert xp.allclose(ext_loaded.T, xp.eye(4)), "Round trip from_format(opengl) failed"
 
     # NeRF/Blender c2w Handling
@@ -281,7 +281,7 @@ def test_coordinate_systems():
     c2w_gl[0, 3] = 10.0
 
     # Load this specifying it is 'c2w' convention
-    ext_nerf = Extrinsics.from_format(c2w_gl, source='nerf', convention='c2w')
+    ext_nerf = Extrinsics.from_coordinate_system(c2w_gl, source='nerf', convention='c2w')
 
     # Internally (OpenCV w2c), this should be:
     # - Invert c2w_gl -> w2c_gl (pos becomes [-10, 0, 0])

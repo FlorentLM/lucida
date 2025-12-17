@@ -2,12 +2,13 @@ import warnings
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix, csr_matrix
-from scipy.linalg import cholesky
 from typing import TYPE_CHECKING, Tuple, Dict, Optional, Any
 from functools import partial
 from dataclasses import dataclass
 from alive_progress import alive_bar
 
+from lucida.core.commons import dist_coeffs_names
+from lucida.calibration.covariance import covariance_to_infmat, infmat_to_SRIM
 from lucida.utils import CallbackOutputStream
 from lucida.geometry.backend import USE_JAX
 from lucida.geometry import compose_transform_matrix, invert_transform, transform_points, decompose_transform_matrix
@@ -24,83 +25,6 @@ if not USE_JAX:
     except ImportError:
         raise ImportError(f'Bundle Adjustment requires JAX to be installed.')
     print(f'[INFO] Lucida math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
-
-
-
-def dist_coeffs_map(model: 'DistortionModel') -> int:
-    if model == 'none': return 0
-    if model == 'simple': return 4     # k1, k2, p1, p2
-    if model == 'standard': return 5   # k1, k2, p1, p2, k3
-    if model == 'rational': return 8   # k1-k6, p1, p2
-    if model == 'fisheye': return 4    # k1, k2, k3, k4
-    if model == 'thinprism': return 12
-    if model == 'tilted': return 14
-    return 0
-
-
-# TODO: This function should prob be moved
-def covariance_from_std(
-        nb_cameras: int,
-        distortion_model: 'DistortionModel',
-        fix_aspect_ratio: bool,
-        shared_intrinsics: bool,
-        sigma_f: float = 100.0,     # TODO: tune these for our cameras + lenses combinations
-        sigma_c: float = 10.0,
-        sigma_d: float = 0.1,
-        sigma_r: float = 0.1,
-        sigma_t: float = 10.0
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Creates diagonal covariance matrices from scalar standard deviations.
-    This is useful for the first BA run when no prior covariance is available.
-
-    Args:
-        nb_cameras: Number of cameras
-        nb_dist_coeffs: Number of distortion coefficients
-        fix_aspect_ratio: Whether aspect ratio is fixed (affects K size)
-        shared_intrinsics: Whether intrinsics are shared across cameras
-        sigma_f: Standard deviation for focal length (in pixels)
-        sigma_c: Standard deviation for principal point (in pixels)
-        sigma_d: Standard deviation for distortion coefficients
-        sigma_r: Standard deviation for rotation (in radians)
-        sigma_t: Standard deviation for translation (in scene units)
-
-    Returns:
-        Extrinsics covariance and Intrinsics covariance arrays
-    """
-
-    nb_optim_cams = nb_cameras - 1
-    nb_intr_sets = 1 if shared_intrinsics else nb_cameras
-
-    # Tiny epsilon to avoid singular matrices if any sigma passed is 0
-    eps = 1e-9
-
-    # Extrinsics: (C-1, 6, 6) diagonal (each camera has rvec, tvec)
-    extr_variances = np.array([sigma_r ** 2 + eps] * 3 + [sigma_t ** 2 + eps] * 3)
-    extrinsics_cov = np.zeros((nb_optim_cams, 6, 6))
-    for i in range(nb_optim_cams):
-        extrinsics_cov[i] = np.diag(extr_variances)
-
-    # Intrinsics
-    nb_K = 3 if fix_aspect_ratio else 4
-    nb_dist_coeffs = dist_coeffs_map(distortion_model)
-    intrinsics_dim = nb_K + nb_dist_coeffs
-
-    # Build variance vector for one intrinsics set
-    if fix_aspect_ratio:
-        intr_variances = np.array([sigma_f ** 2 + eps, sigma_c ** 2 + eps, sigma_c ** 2 + eps])
-    else:
-        intr_variances = np.array([sigma_f ** 2 + eps, sigma_f ** 2 + eps, sigma_c ** 2 + eps, sigma_c ** 2 + eps])
-
-    # Add distortion variances
-    if nb_dist_coeffs > 0:
-        intr_variances = np.concatenate([intr_variances, np.full(nb_dist_coeffs, sigma_d ** 2 + eps)])
-
-    intrinsics_cov = np.zeros((nb_intr_sets, intrinsics_dim, intrinsics_dim))
-    for i in range(nb_intr_sets):
-        intrinsics_cov[i] = np.diag(intr_variances)
-
-    return extrinsics_cov, intrinsics_cov
 
 
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -305,53 +229,6 @@ class PriorInfo:
     extrinsics_mean: Optional[jnp.ndarray] = None  # (C-1, 6), rvec, tvec concatenated
 
 
-def covariance_to_information(cov: np.ndarray, regularization: float = 1e-8) -> np.ndarray:
-    """
-    Converts covariance matrix to information matrix (inverse).
-
-    Args:
-        regularization: Small regularization added to diagonal for numerical stability.
-    """
-    reg_cov = cov.copy()
-
-    if reg_cov.ndim == 2:
-        reg_cov += np.eye(reg_cov.shape[0]) * regularization
-        return np.linalg.inv(reg_cov)
-
-    else:
-        batch_shape = reg_cov.shape[:-2]
-        n = reg_cov.shape[-1]
-        reg_cov = reg_cov + np.eye(n) * regularization
-
-        # flatten batch dims, invert, reshape
-        flat = reg_cov.reshape(-1, n, n)
-        inv_flat = np.linalg.inv(flat)
-        return inv_flat.reshape(batch_shape + (n, n))
-
-
-def compute_SRIM(info: np.ndarray) -> np.ndarray:
-    """
-    Computes the square root information matrix (SRIM) via Cholesky decomposition.
-
-    The SRIM L satisfies: L @ L.T = Info
-    So: residual = L @ (x - x0) gives ||residual||^2 = (x-x0)^T @ Info @ (x-x0)
-
-    Handles batched inputs: (..., N, N) -> (..., N, N)
-    """
-    if info.ndim == 2:
-        return cholesky(info, lower=True)
-    else:
-        batch_shape = info.shape[:-2]
-        n = info.shape[-1]
-        flat = info.reshape(-1, n, n)
-
-        srim_flat = np.zeros_like(flat)
-        for i in range(flat.shape[0]):
-            srim_flat[i] = cholesky(flat[i], lower=True)
-
-        return srim_flat.reshape(batch_shape + (n, n))
-
-
 def prepare_prior_info(
         spec: Dict,
         initial_params: Dict[str, np.ndarray],
@@ -383,8 +260,8 @@ def prepare_prior_info(
 
     # Extrinsics priors
     if covariance_extrinsics is not None and 'extrinsics' in spec['blocks']:
-        extr_info = covariance_to_information(covariance_extrinsics)
-        extr_srim = jnp.array(compute_SRIM(extr_info))
+        extr_info = covariance_to_infmat(covariance_extrinsics)
+        extr_srim = jnp.array(infmat_to_SRIM(extr_info))
 
         # Build mean from initial rvecs/tvecs (excluding origin)
         camera_rvecs = initial_params['camera_rvecs']
@@ -439,8 +316,8 @@ def prepare_prior_info(
                 intr_srim = None
                 intr_mean = None
             else:
-                intr_info = covariance_to_information(covariance_intrinsics)
-                intr_srim = jnp.array(compute_SRIM(intr_info))
+                intr_info = covariance_to_infmat(covariance_intrinsics)
+                intr_srim = jnp.array(infmat_to_SRIM(intr_info))
                 intr_mean = jnp.array(intr_mean_np)
 
     if extr_srim is None and intr_srim is None:
@@ -474,7 +351,7 @@ def _get_parameter_spec(
     nb_intr_sets = 1 if is_shared else nb_cams
 
     # Determine size and index for JAX
-    nb_dist_coeffs = dist_coeffs_map(distortion_model)
+    nb_dist_coeffs = len(dist_coeffs_names(distortion_model))
     spec['config']['n_d_size'] = nb_dist_coeffs
 
     # Internal JAX kernel dist_model_idx logic
@@ -1264,7 +1141,7 @@ def run_bundle_adjustment(
     nb_pts_opt = object_points.shape[0] if object_points is not None and not fix_object_points else 0
 
     # Determine needed distortion size and pad D
-    nb_dist_coeffs_needed = dist_coeffs_map(distortion_model)
+    nb_dist_coeffs_needed = len(dist_coeffs_names(distortion_model))
     D = np.array(D)
     if D.shape[1] < nb_dist_coeffs_needed:
         D = np.pad(D, ((0, 0), (0, nb_dist_coeffs_needed - D.shape[1])))

@@ -12,6 +12,26 @@ ExtrinsicsConvention = Literal['w2c', 'world-to-cam', 'world-to-camera', 'c2w', 
 CoordinateSystem = Literal['matplotlib', 'opencv', 'colmap', 'opengl', 'blender', 'nerf']
 
 
+def dist_coeffs_names(model: 'DistortionModel'):
+    match model:
+        case 'none':
+            return []  # no distortion
+        case 'simple':
+            return ['k1', 'k2', 'p1', 'p2']
+        case 'standard':
+            return ['k1', 'k2', 'p1', 'p2', 'k3']
+        case 'rational':
+            return ['k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6']
+        case 'thinprism':
+            return ['k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6', 's1', 's2', 's3', 's4']
+        case 'tilted':
+            return ['k1', 'k2', 'p1', 'p2', 'k3', 'k4', 'k5', 'k6', 's1', 's2', 's3', 's4', 'tx', 'ty']
+        case 'fisheye':
+            return ['k1', 'k2', 'k3', 'k4']  # (Kannala-Brandt model)
+        case _:
+            return []
+
+
 sensors: Dict[str, Tuple[float, float]] = {
             '1/10"': (1.28, 0.96),
             '1/8"': (1.60, 1.20),

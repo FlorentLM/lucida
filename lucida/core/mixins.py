@@ -546,17 +546,22 @@ class ExtrinsicsAccessorMixin(ABC):
     def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
         return transform_points(xp.asarray(points3d), self.T_c2w)
 
-    def to_format(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
+    def to_coordinate_system(self, target: CoordinateSystem = 'opengl') -> xp.ndarray:
         """
-        Returns the 4x4 world-to-camera transformation matrix converted to the 'target' coordinate system.
+        Returns the 4x4 world-to-camera transformation matrix (or stack of) converted to the 'target' coordinate system.
 
         Args:
-            target: 'opencv', 'colmap', 'opengl', 'blender', 'nerf', 'matplotlib'
+            target: 'matplotlib', 'opencv', 'colmap', 'opengl', 'blender', 'nerf'
         """
-        mat = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
-        if mat is None:
+
+        T_conversion = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
+        if T_conversion is None:
             raise ValueError(f"Unknown coordinate system: {target}")
-        return mat @ self.T
+
+        if self.T.ndim == 3:
+            return T_conversion[None, ...] @ self.T
+
+        return T_conversion @ self.T
 
     # ──────────────── Aliases ────────────────
     t = tvec

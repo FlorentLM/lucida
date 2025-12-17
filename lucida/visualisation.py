@@ -6,8 +6,9 @@ from matplotlib.colors import LinearSegmentedColormap
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
-from lucida import CameraRig
-from lucida.core.commons import coordinate_systems
+from lucida import CameraRig, CameraModel
+from lucida.calibration.covariance import covariance_to_correlation
+from lucida.core.commons import coordinate_systems, dist_coeffs_names
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
@@ -67,8 +68,8 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
 def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float = 1.0):
     """Generates the wireframe mesh for a 3D Gaussian ellipsoid."""
 
-    covariance = np.ndarray(covariance)
-    center = np.ndarray(center)
+    covariance = np.asarray(covariance, dtype=np.float64)
+    center = np.asarray(center, dtype=np.float64)
 
     # Eigen decomposition
     vals, vecs = np.linalg.eigh(covariance)
@@ -97,7 +98,8 @@ def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float =
 
 def draw_covariance(
         rig: CameraRig,
-        scale: float = 3.0,  # 3-sigma
+        sigma: float = 3.0,
+        scale: float = 1.0,
         color: str = 'orange',
         alpha: float = 0.2,
         title: Optional[str] = None,
@@ -108,12 +110,14 @@ def draw_covariance(
     Draws uncertainty ellipsoids around camera centers based on their extrinsics covariance.
 
     Args:
-        scale: Multiplier for standard deviation (e.g. 3.0 for 99.7% confidence).
+        sigma: Statistical confidence (1.0 = 68%, 2.0 = 95%, 3.0 = 99.7%)
+        scale: Artificial multiplier to make microscopic errors visible in large scenes.
     """
 
     ax = _init_plot(ax)
 
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    total_scale = sigma * scale
 
     for cam in rig:
         if cam.extrinsics.covariance is None:
@@ -132,7 +136,7 @@ def draw_covariance(
 
         center_world = np.asarray(cam.center)
 
-        X, Y, Z = _generate_ellipsoid(pos_cov_world, center_world, scale=scale)
+        X, Y, Z = _generate_ellipsoid(pos_cov_world, center_world, scale=total_scale)
 
         # Transform to mpl viz frame
         # Flatten, transform, reshape
@@ -595,6 +599,8 @@ def visualise_calibration_scene(
 
     draw_covariance(
         rig,
+        sigma=3.0,
+        scale=100.0,
         view_transform=T_view,
         ax=ax
     )
@@ -752,6 +758,84 @@ def plot_metric_correlations(
         axes[2].legend()
     else:
         axes[2].text(0.5, 0.5, "No std data", ha='center')
+
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_parameter_correlations(
+        camera: 'CameraModel',
+        figsize: Tuple[int, int] = (14, 6),
+        cmap: str = 'RdBu_r'
+) -> None:
+    """Plots the Correlation matrices for Intrinsics and Extrinsics."""
+
+    has_intr = camera.intrinsics.covariance is not None
+    has_extr = camera.extrinsics.covariance is not None
+
+    if not has_intr and not has_extr:
+        print(f"Camera '{camera.name}' has no covariance data.")
+        return
+
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+
+    # Intrinsics
+    if has_intr:
+        cov_I = np.asarray(camera.intrinsics.covariance)
+        corr_I = covariance_to_correlation(cov_I)
+        labels_I = ['fx', 'fy', 'cx', 'cy'] + dist_coeffs_names(camera.distortion_model)
+
+        # Truncate labels if matrix size doesn't match expected model (e.g. partial calibration)
+        if len(labels_I) != corr_I.shape[0]:
+            labels_I = labels_I[:corr_I.shape[0]]
+
+        im1 = axes[0].imshow(corr_I, cmap=cmap, vmin=-1, vmax=1)
+        axes[0].set_title(f"Intrinsics Correlation\n({camera.distortion_model})")
+
+        # Ticks
+        axes[0].set_xticks(range(len(labels_I)))
+        axes[0].set_yticks(range(len(labels_I)))
+        axes[0].set_xticklabels(labels_I, rotation=45)
+        axes[0].set_yticklabels(labels_I)
+
+        # Annotate values
+        for i in range(len(labels_I)):
+            for j in range(len(labels_I)):
+                val = corr_I[i, j]
+                if abs(val) > 0.3:  # only show significant correlations
+                    color = "white" if abs(val) > 0.7 else "black"
+                    axes[0].text(j, i, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8)
+
+        plt.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
+    else:
+        axes[0].text(0.5, 0.5, "No Intrinsics Covariance", ha='center')
+        axes[0].axis('off')
+
+    # Extrinsics
+    if has_extr:
+        cov_E = np.asarray(camera.extrinsics.covariance)
+        corr_E = covariance_to_correlation(cov_E)
+        labels_E = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz']
+
+        im2 = axes[1].imshow(corr_E, cmap=cmap, vmin=-1, vmax=1)
+        axes[1].set_title("Extrinsics Correlation\n(Lie Algebra se3)")
+
+        axes[1].set_xticks(range(6))
+        axes[1].set_yticks(range(6))
+        axes[1].set_xticklabels(labels_E, rotation=45)
+        axes[1].set_yticklabels(labels_E)
+
+        for i in range(6):
+            for j in range(6):
+                val = corr_E[i, j]
+                if abs(val) > 0.3:
+                    color = "white" if abs(val) > 0.7 else "black"
+                    axes[1].text(j, i, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8)
+
+        plt.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
+    else:
+        axes[1].text(0.5, 0.5, "No Extrinsics Covariance", ha='center')
+        axes[1].axis('off')
 
     plt.tight_layout()
     plt.show()

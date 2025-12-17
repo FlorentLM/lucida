@@ -1287,7 +1287,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             raise ValueError(f"Unknown target type: {target}")
 
         return invert_transform(M) if return_transform else None
-
+    
     # ──────────────── (De)serialisation and copy ────────────────
 
     @synchronized

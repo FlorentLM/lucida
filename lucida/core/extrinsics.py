@@ -335,22 +335,12 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         self.T = self.T @ M
 
     @classmethod
-    def _convert_coords(cls, T_w2c: ArrayLike, target: CoordinateSystem = 'opengl') -> xp.ndarray:
-        """
-        Converts a world-to-camera matrix from OpenCV coordinate system to a 'target' coordinate system.
-
-        Args:
-            T_w2c: A world-to-camera matrix with OpenCV coordinate system
-            target: 'opencv', 'colmap', 'opengl', 'blender', 'nerf'
-        """
-        T = xp.asarray(T_w2c, dtype=xp_float)
-        mat = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
-        if mat is None:
-            raise ValueError(f"Unknown coordinate system: {target}")
-        return mat @ T
-
-    @classmethod
-    def from_format(cls, T: ArrayLike, source: CoordinateSystem, convention: ExtrinsicsConvention = 'w2c') -> 'Extrinsics':
+    def from_coordinate_system(
+            cls,
+            T: ArrayLike,
+            source: CoordinateSystem,
+            convention: ExtrinsicsConvention = 'w2c'
+        ) -> 'Extrinsics':
         """
         Creates an Extrinsics object from a matrix in a specific coordinate system.
 
@@ -359,13 +349,21 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             source: The coordinate system of the input matrix (e.g., 'nerf')
             convention: Whether input T is 'w2c' (default) or 'c2w'
         """
+
+        T_conversion = coordinate_systems.get(cast(CoordinateSystem, source.lower()))
+        if T_conversion is None:
+            raise ValueError(f"Unknown coordinate system: {source}")
+
         T_arr = xp.asarray(T, dtype=xp_float)
+
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
             T_w2c_source = invert_transform(T_arr)
         else:
             T_w2c_source = T_arr
-        # Apply the conversion matrix M on the left
-        T_internal = cls._convert_coords(T_w2c_source, source)
+
+        # Apply the conversion matrix on the left
+        T_internal = T_conversion @ T_w2c_source
+
         return cls(T=T_internal, convention='w2c')
 
     # ──────────────── (De)serialisation and copy ────────────────
