@@ -39,7 +39,7 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     ax.set_xlabel('X')
     ax.set_ylabel('Y')
     ax.set_zlabel('Z')
-    
+
     limits = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
     origin = np.mean(limits, axis=1)
     radius = 0.5 * np.max(np.abs(limits[:, 1] - limits[:, 0]))
@@ -56,7 +56,7 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
         plt.title(title)
 
     plt.tight_layout()
-    
+
     return ax
 
 
@@ -75,7 +75,7 @@ def draw_aabb(
     """Draws an Axis-Aligned Bounding Box in 3D."""
 
     ax = _init_plot(ax)
-        
+
     if not aabb:
         return ax
 
@@ -112,7 +112,7 @@ def draw_aabb(
     ax.scatter(*center, color=color, marker='+', s=50, alpha=0.5)
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -128,41 +128,41 @@ def draw_cameras(
     """Draws cameras in 3D."""
 
     ax = _init_plot(ax)
-
-    C = len(rig)
-
-    depth = rig.depths * frustum_scale if depth is None else depth
-    all_frustums = rig.frustum_corners(depth)
-
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
+    if depth is None:
+        depth = rig.depths * frustum_scale
+    else:
+        depth = np.atleast_1d(depth)
+        if len(depth) == 1:
+            depth = np.ones(len(rig), dtype=np.float32) * depth
+
+    corners_world = rig.frustum_corners(depth)
+    centers_world = rig.centers
+
     if colors is None:
-        colors = CUSTOM_COLORS * (C // len(CUSTOM_COLORS) + 1)
+        colors = CUSTOM_COLORS * (len(rig) // len(CUSTOM_COLORS) + 1)
 
     for i, cam in enumerate(rig):
         col = colors[i]
 
-        frustum_world = all_frustums[i, :4]  # corners
-        center_world = all_frustums[i, 4]    # centre/principal point projected
-        cam_origin = cam.center
-
         # Transform world -> mpl viz
-        frustum_viz = np.asarray(transform_points(frustum_world, view_transform))
-        center_viz = np.asarray(transform_points(cam_origin, view_transform))
+        frustum_viz = np.asarray(transform_points(corners_world[i, :4], view_transform))
+        center_viz = np.asarray(transform_points(centers_world[i][None, :], view_transform)[0])
 
         ax.scatter(*center_viz, color=col, s=20)
         ax.text(*center_viz, s=f" {rig.names[i]}", color=col, fontsize=8)
 
-        # Frustum face
+        # Frustum face (the rectangular base)
         face = Poly3DCollection([frustum_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
         ax.add_collection3d(face)
 
-        # Frustum edges
-        for p in frustum_viz[:-1]:
+        # Frustum edges (connect camera centre to corners)
+        for p in frustum_viz:
             ax.plot(*zip(center_viz, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -183,9 +183,12 @@ def draw_observations(
     points2d = xp.asarray(points2d)
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
-    C = len(rig)
-
-    depth = rig.depths * frustum_scale if depth is None else depth
+    if depth is None:
+        depth = rig.depths
+    else:
+        depth = np.atleast_1d(depth)
+        if len(depth) == 1:
+            depth = np.ones(len(rig), dtype=np.float32) * depth
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -203,7 +206,7 @@ def draw_observations(
 
         valid_2d = points2d[c][mask]
 
-        # Unproject to world space
+        # Unproject 2D points to the convergence plane
         pts_world = cam.unproject(valid_2d, depth=depth[c])
 
         # Transform world -> mpl viz
@@ -214,7 +217,7 @@ def draw_observations(
                    color=col, marker='x', s=10, alpha=0.9, depthshade=False)
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -257,7 +260,7 @@ def draw_points(
         ax.scatter(wx, wy, wz, c='red', marker='x', s=25, linewidth=2, zorder=100, label='Worst error')
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -284,15 +287,13 @@ def draw_rays(
     C, N = points2d.shape[:2]
 
     if depth is None:
-        _, depth = calculate_depths(rig.T_c2w, scale=1.0)
+        depth = rig.depths
     else:
         depth = np.atleast_1d(depth)
         if len(depth) == 1:
-            depth = np.ones(C, dtype=np.float32) * depth
+            depth = np.ones(len(rig), dtype=np.float32) * depth
 
-    # Transform target 3D points: world -> mpl viz
-    pts_3d_viz = transform_points(points3d, view_transform)
-    pts_3d_viz = np.asarray(pts_3d_viz)
+    pts_3d_viz = np.asarray(transform_points(points3d, view_transform))
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -300,16 +301,15 @@ def draw_rays(
     for c, cam in enumerate(rig):
         col = colors[c % len(colors)]
 
-        # Observation points in world space
-        # (the start of the ray on the image plane)
+        # Observation points on the convergence plane (usually far out)
+        # or on the visualization frustum plane if depth passed is small.
+        # But here we usually want to draw the line start->obs->3D.
         pts_obs_world = cam.unproject(points2d[c], depth=depth[c])
         cam_center_world = cam.center
 
         # Transform camera geometry from world -> mpl viz
-        pts_obs_viz = transform_points(pts_obs_world, view_transform)
-        pts_obs_viz = np.asarray(pts_obs_viz)
-        cam_center_viz = transform_points(cam_center_world[None, :], view_transform)[0]
-        cam_center_viz = np.asarray(cam_center_viz)
+        pts_obs_viz = np.asarray(transform_points(pts_obs_world, view_transform))
+        cam_center_viz = np.asarray(transform_points(cam_center_world[None, :], view_transform)[0])
 
         segments = []
         ray_ends = []
@@ -319,13 +319,16 @@ def draw_rays(
                 continue
 
             p_obs = pts_obs_viz[n]  # Point on frustum
-            p_tri = pts_3d_viz[n]  # 3D point (triangulated)
+            p_tri = pts_3d_viz[n]  # Actual 3D point (triangulated)
 
             if not np.isfinite(p_obs).all() or not np.isfinite(p_tri).all():
                 continue
 
-            # Calculate ray extension visually
-            # (draw from center -> observation -> (extended to distance of 3D point)
+            # Draw ray from camera -> through observation -> to 3D point
+            # 'p_obs' might be at 1 m, 'p_tri' at 5 m
+            # -> faint line for the whole ray, and a dot at p_tri
+
+            # Re-normalise direction visually to ensure alignment
             dist_to_tri = np.linalg.norm(p_tri - cam_center_viz)
 
             vec_ray = p_obs - cam_center_viz
@@ -349,7 +352,7 @@ def draw_rays(
             ax.scatter(re[:, 0], re[:, 1], re[:, 2], marker='.', s=100, alpha=0.5, edgecolors='none', facecolors=col)
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -373,11 +376,9 @@ def draw_object(
     # Transform points: object local -> world
     pts_local_h = homogenize(pts_local)
     pts_world_h = pts_local_h @ T_o2w.T
-    pts_world = pts_world_h[:, :3]
 
     # Transform world -> mpl visualisation
-    pts_viz = transform_points(pts_world, view_transform)
-    pts_viz = np.asarray(pts_viz)
+    pts_viz = np.asarray(transform_points(pts_world_h[:, :3], view_transform))
 
     ax.scatter(pts_viz[:, 0], pts_viz[:, 1], pts_viz[:, 2],
                c=color, s=20, marker='+', label=label, alpha=0.8)
@@ -397,8 +398,7 @@ def draw_object(
 
     # Transform axes: object local -> world and then world -> mpl visualisation
     axes_world_h = homogenize(axes_local) @ T_o2w.T[:, :3]
-    axes_viz = transform_points(axes_world_h[:, :3], view_transform)
-    axes_viz = np.asarray(axes_viz)
+    axes_viz = np.asarray(transform_points(axes_world_h[:, :3], view_transform))
 
     origin = axes_viz[0]
     ax.plot(*zip(origin, axes_viz[1]), color='r', linewidth=2)  # X
@@ -406,7 +406,7 @@ def draw_object(
     ax.plot(*zip(origin, axes_viz[3]), color='b', linewidth=2)  # Z
 
     ax = _finalize_plot(ax, title)
-    
+
     return ax
 
 
@@ -447,19 +447,20 @@ def visualise_calibration_scene(
 
     # Define view transform (matplotlib visualisation space)
     T_view = np.eye(4)
-    if orientation is not None and orientation == 'upright':
+    if orientation == 'upright':
         T_view[1, 1] = -1
         T_view[2, 2] = -1
     T_view = xp.asarray(T_view)
 
-    focal_point, depths = calculate_depths(rig.T_c2w, scale=frustum_scale)
+    # Draw elements
 
-    # Draw elements (T_view is passed down so they can transform world -> matplotlib viz at the end)
+    center_point = rig.convergence_point
+    viz_depths = rig.depths * frustum_scale
 
     if trust_volume is not None:
         draw_aabb(
             trust_volume,
-            center_point=focal_point,
+            center_point=center_point,
             view_transform=T_view,
             ax=ax
         )
@@ -487,7 +488,7 @@ def visualise_calibration_scene(
         draw_observations(
             points2d,
             rig,
-            depth=depths,
+            depth=viz_depths,
             visibility_mask=visibility_mask,
             view_transform=T_view,
             ax=ax
@@ -498,7 +499,7 @@ def visualise_calibration_scene(
             points2d,
             points3d,
             rig,
-            depth=depths,
+            depth=viz_depths,
             visibility_mask=visibility_mask,
             worst_point_idx=worst_point_idx,
             view_transform=T_view,
@@ -507,7 +508,7 @@ def visualise_calibration_scene(
 
     draw_cameras(
         rig,
-        depth=depths,
+        depth=viz_depths,
         view_transform=T_view,
         ax=ax
     )
@@ -522,13 +523,10 @@ def visualise_calibration_scene(
             errors = point_errors[i]
             valid = np.isfinite(errors)
             if valid.any():
-                mean_err = np.asarray(safe_nanmean(errors))
-                max_err = np.asarray(safe_nanmin(errors))
-                min_err = np.asarray(safe_nanmax(errors))
-
-                stats_text += (f"{cam_name:>10}: Mean={mean_err if np.isfinite(mean_err) else '-':.2f}, "
-                               f"Max={max_err if np.isfinite(max_err) else '-':.2f}, "
-                               f"Min={min_err if np.isfinite(min_err) else '-':.2f}\n")
+                mean_err = safe_nanmean(errors)
+                max_err = safe_nanmax(errors)
+                min_err = safe_nanmin(errors)
+                stats_text += (f"{cam_name:>10}: Mean={mean_err:.2f}, Max={max_err:.2f}, Min={min_err:.2f}\n")
             else:
                 stats_text += f"{cam_name:>10}: No observations\n"
 
@@ -607,66 +605,3 @@ def plot_metric_correlations(
     - std dev vs. error (is high error consistently high or just noisy?)
     """
 
-    mre = np.asarray(xp.asarray(metrics_dict.get('mre_per_point', [])))
-    para = np.asarray(xp.asarray(metrics_dict.get('parallax_score', [])))
-    track = np.asarray(xp.asarray(metrics_dict.get('observation_count', [])))
-    std = np.asarray(xp.asarray(metrics_dict.get('std_per_point', [])))
-
-    if len(mre) == 0:
-        print("No per-point metrics found to plot.")
-        return
-
-    mask = np.isfinite(mre)
-    if len(para) > 0: mask &= np.isfinite(para)
-    if len(track) > 0: mask &= np.isfinite(track)
-    if len(std) > 0: mask &= np.isfinite(std)
-
-    mre = mre[mask]
-    if len(para) > 0: para = para[mask]
-    if len(track) > 0: track = track[mask]
-    if len(std) > 0: std = std[mask]
-
-    fig, axes = plt.subplots(1, 3, figsize=figsize)
-
-    # Error vs. Parallax
-    if len(para) > 0:
-        axes[0].scatter(para, mre, s=5, alpha=0.4, c='teal')
-        axes[0].set_xlabel('Parallax score (higher is better)')
-        axes[0].set_ylabel('Mean Reprojection Error (px)')
-        axes[0].set_title('Error vs. Parallax')
-        axes[0].set_ylim(0, np.percentile(mre, 98))
-        axes[0].grid(True, alpha=0.3)
-    else:
-        axes[0].text(0.5, 0.5, "No parallax data", ha='center')
-
-    # Error vs. Observation count
-    if len(track) > 0:
-        unique_tracks = np.unique(track)
-        if len(unique_tracks) < 20:
-            data_to_plot = [mre[track == t] for t in unique_tracks]
-            axes[1].boxplot(data_to_plot, positions=unique_tracks, widths=0.6, showfliers=False)
-            axes[1].set_xlabel('Observation count (cameras)')
-            axes[1].set_ylabel('Mean Reprojection Error (px)')
-            axes[1].set_title('Error vs. Observation count')
-        else:
-            axes[1].scatter(track, mre, s=5, alpha=0.4, c='purple')
-    else:
-        axes[1].text(0.5, 0.5, "No obs. count data", ha='center')
-
-    # std vs. error
-    if len(std) > 0:
-        axes[2].scatter(mre, std, s=5, alpha=0.4, c='orange')
-        axes[2].set_xlabel('Mean Reprojection Error (px)')
-        axes[2].set_ylabel('std dev of Error (px)')
-        axes[2].set_title('Consistency check')
-        lim = max(np.percentile(mre, 98), np.percentile(std, 98))
-        axes[2].plot([0, lim], [0, lim], 'k--', alpha=0.5, label='y=x')
-        axes[2].set_xlim(0, lim)
-        axes[2].set_ylim(0, lim)
-        axes[2].grid(True, alpha=0.3)
-        axes[2].legend()
-    else:
-        axes[2].text(0.5, 0.5, "No std data", ha='center')
-
-    plt.tight_layout()
-    plt.show()
