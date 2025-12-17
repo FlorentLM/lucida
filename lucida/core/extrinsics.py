@@ -375,14 +375,14 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @synchronized
     def to_dict(self) -> dict:
         data = {
-            'T': np.array(self._T).tolist(),
-            'rvec': np.array(rotation_vector(self._T[:3, :3])).tolist(),
-            'tvec': np.array(self._T[:3, 3]).tolist(),
-            'center': np.array(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),
+            'T': np.asarray(self._T).tolist(),
+            'rvec': np.asarray(rotation_vector(self._T[:3, :3])).tolist(),
+            'tvec': np.asarray(self._T[:3, 3]).tolist(),
+            'center': np.asarray(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),
         }
 
         if self.covariance is not None:
-            data['covariance'] = np.array(self.covariance).tolist()
+            data['covariance'] = np.asarray(self.covariance).tolist()
 
         if self.stats:
             data['stats'] = self.stats

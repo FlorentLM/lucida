@@ -6,10 +6,9 @@ from collections import Counter
 from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.core.camera_model import CameraModel
-from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays,
-                             transform_vectors, fundamental_matrix, project_to_cameras,
-                             project_to_cameras_multi, triangulate, project_object_to_cameras, reprojection_metrics,
-                             intersect_rays, compute_bounds, align_rigid)
+from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
+                             project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
+                             triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid)
 
 
 @dataclass
@@ -35,8 +34,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _T_stack: xp.ndarray = field(init=False, repr=False)
     _D_stack: xp.ndarray = field(init=False, repr=False)
 
+    # Geometry Cache
     _enable_F_cache: bool = True
-    _F_matrix_cache: xp.ndarray = field(init=False, repr=False)
+    _F_matrix_cache: Optional[xp.ndarray] = field(init=False, repr=False)
+    _conv_point_cache: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
+    _depths_cache: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
 
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -148,9 +150,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # Check if this exact instance exists elsewhere in the rig
         existing_idx = self._iti.get(id(camera))
         if existing_idx is not None and existing_idx != idx:
-            raise ValueError(
-                f"Cannot set item: This camera instance is already at index {existing_idx}."
-            )
+            raise ValueError(f"Cannot set item: This camera instance is already at index {existing_idx}.")
 
         # Respect the new camera's name but ensure uniqueness
         if camera.name != old_cam.name:
@@ -174,7 +174,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @synchronized
     def __iter__(self) -> Iterator['CameraModel']:
-        # Return iterator over a snapshot to avoid issues if rig is modified during iteration
         return iter(self._cameras)
 
     def __contains__(self, cam: Union['CameraModel', str]):
@@ -191,9 +190,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 raise KeyError(f"Camera '{key}' not found.")
             return idx
         else:
-            n_cams = len(self)
-            if key >= n_cams:
-                raise KeyError(f"Index {key} is out of bounds in rig with {n_cams} cameras.")
+            if key >= len(self):
+                raise KeyError(f"Index {key} out of bounds.")
             return int(key)
 
     @synchronized
@@ -236,6 +234,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         if T_changed:
             self._T_stack = set_at(self._T_stack, (idx, slice(None), slice(None)), camera.T)
+            # Invalidate geometry cache
+            self._conv_point_cache = None
+            self._depths_cache = None
 
         if D_changed:
             d_flat = camera.D.flatten()
@@ -283,7 +284,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._T_stack = xp.stack([c.T for c in self._cameras], axis=0)
         self._build_distortion_stack()
 
-        # Capture versions *after* stack building so they are up to date
+        # Re-capture versions after stack property access (which might trigger updates)
         self._camera_versions = [
             (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
             for c in self._cameras
@@ -309,6 +310,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._T_stack = xp.zeros((0, 4, 4), dtype=xp_float)
         self._D_stack = xp.zeros((0, 1), dtype=xp_float)
         self._F_matrix_cache = xp.zeros((0, 0, 3, 3), dtype=xp_float)
+        self._conv_point_cache = None
+        self._depths_cache = None
 
     def _build_distortion_stack(self):
         """
@@ -350,14 +353,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Prevent adding the exact same object twice
         if id(camera) in self._iti:
-            warnings.warn(
-                f"Camera instance (name='{camera.name}') is already in the rig. "
-                "Ignoring add_camera request.",
-                UserWarning
-            )
+            warnings.warn(f"Camera instance (name='{camera.name}') is already in the rig. Ignoring.", UserWarning)
             return
 
-        # We pass the current set of names and the current length as the default index
         current_names = set(self._nti.keys())
         self._ensure_unique_name(camera, current_names, default_idx=len(self._cameras))
 
@@ -373,6 +371,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
         self._T_stack = xp.concatenate([self._T_stack, camera.T[None, ...]], axis=0)
+        self._conv_point_cache = None
+        self._depths_cache = None
 
         # Check distortion size compatibility
         d_flat = camera.D.flatten()
@@ -389,9 +389,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @mutates
     def remove_camera(self, key: Union[int, str]):
-        """
-        Removes a camera.
-        """
+        """Removes a camera."""
+
         idx = self._resolve_idx(key)
 
         self._cameras = self._cameras[:idx] + self._cameras[idx + 1:]
@@ -406,15 +405,17 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             if arr is None:
                 return None
 
-            parts = [
-                xp.take(arr, xp.arange(idx), axis=axis),
-                xp.take(arr, xp.arange(idx + 1, arr.shape[axis]), axis=axis)
-            ]
-            return xp.concatenate(parts, axis=axis)
+            return xp.concatenate(
+                [
+                    xp.take(arr, xp.arange(idx), axis=axis),
+                    xp.take(arr, xp.arange(idx + 1, arr.shape[axis]), axis=axis)
+                ], axis=axis)
 
         self._K_stack = _del(self._K_stack)
         self._T_stack = _del(self._T_stack)
         self._D_stack = _del(self._D_stack)
+        self._conv_point_cache = None
+        self._depths_cache = None
 
         if self._F_matrix_cache is not None:
             temp = _del(self._F_matrix_cache, axis=0)
@@ -430,19 +431,17 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Args:
             method: 'median' (default) or 'mean'
         """
+
         if not self._cameras:
             return
 
         # Ensure models are compatible
-        models = [c.intrinsics.distortion_model for c in self._cameras]
-        if len(set(models)) > 1:
-            raise ValueError(
-                f"Cannot uniformize intrinsics: Cameras have mixed distortion models: {set(models)}. "
-                "Ensure all cameras use the same model (e.g. 'standard') before uniformizing."
-            )
+        models = {c.intrinsics.distortion_model for c in self._cameras}
+        if len(models) > 1:
+            raise ValueError(f"Cannot uniformize intrinsics: Cameras have mixed distortion models: {models}.")
 
-        all_K = self._K_stack  # (N, 3, 3)
-        all_D = self._D_stack  # (N, D_len)
+        all_K = self._K_stack
+        all_D = self._D_stack
 
         if method == 'median':
             new_K = xp.median(all_K, axis=0)
@@ -454,18 +453,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             raise ValueError(f"Unknown method '{method}'. Use 'mean' or 'median'.")
 
         # Resolution: most frequent resolution
-        resolutions = [c.intrinsics.image_size for c in self._cameras]
-        res_counts = Counter(resolutions)
+        res_counts = Counter([c.intrinsics.image_size for c in self._cameras])
         target_res = res_counts.most_common(1)[0][0]
 
-        for i, cam in enumerate(self._cameras):
+        for cam in self._cameras:
             # Uniformize implies identical hardware obviously. If resolution mismatch then f will be wrong. Warn.
             if cam.intrinsics.image_size != target_res:
                 warnings.warn(
                     f"Camera '{cam.name}' resolution {cam.intrinsics.image_size} differs from "
                     f"target {target_res}. Focal length (pixels) might be invalid after uniformization."
                 )
-
             cam.intrinsics.K = new_K
             cam.intrinsics.D = new_D
             cam.intrinsics.image_size = target_res
@@ -492,11 +489,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         if cameras is None:
             return xp.arange(len(self), dtype=xp.int32)
-
-        indices = []
-        for c in cameras:
-            indices.append(self._resolve_idx(c))
-        return xp.array(indices, dtype=xp.int32)
+        return xp.array([self._resolve_idx(c) for c in cameras], dtype=xp.int32)
 
     def _expand_F_cache(self, new_cam: 'CameraModel'):
         """
@@ -508,25 +501,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             self._F_matrix_cache = xp.zeros((1, 1, 3, 3), dtype=xp_float)
             return
 
-        # Use raw stacks directly (excluding the just-added camera at the end)
-        K_all = self._K_stack[:-1]
+        K_all = self._K_stack[:-1]  # excludes the just-added camera at the end
         T_all = self._T_stack[:-1]
-
         K_new = new_cam.K[None, ...]
         T_new = new_cam.T[None, ...]
 
-        # F_row: src=new, dst=all (1, N, 3, 3)
-        F_row = fundamental_matrix(
-            (K_new[:, None, ...], K_all[None, :, ...]),
-            (T_new[:, None, ...], T_all[None, :, ...])
-        )
-
-        # F_col: src=all, dst=new (N, 1, 3, 3)
-        F_col = fundamental_matrix(
-            (K_all[:, None, ...], K_new[None, :, ...]),
-            (T_all[:, None, ...], T_new[None, :, ...])
-        )
-
+        F_row = fundamental_matrix((K_new[:, None], K_all[None, :]), (T_new[:, None], T_all[None, :]))
+        F_col = fundamental_matrix((K_all[:, None], K_new[None, :]), (T_all[:, None], T_new[None, :]))
         F_self = xp.zeros((1, 1, 3, 3), dtype=xp_float)
 
         top = xp.concatenate([self._F_matrix_cache, F_col], axis=1)
@@ -538,19 +519,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Updates row `idx` and col `idx` of the F-matrix tensor.
         Note: Caller must hold self._lock.
         """
-
-        # Update row (src=cam, dst=all)
         F_row = fundamental_matrix(
-            (cam.K[None, None, ...], self._K_stack[None, :, ...]),
-            (cam.T[None, None, ...], self._T_stack[None, :, ...])
+            (cam.K[None, None], self._K_stack[None, :]),
+            (cam.T[None, None], self._T_stack[None, :])
         )
-
-        # Update col (src=all, dst=cam)
         F_col = fundamental_matrix(
-            (self._K_stack[:, None, ...], cam.K[None, None, ...]),
-            (self._T_stack[:, None, ...], cam.T[None, None, ...])
+            (self._K_stack[:, None], cam.K[None, None]),
+            (self._T_stack[:, None], cam.T[None, None])
         )
-
         self._F_matrix_cache = set_at(self._F_matrix_cache, (idx, slice(None)), F_row[0])
         self._F_matrix_cache = set_at(self._F_matrix_cache, (slice(None), idx), F_col[:, 0])
 
@@ -577,9 +553,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def image_size(self) -> xp.ndarray:
-        """
-        Returns the image resolutions of all cameras as an (N, 2) array.
-        """
+        """Returns the image resolutions of all cameras as an (N, 2) array."""
         return xp.array([c.image_size for c in self._cameras], dtype=xp.int32)
 
     @property
@@ -608,10 +582,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @distortion_model.setter
     @mutates
     def distortion_model(self, model: str):
-        """
-        Batch updates the distortion model for all cameras in the rig.
-        Automatically pads/truncates distortion coefficients via CameraModel logic.
-        """
+        """Batch updates the distortion model for all cameras in the rig."""
         for cam in self._cameras:
             cam.intrinsics.distortion_model = model
 
@@ -635,20 +606,123 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # If cache is disabled, users probably shouldn't be asking for the *whole* tensor...
         warnings.warn("Computing full F-matrix tensor for large rig. This may be slow. It will not be kept in cache.")
         return fundamental_matrix(
-            K_pair=(self._K_stack[:, None, :, :], self._K_stack[None, :, :, :]),
-            T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
+            K_pair=(self._K_stack[:, None], self._K_stack[None, :]),
+            T_w2c_pair=(self.T[:, None], self.T[:, None])
         )
+
+    # ──────────────── Rig geometry & raycasting ────────────────
+
+    @property
+    @synchronized
+    def convergence_point(self) -> xp.ndarray:
+        """
+        The 3D point in world space where the optical axes of the cameras best intersect.
+        Represents the geometric 'centre of attention' of the rig.
+        """
+        self._ensure_synced()
+
+        if self._conv_point_cache is not None:
+            return self._conv_point_cache
+
+        # Optical axes are the Z axes of the camera coordinate systems.
+        # In world coordinates, this is the 3rd column of R_c2w (or 3rd row of R_w2c).
+        optical_axes = self.T[:, 2, :3]
+        centers = self.centers
+
+        self._conv_point_cache = intersect_rays(centers, optical_axes)
+        return self._conv_point_cache
+
+    focal_point = convergence_point
+
+    @property
+    @synchronized
+    def depths(self) -> xp.ndarray:
+        """
+        The distance from each camera centre to the rig's convergence point.
+        """
+        self._ensure_synced()
+
+        if self._depths_cache is not None:
+            return self._depths_cache
+
+        lookat = self.convergence_point
+        dists = xp.linalg.norm(self.centers - lookat, axis=1)
+
+        # Handle divergent cameras or degenerate cases where convergence is effectively at infinity
+        # or behind camera. Fallback to 1.0 if calculation seems weird (< 1mm)
+        dists = xp.where(dists < 1e-3, 1.0, dists)
+
+        self._depths_cache = dists
+        return self._depths_cache
+
+    @synchronized
+    def frustum_corners(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
+        """
+        Returns the 5 frustum corners (top-left, top-right, bottom-left, bottom-right, centre) in world coordinates.
+        Uses the estimated convergence depth for each camera if depth is not provided.
+
+        Returns:
+             frustums: (C, 5, 3)
+        """
+        self._ensure_synced()
+
+        if depth is None:
+            depth = self.depths
+
+        # Ensure depth is (C,)
+        depth = xp.asarray(depth)
+        if depth.ndim == 0:
+            depth = xp.broadcast_to(depth, (len(self),))
+
+        # 5 corners per camera (image_corners is (C, 5, 2))
+        corners_2d = xp.stack([c.intrinsics.image_corners for c in self._cameras])
+
+        # Unproject expects depth broadcastable to (C, 5)
+        # depth[:, None] -> (C, 1)
+        return self.unproject(corners_2d, depth[:, None])
+
+    @synchronized
+    def raycast(
+            self,
+            points2d: ArrayLike,
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None
+    ) -> Tuple[xp.ndarray, xp.ndarray]:
+        """
+        Converts 2D pixel coordinates into 3D rays in world coordinates for all cameras.
+        Returns:
+            origins: (C, 3)
+            directions: (C, N, 3)
+        """
+        self._ensure_synced()
+
+        idx = self._resolve_subset_indices(cameras)
+        T_subset = self._T_stack[idx]
+        K_subset = self._K_stack[idx]
+
+        points2d = xp.asarray(points2d)
+
+        # Ray directions in camera frame
+        ray_dirs_cam = pixels_to_rays(points2d, K_subset)  # (C, N, 3)
+
+        # Transform directions to world frame
+        R_w2c = T_subset[:, :3, :3]  # (C, 3, 3)
+        ray_dirs_world = xp.einsum('cij, ckj -> cki', R_w2c, ray_dirs_cam)
+
+        # Camera centers in world coordinates
+        origins = self.centers[idx]  # (C, 3)
+
+        return origins, ray_dirs_world
 
     # ──────────────── Rig exclusive properties ────────────────
 
     @property
     @synchronized
-    def cameras(self) -> Tuple[str, ...]:
+    def names(self) -> Tuple[str, ...]:
         return tuple(c.name for c in self)
 
     @property
     @synchronized
-    def names(self) -> Tuple['CameraModel', ...]:
+    def cameras(self) -> Tuple['CameraModel', ...]:
         return tuple(self._cameras)
 
     # Just a smol alias for convenience
@@ -679,9 +753,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
-        T_subset = self._T_stack[idx]
-        K_subset = self._K_stack[idx]
-        D_subset = self._D_stack[idx]
 
         points3d = xp.asarray(points3d)
         model = self.distortion_model
@@ -690,18 +761,18 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             # (N, 3) -> (C, N, 2)
             return project_to_cameras(
                 points3d,
-                T_w2c=T_subset,
-                K=K_subset,
-                D=D_subset,
+                T_w2c=self._T_stack[idx],
+                K=self._K_stack[idx],
+                D=self._D_stack[idx],
                 distortion_model=model
             )
         else:
             # (P, N, 3) -> (C, P, N, 2)
             return project_to_cameras_multi(
                 points3d,
-                T_w2c=T_subset,
-                K=K_subset,
-                D=D_subset,
+                T_w2c=self._T_stack[idx],
+                K=self._K_stack[idx],
+                D=self._D_stack[idx],
                 distortion_model=model
             )
 
@@ -726,20 +797,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
-        T_subset = self._T_stack[idx]
-        K_subset = self._K_stack[idx]
-        D_subset = self._D_stack[idx]
-
-        points2d = xp.asarray(points2d)
-        model = self.distortion_model
 
         return triangulate(
-            points2d=points2d,
-            T_w2c=T_subset,
-            K=K_subset,
-            D=D_subset,
+            points2d=xp.asarray(points2d),
+            T_w2c=self._T_stack[idx],
+            K=self._K_stack[idx],
+            D=self._D_stack[idx],
             weights=weights,
-            distortion_model=model
+            distortion_model=self.distortion_model
         )
 
     @synchronized
@@ -761,55 +826,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
-        K_subset = self._K_stack[idx]
-        D_subset = self._D_stack[idx]
-
-        points2d = xp.asarray(points2d)
-        model = self.distortion_model
 
         return undistort(
-            points2d=points2d,
-            K=K_subset,
-            D=D_subset,
-            distortion_model=model
+            points2d=xp.asarray(points2d),
+            K=self._K_stack[idx],
+            D=self._D_stack[idx],
+            distortion_model=self.distortion_model
         )
-
-    @synchronized
-    def raycast(
-            self,
-            points2d: ArrayLike,
-            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None
-    ) -> Tuple[xp.ndarray, xp.ndarray]:
-        """
-        Converts 2D pixel coordinates into 3D rays in world coordinates for all cameras.
-
-        Args:
-            points2d: Pixel coordinates (C, N, 2)
-            cameras: Optional, subset of cameras to use
-
-        Returns:
-            origins: Ray origins in world coordinates (C, 3)
-            directions: Normalised ray direction vectors in world coordinates (C, N, 3)
-        """
-        self._ensure_synced()
-
-        idx = self._resolve_subset_indices(cameras)
-        T_subset = self._T_stack[idx]
-        K_subset = self._K_stack[idx]
-
-        points2d = xp.asarray(points2d)
-
-        # Ray directions in camera frame
-        ray_dirs_cam = pixels_to_rays(points2d, K_subset)  # (C, N, 3)
-
-        # Transform directions to world frame
-        T_c2w = invert_transform(T_subset)
-        ray_dirs_world = transform_vectors(ray_dirs_cam, T_c2w)  # (C, N, 3)
-
-        # Camera centers in world coordinates
-        origins = self.centers  # (C, 3)
-
-        return origins, ray_dirs_world
 
     @synchronized
     def F_between(
@@ -950,21 +973,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
-        T_subset = self._T_stack[idx]
-        K_subset = self._K_stack[idx]
-        D_subset = self._D_stack[idx]
-
-        object_points3d = xp.asarray(object_points3d)
-        T_o2w = xp.asarray(T_o2w)
-        model = self.distortion_model
 
         return project_object_to_cameras(
-            object_points3d=object_points3d,
-            T_w2c=T_subset,
-            T_o2w=T_o2w,
-            K=K_subset,
-            D=D_subset,
-            distortion_model=model
+            object_points3d=xp.asarray(object_points3d),
+            T_w2c=self._T_stack[idx],
+            T_o2w=xp.asarray(T_o2w),
+            K=self._K_stack[idx],
+            D=self._D_stack[idx],
+            distortion_model=self.distortion_model
         )
 
     @synchronized
@@ -988,22 +1004,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
-        T_subset = self._T_stack[idx]
-        K_subset = self._K_stack[idx]
-        D_subset = self._D_stack[idx]
-
-        points2d = xp.asarray(points2d)
-        model = self.distortion_model
-
-        T_c2w = invert_transform(T_subset)
 
         return unproject(
-            points2d=points2d,
+            points2d=xp.asarray(points2d),
             depth=depth,
-            K=K_subset,
-            T_c2w=T_c2w,
-            D=D_subset,
-            distortion_model=model
+            K=self._K_stack[idx],
+            T_c2w=invert_transform(self._T_stack[idx]),
+            D=self._D_stack[idx],
+            distortion_model=self.distortion_model
         )
 
     @synchronized
@@ -1047,11 +1055,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if points2d is not None:
             points2d = xp.asarray(points2d)
 
-            weights = xp.asarray(weights) if weights is not None else None
-
             points3d = self.triangulate(
                 points2d=points2d,
-                weights=weights,
+                weights=xp.asarray(weights) if weights is not None else None,
             )
 
             # Compute errors for filtering
@@ -1075,49 +1081,30 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             if frustum_depth_range is not None:
                 z_min, z_max = frustum_depth_range
             else:
-                # Estimate scene center by intersecting optical axes
-                centers_2d = xp.stack([c.intrinsics.c for c in self._cameras])  # (C, 2)
-                scene_center = self.intersect_rays(centers_2d)  # (3,)
+                avg_depth = xp.median(self.depths)
+                z_min, z_max = avg_depth * 0.2, avg_depth * 2.0
 
-                # Measure avg distance from cameras to this center
-                dists = xp.linalg.norm(self.centers - scene_center, axis=1)
-                avg_dist = xp.median(dists)
-
-                if avg_dist < 1e-3:
-                    # Cameras might be inside the object or completely divergent
-                    # Fallback to arbitrary scaling if convergence fails
-                    avg_dist = 10.0
-
-                z_min = avg_dist * 0.2
-                z_max = avg_dist * 2.0
-
-            # Cast rays from the 4 corners of every camera at various depths
-            # and verify which ones lie inside the frustums of other cameras.
-
-            candidate_points = []
+            # Generate candidate points using cached frustum geometry
+            # Get corners at various depth slices
             depth_steps = xp.linspace(z_min, z_max, num=5)
 
-            for cam in self._cameras:
+            # Use raycast on corners directly
+            corners_2d = xp.stack([c.intrinsics.image_corners[:4] for c in self._cameras])  # (C, 4, 2)
+            origins, directions = self.raycast(corners_2d)  # O: (C, 3), D: (C, 4, 3)
 
-                # Unproject to 3D rays (origins, directions)
-                _, rays_d = cam.raycast(cam.image_corners)  # (5, 3)
-                ray_o = cam.extrinsics.center  # (3,)
+            candidates = []
+            for z in depth_steps:
+                # P = O + D * z
+                pts = origins[:, None, :] + directions * z  # (C, 4, 3)
+                candidates.append(pts.reshape(-1, 3))
 
-                # Create 3D points along rays
-                # (5, 1, 3) + (5, 3) * (1, D, 1) -> (5, D, 3)
-                pts_along_rays = ray_o + rays_d[:, None, :] * depth_steps[None, :, None]
-                candidate_points.append(pts_along_rays.reshape(-1, 3))
+            all_candidates = xp.concatenate(candidates, axis=0)
 
-            all_candidates = xp.concatenate(candidate_points, axis=0) # shape (total_candidates, 3)
-
-            # Filter: which points are visible by X% of cameras?
-            proj = self.project(all_candidates)
+            # Filter visibility
+            proj = self.project(all_candidates)  # (C, N, 2)
             visibility_counts = xp.sum(xp.isfinite(proj[..., 0]).astype(xp.float32), axis=0)
 
-            # Apply threshold
-            required_counts = len(self) * frustum_overlap_threshold
-            required_counts = max(required_counts, 2.0)  # ensure at least 2 cameras if threshold yields 0 or 1
-
+            required_counts = max(len(self) * frustum_overlap_threshold, 2.0) # ensure at least 2 cameras if threshold yields 0 or 1
             survivors = all_candidates[visibility_counts >= required_counts]
 
             if survivors.shape[0] == 0:
@@ -1160,24 +1147,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         scene_min = xp.array([sb['x'][0], sb['y'][0], sb['z'][0]], dtype=xp_float)
         scene_max = xp.array([sb['x'][1], sb['y'][1], sb['z'][1]], dtype=xp_float)
 
-        cam_centers = self.centers  # (C, 3)
+        points = xp.concatenate([self.centers, scene_min[None, :], scene_max[None, :]], axis=0)
 
-        # Combine scene extents and camera centres
-        points_to_bound = xp.concatenate([
-            cam_centers,
-            scene_min[None, :],
-            scene_max[None, :]
-        ], axis=0)
+        g_min = xp.min(points, axis=0)
+        g_max = xp.max(points, axis=0)
 
-        g_min = xp.min(points_to_bound, axis=0)
-        g_max = xp.max(points_to_bound, axis=0)
-
-        # Apply padding
         if padding > 0:
             # Avoid zero-span issues (single point)
-            span = g_max - g_min
-            span = xp.where(span < 1e-6, 1.0, span)
-
+            span = xp.maximum(g_max - g_min, 1e-6)
             g_min -= span * padding
             g_max += span * padding
 
@@ -1218,45 +1195,33 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         P_other = other_rig.triangulate(points2d_other, weights=weights_other) # 'other' world coordinates
 
         # We need points that successfully triangulated in *both* rigs
-        valid_ref = xp.all(xp.isfinite(P_ref), axis=-1)
-        valid_other = xp.all(xp.isfinite(P_other), axis=-1)
-        valid_both = valid_ref & valid_other
+        valid_both = xp.all(xp.isfinite(P_ref), axis=-1) & xp.all(xp.isfinite(P_other), axis=-1)
 
         if xp.sum(valid_both.astype(xp.float32)) < 3:
-            raise ValueError("Not enough common valid 3D points to align rigs (need at least 3).")
+            raise ValueError("Not enough common valid 3D points to align rigs.")
 
-        P_ref_clean = P_ref[valid_both]
-        P_other_clean = P_other[valid_both]
+        R_align, t_align = align_rigid(P_other[valid_both], P_ref[valid_both])
 
-        # Compute rigid transform (Kabsch algorithm)
-        R_align, t_align = align_rigid(P_other_clean, P_ref_clean)
-
-        # Construct 4x4 matrix M (target -> self)
         M = xp.eye(4, dtype=xp_float)
         M = set_at(M, (slice(3), slice(3)), R_align)
         M = set_at(M, (slice(3), 3), t_align)
 
-        # Create new aligned rig
         aligned_rig = other_rig.copy()
-
-        M_inv = invert_transform(M)
-        with aligned_rig.locked():
-            for cam in aligned_rig:
-                cam.T = cam.T @ M_inv
-
+        aligned_rig.transform(invert_transform(M))  # Transform rig via inverse of coordinate transform
         return aligned_rig
 
     # ──────────────── Coord changes ────────────────
 
     @mutates
     def transform(self, matrix: ArrayLike) -> None:
-        """
-        Applies a rigid transformation to the entire rig in-place.
-        """
+        """Applies a rigid transformation to the entire rig in-place."""
+
         M = xp.asarray(matrix, dtype=xp_float)
 
         for cam in self._cameras:
             cam.transform(M)
+        self._conv_point_cache = None
+        self._depths_cache = None
 
     @mutates
     def set_origin(
@@ -1279,14 +1244,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Case A: Scene center (look-at point)
         if isinstance(target, str) and target == 'scene':
-            pp = xp.stack([cam.c for cam in self._cameras])
-            scene_center = self.intersect_rays(pp)
+            center = self.convergence_point
 
             M = xp.eye(4, dtype=xp_float)
-            M[:3, 3] = scene_center
+            M = set_at(M, (slice(3), 3), center)
 
-            self.transform(M)
-            self.metadata['origin'] = f"lookat:{scene_center.tolist()}"
+            self.metadata['origin'] = f"lookat:{center.tolist()}"
 
         # Case B: Specific camera (by object, name, or index)
         elif isinstance(target, (str, int, CameraModel)):
@@ -1315,13 +1278,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         elif len(target) == 3:
             vec = xp.asarray(target, dtype=xp_float)
             M = xp.eye(4, dtype=xp_float)
-            M[:3, 3] = vec
+            M = set_at(M, (slice(3), 3), vec)
 
             self.transform(M)
             self.metadata['origin'] = f"coords:{vec.tolist()}"
 
         else:
-            raise ValueError(f"Unknown target type for set_origin: {target}")
+            raise ValueError(f"Unknown target type: {target}")
 
         return invert_transform(M) if return_transform else None
 
@@ -1329,9 +1292,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @synchronized
     def to_dict(self) -> dict:
-        data = {
-            'cameras': [cam.to_dict() for cam in self._cameras]
-        }
+        data = {'cameras': [cam.to_dict() for cam in self._cameras]}
 
         if self.metadata:
             data['metadata'] = self.metadata

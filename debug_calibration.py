@@ -130,6 +130,7 @@ if __name__ == "__main__":
         orientation='upright',
         title=f"3D Scene (Frame {frame_idx})"
     )
+    plt.show()
 
     # Correlation dashboard
     plot_metric_correlations(metrics_dict)
@@ -153,5 +154,3 @@ if __name__ == "__main__":
         cmap='turbo',
         vmax=5.0  # clip extreme outliers for better contrast
     )
-
-    plt.show()

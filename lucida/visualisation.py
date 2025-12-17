@@ -2,22 +2,28 @@ from typing import Optional, Any, Dict, Sequence, Tuple
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 
 from lucida import CameraRig
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import intersect_rays, transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
+from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
 
 CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2', '#073b4c', '#ee6c4d']
 
 
-def truncate_colormap(cmap, minval: float = 0.0, maxval: float = 1.0, n: int = 100):
-    import matplotlib.colors as colors
-    return colors.LinearSegmentedColormap.from_list(
-        f'trunc({cmap.name},{minval:.2f},{maxval:.2f})',
-        cmap(np.linspace(minval, maxval, n))
+def truncate_colormap(
+        colormap: 'LinearSegmentedColormap',
+        min: float = 0.0,
+        max: float = 1.0,
+        n: int = 100
+    ) -> 'LinearSegmentedColormap':
+
+    return LinearSegmentedColormap.from_list(
+        f'trunc({colormap.name},{min:.2f},{max:.2f})',
+        colormap(np.linspace(min, max, n))
     )
 
 
@@ -54,33 +60,11 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     return ax
 
 
-# Tiny geometry helper
-
-def calculate_depths(T_c2w: ArrayLike, scale: float = 0.5) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Calculates the focal point, and the depth for each camera frustum relative to the focal point.
-    (intersects rays to find scene center in world space)
-    """
-
-    T_c2w = xp.asarray(T_c2w)
-    centers = T_c2w[:, :3, 3]
-    axes = T_c2w[:, :3, 2]
-
-    focal_point = intersect_rays(centers, axes)
-
-    diffs = centers - focal_point
-    dists = xp.linalg.norm(diffs, axis=1)
-
-    depths = dists * scale
-    depths = xp.where(depths < 1e-3, 1.0, depths)
-
-    return np.asarray(focal_point), np.asarray(depths)
+# ──────────────── 3D plots for the geometry ────────────────
 
 
-# Plotting functions
-
-def draw_trust_volume(
-        trust_volume: Dict[str, Any],
+def draw_aabb(
+        aabb: Dict[str, Any],
         center_point: Optional[ArrayLike] = None,
         color: str = '#96d895',
         alpha: float = 0.05,
@@ -88,26 +72,27 @@ def draw_trust_volume(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
+    """Draws an Axis-Aligned Bounding Box in 3D."""
 
     ax = _init_plot(ax)
         
-    if not trust_volume:
+    if not aabb:
         return ax
 
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
-    if np.isscalar(list(trust_volume.values())[0]):
+    if np.isscalar(list(aabb.values())[0]):
         # Relative extents: Center around the focal point
         cx, cy, cz = xp.asarray(center_point) if center_point is not None else xp.array([0, 0, 0])
-        sx, sy, sz = trust_volume['x'], trust_volume['y'], trust_volume['z']
+        sx, sy, sz = aabb['x'], aabb['y'], aabb['z']
         min_x, max_x = cx - sx / 2, cx + sx / 2
         min_y, max_y = cy - sy / 2, cy + sy / 2
         min_z, max_z = cz - sz / 2, cz + sz / 2
     else:
         # Absolute coordinates
-        min_x, max_x = trust_volume['x']
-        min_y, max_y = trust_volume['y']
-        min_z, max_z = trust_volume['z']
+        min_x, max_x = aabb['x']
+        min_y, max_y = aabb['y']
+        min_z, max_z = aabb['z']
 
     corners = np.array([
         [min_x, min_y, min_z], [max_x, min_y, min_z], [max_x, max_y, min_z], [min_x, max_y, min_z],
@@ -140,20 +125,14 @@ def draw_cameras(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
-    """
-    Draws camera frustums.
-    """
+    """Draws cameras in 3D."""
 
     ax = _init_plot(ax)
 
     C = len(rig)
 
-    if depth is None:
-        _, depth = calculate_depths(rig.T_c2w, scale=frustum_scale)
-    else:
-        depth = np.atleast_1d(depth)
-        if len(depth) == 1:
-            depth = np.ones(C, dtype=np.float32) * depth
+    depth = rig.depths * frustum_scale if depth is None else depth
+    all_frustums = rig.frustum_corners(depth)
 
     view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
 
@@ -163,15 +142,13 @@ def draw_cameras(
     for i, cam in enumerate(rig):
         col = colors[i]
 
-        # Returns (5, 3) in world space
-        frustum_world = cam.unproject(cam.image_corners[:4], depth=depth[i])
-        center_world = cam.center
+        frustum_world = all_frustums[i, :4]  # corners
+        center_world = all_frustums[i, 4]    # centre/principal point projected
+        cam_origin = cam.center
 
         # Transform world -> mpl viz
-        frustum_viz = transform_points(frustum_world, view_transform)
-        center_viz = transform_points(center_world[None, :], view_transform)[0]
-        frustum_viz = np.asarray(frustum_viz)
-        center_viz = np.asarray(center_viz)
+        frustum_viz = np.asarray(transform_points(frustum_world, view_transform))
+        center_viz = np.asarray(transform_points(cam_origin, view_transform))
 
         ax.scatter(*center_viz, color=col, s=20)
         ax.text(*center_viz, s=f" {rig.names[i]}", color=col, fontsize=8)
@@ -199,9 +176,7 @@ def draw_observations(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
-    """
-    Draws 2D observations projected onto the 3D frustum planes.
-    """
+    """Draws 2D observations projected onto the 3D frustum planes."""
 
     ax = _init_plot(ax)
 
@@ -210,12 +185,7 @@ def draw_observations(
 
     C = len(rig)
 
-    if depth is None:
-        _, depth = calculate_depths(rig.T_c2w, scale=1.0)
-    else:
-        depth = np.atleast_1d(depth)
-        if len(depth) == 1:
-            depth = np.ones(C, dtype=np.float32) * depth
+    depth = rig.depths * frustum_scale if depth is None else depth
 
     if colors is None:
         colors = CUSTOM_COLORS
@@ -257,6 +227,7 @@ def draw_points(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None,
 ) -> Axes3D:
+    """Draws 3D points."""
 
     ax = _init_plot(ax)
 
@@ -275,7 +246,7 @@ def draw_points(
             if errors.ndim == 2:
                 errors = safe_nanmean(errors, axis=0)
 
-            cmap = truncate_colormap(plt.cm.brg, 0.45, 1.0).reversed()
+            cmap = truncate_colormap(colormap=plt.cm.brg, min=0.45, max=1.0).reversed()
             norm = matplotlib.colors.Normalize(vmin=0, vmax=5.0)
             ax.scatter(xs, ys, zs, c=errors, cmap=cmap, norm=norm, s=10, alpha=1.0, label='3D points')
     else:
@@ -302,9 +273,7 @@ def draw_rays(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
-    """
-     Draws the camera rays extending to the depth of the 3D point.
-    """
+    """Draws the camera rays extending to the depth of the 3D point."""
 
     ax = _init_plot(ax)
 
@@ -393,9 +362,7 @@ def draw_object(
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
-    """
-    Draws a rigid object (e.g. calibration pattern) based on local points and a pose T_o2w.
-    """
+    """Draws an object (e.g. calibration pattern) based on local points and a pose (T_o2w)."""
 
     ax = _init_plot(ax)
 
@@ -459,7 +426,7 @@ def visualise_calibration_scene(
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
-    Main entry point for visualising the calibration scene.
+    Draws the entire calibration scene.
 
     Args:
         rig: The CameraRig object.
@@ -487,10 +454,10 @@ def visualise_calibration_scene(
 
     focal_point, depths = calculate_depths(rig.T_c2w, scale=frustum_scale)
 
-    # Draw elements (T_view is passed down so they can transform world -> mpl viz at the end)
+    # Draw elements (T_view is passed down so they can transform world -> matplotlib viz at the end)
 
     if trust_volume is not None:
-        draw_trust_volume(
+        draw_aabb(
             trust_volume,
             center_point=focal_point,
             view_transform=T_view,
@@ -573,6 +540,9 @@ def visualise_calibration_scene(
     return ax
 
 
+# ──────────────── Metrics and stats ────────────────
+
+
 def plot_spatial_metric(
         points3d: ArrayLike,
         metric_values: ArrayLike,
@@ -583,13 +553,12 @@ def plot_spatial_metric(
         figsize: Tuple[int, int] = (15, 5)
 ) -> None:
     """
-    Plots the 3D point cloud projected onto XY, XZ, and YZ planes,
-    colored by the provided metric values. Useful for finding spatial patterns in errors.
+    Plots the 3D point cloud projected onto XY, XZ, and YZ planes, coloured by the provided metric values.
+    Useful for finding spatial patterns in errors.
     """
     pts = np.asarray(points3d)
     vals = np.asarray(metric_values)
 
-    # Handle nan in values by masking
     mask = np.isfinite(vals) & np.isfinite(pts).all(axis=-1)
     pts = pts[mask]
     vals = vals[mask]
@@ -672,7 +641,6 @@ def plot_metric_correlations(
 
     # Error vs. Observation count
     if len(track) > 0:
-        # Boxplot is better for discrete X
         unique_tracks = np.unique(track)
         if len(unique_tracks) < 20:
             data_to_plot = [mre[track == t] for t in unique_tracks]
@@ -685,13 +653,12 @@ def plot_metric_correlations(
     else:
         axes[1].text(0.5, 0.5, "No obs. count data", ha='center')
 
-    # 3. Std vs Error
+    # std vs. error
     if len(std) > 0:
         axes[2].scatter(mre, std, s=5, alpha=0.4, c='orange')
         axes[2].set_xlabel('Mean Reprojection Error (px)')
         axes[2].set_ylabel('std dev of Error (px)')
         axes[2].set_title('Consistency check')
-        # Add y=x line
         lim = max(np.percentile(mre, 98), np.percentile(std, 98))
         axes[2].plot([0, lim], [0, lim], 'k--', alpha=0.5, label='y=x')
         axes[2].set_xlim(0, lim)
