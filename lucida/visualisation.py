@@ -642,6 +642,8 @@ def plot_intrinsics(
     grid_steps: int = 25,
     arrow_scale: Optional[float] = None,
     alpha: float = 0.5,
+    vmin: Optional[float] = 0.0,
+    vmax: Optional[float] = 0.65,
     figsize: tuple = (12, 9)
     ):
     """
@@ -716,8 +718,9 @@ def plot_intrinsics(
         ideal_pts = np.stack([u.ravel(), v.ravel()], axis=1)
         distorted_pts = np.asarray(intrinsics.distort(ideal_pts))
 
-        du = distorted_pts[:, 0] - ideal_pts[:, 0]
-        dv = distorted_pts[:, 1] - ideal_pts[:, 1]
+        d = distorted_pts - ideal_pts
+        du = d[:, 0]
+        dv = d[:, 1]
         max_dist = np.max(np.sqrt(du ** 2 + dv ** 2))
 
         # Auto-scale arrows if not provided:
@@ -725,6 +728,12 @@ def plot_intrinsics(
         if arrow_scale is None:
             target_len = w * 0.03
             arrow_scale = 1.0 if max_dist < 1e-6 else (target_len / max_dist)
+
+        if vmin is None:
+            vmin = np.nanpercentile(np.abs(d), 2)  # robust min
+
+        if vmax is None:
+            vmax = np.nanpercentile(np.abs(d), 98)  # robust max
 
         fig, ax = plt.subplots(figsize=figsize)
 
@@ -735,7 +744,7 @@ def plot_intrinsics(
         dense_distorted = np.asarray(intrinsics.distort(dense_ideal))
         dense_dist = np.linalg.norm(dense_distorted - dense_ideal, axis=1).reshape((dense_steps, dense_steps))
 
-        im = ax.imshow(dense_dist, extent=(0, w, h, 0), origin='upper', cmap='magma', alpha=0.9)
+        im = ax.imshow(dense_dist, extent=(0, w, h, 0), origin='upper', cmap='magma', alpha=0.9, vmin=vmin, vmax=vmax)
 
         # Match colorbar height
         divider = make_axes_locatable(ax)
