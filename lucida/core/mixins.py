@@ -633,7 +633,7 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @property
     def _is_set_extrinsics(self) -> bool:
-        return self._is_valid_extrinsics and bool(xp.allclose(self.T, self._identity, atol=1e-6))
+        return self._is_valid_extrinsics and not bool(xp.allclose(self.T, self._identity, atol=1e-6))
 
 
 class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):

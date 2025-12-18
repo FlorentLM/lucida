@@ -308,7 +308,6 @@ class MultiviewCalibrationTool:
         """
 
         positioned_cams = self.positioned_mask
-        print(positioned_cams)
 
         # Can't do anything if the origin is not established
         # (but the init should have taken care of this, this just hsandles edge cases where a reset happened)
