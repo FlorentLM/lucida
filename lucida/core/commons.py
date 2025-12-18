@@ -110,10 +110,10 @@ class SensorConverter:
         # Try exact match (case insensitive)
         for name, dims in self.sensors.items():
             if self._clean_str(name) == clean_key:
-                return (*dims, math.sqrt(dims[0] ** 2 + dims[1] ** 2))
+                return *dims, math.sqrt(dims[0] ** 2 + dims[1] ** 2)
 
         # Try parsing "width x height" format
-        dims_match = re.search(r'([\d\.]+)\s*x\s*([\d\.]+)', identifier)
+        dims_match = re.search(r'([\d\.]+)\s*(,|;|\*|x)\s*([\d\.]+)', identifier)
         if dims_match:
             w = float(dims_match.group(1))
             h = float(dims_match.group(2))
@@ -135,7 +135,7 @@ class SensorConverter:
             w = diag_mm * 0.8  # cos(arctan(3/4))
             h = diag_mm * 0.6  # sin(arctan(3/4))
 
-            return (round(w, 2), round(h, 2), round(diag_mm, 2))
+            return round(w, 2), round(h, 2), round(diag_mm, 2)
 
         except ValueError:
             raise ValueError(f"Could not parse sensor string: {identifier}")
