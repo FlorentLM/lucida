@@ -156,3 +156,4 @@ if __name__ == "__main__":
 
     for cam in rig:
         viz.plot_parameter_correlations(cam)
+        viz.plot_intrinsics(cam)

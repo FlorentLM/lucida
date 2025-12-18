@@ -1,12 +1,15 @@
-from typing import Optional, Any, Dict, Sequence, Tuple
+from pathlib import Path
+from typing import Optional, Any, Dict, Sequence, Tuple, Union
 import numpy as np
+import cv2
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-from lucida import CameraRig, CameraModel
+from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
 from lucida.core.commons import coordinate_systems, dist_coeffs_names, CoordinateSystem
 from lucida.geometry.backend import xp, ArrayLike
@@ -631,8 +634,139 @@ def draw_calibration_scene(
     return ax
 
 
-# ──────────────── Metrics and stats ────────────────
+# ──────────────── Visualise intrinsics ────────────────
 
+def plot_intrinsics(
+    intrinsics_or_camera: Union['Intrinsics', 'CameraModel'],
+    image_path: Optional[Union[str, Path]] = None,
+    grid_steps: int = 25,
+    arrow_scale: Optional[float] = None,
+    alpha: float = 0.5,
+    figsize: tuple = (12, 9)
+    ):
+    """
+    Visualises the camera intrinsics distortion.
+
+    If image_path is provided:
+        Displays the undistorted image with a straight grid overlay.
+    If image_path is None:
+        Displays a quiver plot (vector field) and heatmap of the distortion.
+    """
+
+    if isinstance(intrinsics_or_camera, CameraModel):
+        intrinsics = intrinsics_or_camera.intrinsics
+        name = intrinsics_or_camera.name
+    else:
+        intrinsics = intrinsics_or_camera
+        name = None
+
+    w, h = intrinsics_or_camera.image_size
+    model = intrinsics_or_camera.distortion_model
+
+    # Image Mode: undistort and check straightness
+    if image_path:
+
+        img = cv2.imread(str(image_path))
+        if img is None:
+            raise FileNotFoundError(f"Could not load image at {image_path}")
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+        # Generate the undistortion map using the intrinsics objects's logic
+        u, v = np.meshgrid(np.arange(w), np.arange(h))
+        dst_points = np.stack([u.ravel(), v.ravel()], axis=1)
+        # Find where each 'ideal' pixel came from in the 'distorted' image
+        src_points = np.asarray(intrinsics_or_camera.distort(dst_points)).astype(np.float32)
+
+        map_x = src_points[:, 0].reshape((h, w))
+        map_y = src_points[:, 1].reshape((h, w))
+
+        # Remap the image (undistort)
+        undistorted_img = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR)
+
+        fig, ax = plt.subplots(figsize=figsize)
+
+        ax.imshow(undistorted_img)
+
+        # Overlay a faint, perfectly straight grid
+        x_grid = np.linspace(0, w, grid_steps)
+        y_grid = np.linspace(0, h, grid_steps)
+
+        for x in x_grid:
+            ax.axvline(x, color='cyan', linewidth=0.5, alpha=alpha)
+        for y in y_grid:
+            ax.axhline(y, color='cyan', linewidth=0.5, alpha=alpha)
+
+        camera_name = f' (camera {name})' if name else ''
+        plt.title(f"Undistorted image{camera_name}: {model} model")
+
+        # image size in bottom left
+        ax.text(0.01, -0.02, f"Resolution: {w} x {h}", transform=ax.transAxes,
+                fontsize=10, color='gray', verticalalignment='top')
+
+        plt.axis('off')
+        plt.show()
+
+    # Vector mode: Quiver and heatmap
+    else:
+        # Create grid for vectors
+        u, v = np.meshgrid(
+            np.linspace(0, w, grid_steps),
+            np.linspace(0, h, grid_steps)
+        )
+        ideal_pts = np.stack([u.ravel(), v.ravel()], axis=1)
+        distorted_pts = np.asarray(intrinsics.distort(ideal_pts))
+
+        du = distorted_pts[:, 0] - ideal_pts[:, 0]
+        dv = distorted_pts[:, 1] - ideal_pts[:, 1]
+        max_dist = np.max(np.sqrt(du ** 2 + dv ** 2))
+
+        # Auto-scale arrows if not provided:
+        # Longest arrow should be roughly 3% of the image width to be visible
+        if arrow_scale is None:
+            target_len = w * 0.03
+            arrow_scale = 1.0 if max_dist < 1e-6 else (target_len / max_dist)
+
+        fig, ax = plt.subplots(figsize=figsize)
+
+        # Heatmap
+        dense_steps = 150
+        ud, vd = np.meshgrid(np.linspace(0, w, dense_steps), np.linspace(0, h, dense_steps))
+        dense_ideal = np.stack([ud.ravel(), vd.ravel()], axis=1)
+        dense_distorted = np.asarray(intrinsics.distort(dense_ideal))
+        dense_dist = np.linalg.norm(dense_distorted - dense_ideal, axis=1).reshape((dense_steps, dense_steps))
+
+        im = ax.imshow(dense_dist, extent=(0, w, h, 0), origin='upper', cmap='magma', alpha=0.9)
+
+        # Match colorbar height
+        divider = make_axes_locatable(ax)
+        cax = divider.append_axes("right", size="3%", pad=0.15)
+        plt.colorbar(im, cax=cax, label='Distortion Magnitude (pixels)')
+
+        # Plot arrows
+        ax.quiver(u, v, du, dv, color='white', alpha=0.8,
+                  angles='xy', scale_units='xy',
+                  scale=1 / arrow_scale,  # because matplotlib's scale is 'units per arrow length'
+                  width=0.0015, headwidth=4, headlength=5)
+
+        ax.scatter(intrinsics.cx, intrinsics.cy, color='red', marker='+', s=150, linewidth=1, label='Principal Point')
+        camera_name = f' (camera {name})' if name else ''
+        ax.set_title(f'Distortion{camera_name}: {intrinsics.distortion_model} model', pad=20)
+
+        # Remove axes labels and ticks
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        # image size in bottom left
+        ax.text(0.01, -0.02, f"Resolution: {w} x {h}", transform=ax.transAxes,
+                fontsize=10, color='gray', verticalalignment='top')
+
+        ax.legend(loc='upper right', framealpha=0.5)
+        plt.show()
+
+
+# ──────────────── Metrics and stats ────────────────
 
 
 def plot_spatial_metric(
