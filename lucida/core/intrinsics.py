@@ -509,14 +509,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
         points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self._K)
 
-        radial, tangential = distort(
+        points_undistorted = distort(
             points2d_normalised=points2d_norm,
-            dist_coeffs=self._D,
+            D=self._D,
             distortion_model=self._model
         )
-        xy_distorted = points2d_norm * radial + tangential
-
-        return xy_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
+        return points_undistorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
 
     # ──────────────── (De)serialisation and copy ────────────────
 
