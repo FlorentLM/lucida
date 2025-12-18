@@ -34,10 +34,11 @@ if __name__ == "__main__":
     volume = rig.metadata.get('volume_of_trust', None)
 
     # Check for debug point data
-    pts_path = folder_path / 'ba_points.npz'
+    points_filename = 'detections.npz'
+    pts_path = folder_path / points_filename
 
     if not pts_path.is_file():
-        print("No debug points found (ba_points.npz). Plotting cameras only.")
+        print(f"No debug points found ({points_filename}). Plotting cameras only.")
         viz.draw_calibration_scene(
             rig=rig,
             trust_volume=volume,
