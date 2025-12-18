@@ -3,10 +3,8 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-from lucida.core.camera_rig import CameraRig
-from lucida.visualisation import (visualise_calibration_scene, plot_spatial_metric,
-                                  plot_metric_correlations, plot_parameter_correlations)
-
+from lucida import CameraRig
+from lucida import visualisation as viz
 
 ##
 
@@ -40,7 +38,7 @@ if __name__ == "__main__":
 
     if not pts_path.is_file():
         print("No debug points found (ba_points.npz). Plotting cameras only.")
-        visualise_calibration_scene(
+        viz.draw_calibration_scene(
             rig=rig,
             trust_volume=volume,
             title=f"Calibration Setup: {folder_path.name}"
@@ -119,7 +117,7 @@ if __name__ == "__main__":
     per_obs_error_frame = per_obs_error[:,frame_idx, :]
 
     # 3D scene plot for one frame
-    visualise_calibration_scene(
+    viz.draw_calibration_scene(
         rig=rig,
         points3d=points3d_frame,
         points2d=points2d_frame,
@@ -134,11 +132,11 @@ if __name__ == "__main__":
     plt.show()
 
     # Correlation dashboard
-    plot_metric_correlations(metrics_dict)
+    viz.plot_metric_correlations(metrics_dict)
 
     # Spatial analysis of parallax
     if parallax is not None:
-        plot_spatial_metric(
+        viz.plot_spatial_metric(
             points3d=points3d,
             metric_values=parallax,
             metric_name='Parallax score (higher is better)',
@@ -148,7 +146,7 @@ if __name__ == "__main__":
         )
 
     # Spatial analysis of error
-    plot_spatial_metric(
+    viz.plot_spatial_metric(
         points3d=points3d,
         metric_values=per_point_mean_err,  # mean error per point (1D) because we are plotting 1 dot per 3D point
         metric_name='Reprojection error (px)',
@@ -157,4 +155,4 @@ if __name__ == "__main__":
     )
 
     for cam in rig:
-        plot_parameter_correlations(cam)
+        viz.plot_parameter_correlations(cam)

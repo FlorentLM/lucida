@@ -3,13 +3,13 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Tuple, Union, Dict, Callable
+from typing import Optional, Tuple, Union, Dict, Callable, List, Sequence, cast
 import cv2
 import numpy as np
 import rtoml
 
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
-from lucida.core.commons import ExtrinsicsConvention
+from lucida.core.commons import ExtrinsicsConvention, DistortionModel
 from lucida.geometry import rotation_matrix
 
 
@@ -131,6 +131,119 @@ def probe_video(video_path: Union[Path, str]) -> Dict[str, any]:
         cap.release()
 
 
+class MultiVideoCapture:
+    """Mini wrapper for reading multiple video files."""
+
+    def __init__(self, paths: Sequence[Union[Path, str]]):
+        self.caps = [cv2.VideoCapture(str(p)) for p in paths]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.release()
+
+    def __repr__(self) -> str:
+        opened = sum(1 for c in self.caps if c.isOpened())
+        return f"<MultiVideoCapture({opened}/{len(self.caps)} open)>"
+
+    def set(self, frame_number: int):
+        for cap in self.caps:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
+
+    def read(self) -> Tuple[bool, List[Optional[np.ndarray]]]:
+        frames = []
+        all_success = True
+        for cap in self.caps:
+            ret, frame = cap.read()
+            frames.append(frame if ret else None)
+            if not ret:
+                all_success = False
+        return all_success, frames
+
+    def release(self):
+        for cap in self.caps:
+            cap.release()
+
+
+def levenshtein_distance(s1: str, s2: str) -> int:
+    if len(s1) < len(s2):
+        return levenshtein_distance(s2, s1)
+    if not s2:
+        return len(s1)
+    previous_row = range(len(s2) + 1)
+    for i, c1 in enumerate(s1):
+        current_row = [i + 1]
+        for j, c2 in enumerate(s2):
+            insertions = previous_row[j + 1] + 1
+            deletions = current_row[j] + 1
+            substitutions = previous_row[j] + (c1 != c2)
+            current_row.append(min(insertions, deletions, substitutions))
+        previous_row = current_row
+    return previous_row[-1]
+
+
+def match_strings(targets: Sequence[str], candidates: Sequence[str]) -> Dict[str, str]:
+    """
+    Greedily matches each target string to the most similar candidate.
+    Returns a dictionary mapping targets to candidates.
+    """
+    mapping = {}
+    remaining = list(candidates)
+    for target in sorted(targets):
+        if not remaining:
+            break
+        best = min(remaining, key=lambda c: levenshtein_distance(target.lower(), c.lower()))
+        mapping[target] = best
+        remaining.remove(best)
+    return mapping
+
+
+def format_intrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
+    """Returns a formatted string describing the intrinsics of a list of cameras."""
+    width = 45
+    title = 'Intrinsics report'
+    dashes = '─' * ((width - len(title) - 2) // 2)
+    lines = [f"\n{dashes} {title} {dashes}"]
+    for cam in cameras:
+        fx, fy = cam.K[0, 0], cam.K[1, 1]
+        cx, cy = cam.K[0, 2], cam.K[1, 2]
+        d_str = ", ".join([f"{x:.4f}" for x in cam.D.flatten()])
+        lines.append(f"[{cam.name}]")
+        lines.append(f"  Focal:      fx={fx:.2f}, fy={fy:.2f}")
+        lines.append(f"  Center:     cx={cx:.1f}, cy={cy:.1f}")
+        lines.append(f"  Distortion: [{d_str}] ({cam.distortion_model})")
+    lines.append('─' * width)
+    return "\n".join(lines)
+
+
+def format_extrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
+    """Returns a formatted string describing the extrinsics of a list of cameras."""
+    width = 45
+    title = 'Extrinsics report (world-to-camera)'
+    dashes = '─' * ((width - len(title) - 2) // 2)
+    lines = [f"\n{dashes} {title} {dashes}"]
+    for cam in cameras:
+        pos = cam.center.flatten()
+        rvec = cam.rvec.flatten()
+        lines.append(f"[{cam.name}]")
+        lines.append(f"  Position: [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}]")
+        lines.append(f"  Rotation: [{rvec[0]:.4f}, {rvec[1]:.4f}, {rvec[2]:.4f}]")
+        if cam.extrinsics.rms:
+            lines.append(f"  PnP RMSE: {cam.extrinsics.rms:.4f} px")
+    lines.append('─' * width)
+    return "\n".join(lines)
+
+
+def format_error_report(errors: Dict[str, float], title: str = "RMSE Report") -> str:
+    lines = [f"\n─── {title} ───"]
+    for name, err in errors.items():
+        err_str = f"{err:.4f}" if np.isfinite(err) else "Incomplete"
+        lines.append(f"  {name:<15} : {err_str} px")
+    lines.append("────────────────" + "─" * len(title))
+    return "\n".join(lines)
+
+
 def convert_legacy_calibration(
         file_path: Union[str, Path],
         image_size: Optional[Tuple[int, int]] = None,
@@ -213,7 +326,7 @@ def convert_legacy_calibration(
             K=K,
             D=D,
             image_size=image_size or image_size_inferred,
-            distortion_model=dist_model
+            distortion_model=cast(DistortionModel, dist_model)
         )
 
         r_input = np.array(params['rvec'], dtype=np.float64).flatten()

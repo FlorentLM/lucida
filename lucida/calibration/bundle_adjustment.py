@@ -9,7 +9,7 @@ from alive_progress import alive_bar
 
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.covariance import covariance_to_infmat, infmat_to_SRIM
-from lucida.utils import CallbackOutputStream
+from lucida.utils.general import CallbackOutputStream
 from lucida.geometry.backend import USE_JAX
 from lucida.geometry import compose_transform_matrix, invert_transform, transform_points, decompose_transform_matrix
 

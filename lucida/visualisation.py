@@ -501,7 +501,7 @@ def draw_object(
     return ax
 
 
-def visualise_calibration_scene(
+def draw_calibration_scene(
         rig: CameraRig,
         points3d: Optional[ArrayLike] = None,
         points2d: Optional[ArrayLike] = None,
