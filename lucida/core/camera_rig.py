@@ -187,8 +187,10 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return id(cam) in self._iti.keys()
 
     @synchronized
-    def get_index(self, key: Union[int, str]) -> int:
-        if isinstance(key, str):
+    def get_index(self, key: Union['CameraModel', int, str]) -> int:
+        if isinstance(key, CameraModel):
+            return self._iti.get(id(key))
+        elif isinstance(key, str):
             idx = self._nti.get(key)
             if idx is None:
                 raise KeyError(f"Camera '{key}' not found.")
@@ -199,8 +201,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return int(key)
 
     @synchronized
-    def get_name(self, key: Union[int, str]) -> str:
-        if isinstance(key, str):
+    def get_name(self, key: Union['CameraModel', int, str]) -> str:
+        if isinstance(key, CameraModel):
+            # useless, but for consistency
+            return key.name
+        elif isinstance(key, str):
             if key not in self._nti.keys():
                 raise KeyError(f"Camera '{key}' not found.")
             return key
@@ -748,6 +753,28 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @synchronized
     def centers(self):
         return self.center
+
+    @property
+    def is_convergent(self) -> bool:
+        """Detects if the rig is convergent (facing in) or divergent (facing out)."""
+
+        if len(self) < 2:
+            return True
+
+        # Forward vectors (Z-axis) for all cameras in world space
+        optical_axes = self.T[:, :3, 2]
+
+        # Vector from each camera centre to the rig centroid
+        centers = self.centers
+        centroid = xp.mean(centers, axis=0)
+        to_centroid = centroid - centers
+        # Normalise
+        to_centroid /= (xp.linalg.norm(to_centroid, axis=1, keepdims=True) + 1e-8)
+
+        alignment = xp.sum(optical_axes * to_centroid, axis=1)
+        avg_alignment = xp.mean(alignment)
+
+        return avg_alignment > 0.2  # > 0 means generally inward-facing
 
     # ──────────────── Full rig methods ────────────────
 
@@ -1372,7 +1399,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 desc = f"camera:{cam_target.name}"
 
             M = cam_target.T
-            self.transform(M)
 
         # Case C: Custom coordinate
         elif len(target) == 3:
