@@ -5,6 +5,7 @@ import tempfile
 import os
 import numpy as np
 
+from lucida.core.commons import SensorConverter
 from lucida.geometry.backend import xp
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
 
@@ -15,31 +16,28 @@ def test_sensor_lookup():
     """Test the sensor database lookup and fuzzy matching."""
 
     # Exact match
-    w, h = Intrinsics.get_sensor_size('Full frame')
+    w, h, d = SensorConverter.get_dims('Full frame')
     assert w == 36.0 and h == 24.0
 
-    # Fuzzy match (clear winner)
-    # 'full frame' is very close to 'Full frame', and far from everything else
-    w, h = Intrinsics.get_sensor_size('full frame')
-    assert w == 36.0 and h == 24.0
+    # Close string match
+    w, h, d = SensorConverter.get_dims('medium format')
+    assert w == 44.0 and h == 33.0 and d == 55.0
 
     # Error handling: Unknown
     try:
-        Intrinsics.get_sensor_size('Nonexistent Sensor 12345')
+        SensorConverter.get_dims('Nonexistent Sensor 12345')
         assert False, "Should raise ValueError for unknown sensor"
     except ValueError:
         pass
 
-    # Error handling: Ambiguous
-    # '1/2.34"' does not exist in the dict, but is extremely close to
-    # both '1/2.4"' and '1/2.3"' (which do exist).
-    try:
-        Intrinsics.get_sensor_size('1/2.34"')
-        assert False, "Should raise ValueError for ambiguous sensor match"
-    except ValueError as e:
-        assert "ambiguous" in str(e).lower()
-        # Verify the error message contains the confusing candidates
-        assert "1/2.3" in str(e) or "1/2.4" in str(e)
+    # Error handling: Vidicon tube calculation
+    # '1/2.45"' does not exist in the dict,
+    # but it should be computed and fit between '1/2.4"' and '1/2.5"' (which do exist)
+    w_24, h_24, d_24 = SensorConverter.get_dims('1/2.4"')
+    w_calc, h_calc, d_calc = SensorConverter.get_dims('1/2.45"')
+    w_25, h_25, d_25 = SensorConverter.get_dims('1/2.5"')
+
+    assert w_25 < w_calc < w_24 and h_25 < h_calc < h_24 and d_25 < d_calc < d_24
 
     print("✓ test_sensor_lookup passed")
 
@@ -263,14 +261,14 @@ def test_coordinate_systems():
     # Convert to OpenGL (X-R, Y-U, Z-B)
     # This involves a 180 deg rotation around X.
     # Diagonal should become [1, -1, -1, 1]
-    T_gl = ext.to_coordinate_system('opengl')
+    new_ext = ext.to_coordinate_system('opengl')
 
     expected_diag = xp.array([1.0, -1.0, -1.0, 1.0])
-    assert xp.allclose(xp.diag(T_gl), expected_diag), "Conversion to OpenGL incorrect"
+    assert xp.allclose(xp.diag(new_ext.T), expected_diag), "Conversion to OpenGL incorrect"
 
     # Load from OpenGL
     # If we load that matrix back specifying it is opengl, we should get identity internal
-    ext_loaded = Extrinsics.from_coordinate_system(T_gl, source='opengl')
+    ext_loaded = Extrinsics.from_coordinate_system(new_ext.T, source='opengl')
     assert xp.allclose(ext_loaded.T, xp.eye(4)), "Round trip from_format(opengl) failed"
 
     # NeRF/Blender c2w Handling

@@ -85,39 +85,41 @@ sensors: Dict[str, Tuple[float, float]] = {
         }
 
 class SensorConverter:
-    # TODO: Unused for now but could be useful
 
-    def __init__(self):
+    # Pre-calculate diagonals for reverse lookup efficiency
+    # Format: {diagonal_mm: 'name'}
+    diag_lookup = {}
+    for k, v in sensors.items():
+        diag_lookup[np.linalg.norm(v)] = k
 
-        self.sensors = sensors
+    @staticmethod
+    def _clean_str(s: str) -> str:
+        no_quotes = s.strip().replace("'", "").replace('"', '').lower() # remove all quotes
+        mm_spaced = no_quotes.replace('mm', ' mm') # add a space before "mm"
+        super_spaced = re.sub('^super(-?)', 'super ', mm_spaced) # add a space after "Super"
+        clean_spaces = re.sub(r'(?<=\w)\s{2,}', ' ', super_spaced) # remove any duplicated spaces
+        clean = re.sub(r'(?<=\w)\s+format', '-format', clean_spaces) # make sure it's "-format"
+        return clean
 
-        # Pre-calculate diagonals for reverse lookup efficiency
-        # Format: {diagonal_mm: 'name'}
-        self._diag_lookup = {}
-        for k, v in self.sensors.items():
-            self._diag_lookup[np.linalg.norm(v)] = k
-
-    def _clean_str(self, s: str) -> str:
-        return s.strip().replace("'", "").replace('"', '').lower()
-
-    def get_dims(self, identifier: str) -> Tuple[float, float, float]:
+    @classmethod
+    def get_dims(cls, identifier: str) -> Tuple[float, float, float]:
         """
         Input: sensor name (e.g., '1/2.3"')
         Output: (width, height, diagonal) in mm
         """
-        clean_key = self._clean_str(identifier)
+        clean_key = cls._clean_str(identifier)
 
         # Try exact match (case insensitive)
-        for name, dims in self.sensors.items():
-            if self._clean_str(name) == clean_key:
-                return *dims, math.sqrt(dims[0] ** 2 + dims[1] ** 2)
+        for name, dims in sensors.items():
+            if cls._clean_str(name) == clean_key:
+                return *dims, float(np.linalg.norm(dims))
 
         # Try parsing "width x height" format
         dims_match = re.search(r'([\d\.]+)\s*(,|;|\*|x)\s*([\d\.]+)', identifier)
         if dims_match:
             w = float(dims_match.group(1))
             h = float(dims_match.group(2))
-            return w, h, math.sqrt(w ** 2 + h ** 2)
+            return w, h, float(np.linalg.norm([w, h]))
 
         # Fallback: Vidicon calculation for unknown "inch" formats
         try:
@@ -137,10 +139,11 @@ class SensorConverter:
 
             return round(w, 2), round(h, 2), round(diag_mm, 2)
 
-        except ValueError:
-            raise ValueError(f"Could not parse sensor string: {identifier}")
+        except ValueError as e:
+            raise ValueError(f"Unkown identifier: {identifier}")
 
-    def get_name(self, val: Union[float, Tuple[float, float]]) -> str:
+    @staticmethod
+    def get_name(val: Union[float, Tuple[float, float]]) -> str:
         """
         Input: Either a single float (diagonal mm) or a tuple of (width, height).
         Output: The closest matching standard name.
@@ -156,7 +159,7 @@ class SensorConverter:
             best_name = None
             min_dist = float('inf')
 
-            for name, (w, h) in self.sensors.items():
+            for name, (w, h) in sensors.items():
                 dist = (w - target_w) ** 2 + (h - target_h) ** 2
                 if dist < min_dist:
                     min_dist = dist
@@ -179,7 +182,7 @@ class SensorConverter:
         best_name = None
         min_diff = float('inf')
 
-        for name, (w, h) in self.sensors.items():
+        for name, (w, h) in sensors.items():
             d = math.sqrt(w ** 2 + h ** 2)
             diff = abs(d - target_d)
             if diff < min_diff:

@@ -2,7 +2,7 @@ import difflib
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
-from lucida.core.commons import DistortionModel, sensors, dist_coeffs_names
+from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
 import numpy as np
 
 from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
@@ -83,41 +83,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         )
 
     @classmethod
-    def get_sensor_size(cls, name: str) -> Tuple[float, float]:
-        """
-        Finds sensor size by name using fuzzy matching.
-        Raises ValueError if the match is too ambiguous.
-        """
-        if name in sensors:
-            return sensors[name]
-
-        # Calculate similarity scores for all keys
-        candidates = []
-        for key in sensors:
-            ratio = difflib.SequenceMatcher(None, name, key).ratio()
-            if ratio > 0.6:  # Filter out garbage matches
-                candidates.append((ratio, key))
-
-        if not candidates:
-            raise ValueError(f"Sensor '{name}' not found. No similar keys.")
-
-        # Sort by score descending
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        best_score, best_key = candidates[0]
-
-        # Check for ambiguity
-        # if second is within 10% score of the winner it's unsafe to guess
-        if len(candidates) > 1:
-            second_score, second_key = candidates[1]
-            if (best_score - second_score) < 0.10:
-                raise ValueError(
-                    f"Sensor '{name}' is ambiguous. "
-                    f"Could be '{best_key}' (score {best_score:.2f}) or '{second_key}' (score {second_score:.2f})."
-                )
-
-        return sensors[best_key]
-
-    @classmethod
     def from_specs(
             cls,
             image_size: Tuple[int, int],
@@ -155,7 +120,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         if pixel_pitch is not None:
             sensor_mm = original_size * (pixel_pitch / 1000.0)
         elif isinstance(sensor, str):
-            sensor_mm = np.asarray(cls.get_sensor_size(sensor))
+            sensor_mm = np.asarray(SensorConverter.get_dims(sensor))[:2]
         elif isinstance(sensor, Sequence) and len(sensor) == 2:
             sensor_mm = np.asarray(sensor)
         else:
