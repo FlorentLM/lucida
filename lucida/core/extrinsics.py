@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, Union, cast, Tuple
+from typing import Dict, Any, Optional, Union, Tuple
 import numpy as np
 
-from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, coordinate_systems, systems_axes_desc
+from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.core.mixins import ExtrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.geometry import rotation_matrix, rotation_vector, invert_transform
+from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, lookat_matrix
 
 
 @dataclass
@@ -317,11 +317,76 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         return std_rot, std_trans
 
-    # ──────────────── Coord changes ────────────────
+    # ──────────────── Translation/rotation ────────────────
 
-    @synchronized
-    def inverse(self) -> 'Extrinsics':
-        return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
+    @mutates
+    def translate(self, translation: ArrayLike, relative: bool = False, local: bool = False):
+        """
+        Changes the pose position while keeping the orientation fixed.
+
+        Args:
+            translation: (3,) vector representing the movement or new position.
+            relative: If True, adds the input to the current position.
+                      If False (default), replaces the current position.
+            local: If True, the translation is applied in the camera's local
+                   coordinate system (e.g. [0, 0, 1] is moving forward).
+                   Only applicable when relative=True.
+        """
+        v = xp.asarray(translation, dtype=xp_float).flatten()
+
+        if relative:
+            if local:
+                # Transform the local offset into a world offset
+                # world_offset = R_c2w @ local_offset
+                v = self.R.T @ v
+            self.tvec_c2w = self.center + v
+        else:
+            if local:
+                raise ValueError("local=True is only supported for relative translations.")
+
+            self.tvec_c2w = v
+
+    @mutates
+    def rotate(self, rotation: ArrayLike, relative: bool = False):
+        """
+        Changes the pose orientation while keeping its centre fixed.
+
+        Args:
+            rotation: The rotation to apply. Can be a 3x3 rotation matrix
+                     or a 3-element rotation vector (axis-angle)
+            relative: If True, the rotation is applied relative to the
+                     current orientation. If False, it replaces it
+        """
+        C = self.center.copy()
+
+        # Resolve input R
+        r_arr = xp.asarray(rotation, dtype=xp_float)
+        R_input = rotation_matrix(r_arr) if r_arr.size == 3 else r_arr
+
+        # Apply rotation
+        if relative:
+            # Note: R_input @ self.R rotates in world-fixed axes
+            # self.R @ R_input rotates in local camera axes
+            self.R = R_input @ self.R
+        else:
+            self.R = R_input
+
+        # Restore center (this recalculates tvec internally)
+        self.tvec_c2w = C
+
+    @mutates
+    def look_at(self, target: ArrayLike, up: ArrayLike = (0, 0, 1)):
+        """
+        Orients the pose to face a target point while keeping its centre fixed.
+
+        Args:
+            target: The 3D point to face in world coordinates (3,).
+            up: World vector defining the "up" direction for the camera (3,).
+                Defaults to (0, -1, 0).
+        """
+        T_new = lookat_matrix(eye=self.center, target=target, up=up)
+
+        self.rotate(T_new[:3, :3], relative=False)
 
     @mutates
     def transform(self, matrix: ArrayLike) -> None:
@@ -333,6 +398,12 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             raise ValueError(f"Transformation matrix must be 4x4, got {M.shape}")
 
         self.T = self.T @ M
+
+    # ──────────────── Coord changes ────────────────
+
+    @synchronized
+    def inverse(self) -> 'Extrinsics':
+        return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
 
     @synchronized
     def to_coordinate_system(self, target: CoordinateSystem) -> 'Extrinsics':

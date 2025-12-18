@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, Literal
+from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, Literal, cast
 import warnings
 from collections import Counter
 
@@ -11,7 +11,8 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
                              project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
-                             triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid)
+                             triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid,
+                             lookat_matrix, rotation_matrix)
 
 
 @dataclass
@@ -648,14 +649,28 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if self._depths_cache is not None:
             return self._depths_cache
 
+        centers = self.centers
         lookat = self.convergence_point
-        dists = xp.linalg.norm(self.centers - lookat, axis=1)
 
-        # Handle divergent cameras or degenerate cases where convergence is effectively at infinity
-        # or behind camera. Fallback to 1.0 if calculation seems weird (< 1mm)
-        dists = xp.where(dists < 1e-3, 1.0, dists)
+        # Calculate Euclidean distances
+        dists = xp.linalg.norm(centers - lookat, axis=1)
 
-        self._depths_cache = dists
+        # Safety check: Rig diameter (max span between centers)
+        if len(self) > 1:
+            rig_diameter = xp.max(xp.linalg.norm(centers[:, None, :] - centers[None, :, :], axis=-1))
+        else:
+            rig_diameter = 1.0
+
+        # Handle divergence (parallel cameras)
+        # If intersection is behind cameras or > 1000x the rig size, it's divergent
+        # so fallback to a reasonable view distance (3x rig diameter)
+        limit = rig_diameter * 1000.0
+        is_divergent = (dists > limit) | (xp.isnan(dists))
+
+        safe_depths = xp.where(is_divergent, rig_diameter * 3.0, dists)
+
+        # Absolute minimum floor (1 mm)
+        self._depths_cache = xp.maximum(safe_depths, 1e-3)
         return self._depths_cache
 
     @synchronized
@@ -1168,7 +1183,103 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             'z': (float(g_min[2]), float(g_max[2]))
         }
 
-    # ──────────────── Coord changes ────────────────
+    # ──────────────── Translation/rotation ────────────────
+
+    @mutates
+    def translate(self, translation: ArrayLike, relative: bool = False, local: bool = False):
+        """
+        Moves the entire rig rigidly.
+
+        Args:
+            translation: (3,) vector representing the movement or new position
+            relative: If True, adds to the current position. If False, moves the
+                     rig center to the target coordinate.
+            local: If True, applies translation in the rig's local coordinate system
+                   (based on average orientation). Only valid if relative=True.
+        """
+        v = xp.asarray(translation, dtype=xp_float).flatten()
+
+        if not relative:
+            current_center = xp.mean(self.centers, axis=0)
+            v = v - current_center
+
+        if local:
+            # Use the Rig's average world-to-camera rotation for 'local'
+            # TODO: This will be crap in divergent rigs
+            avg_R_w2c = xp.mean(self.T[:, :3, :3], axis=0)
+            v = avg_R_w2c.T @ v
+
+        M = xp.eye(4, dtype=xp_float)
+        M[:3, 3] = v
+        self.transform(M)
+
+    @mutates
+    def rotate(self, rotation: ArrayLike, pivot: Optional[ArrayLike] = None):
+        """
+        Rotates the entire rig rigidly around a pivot point.
+
+        Args:
+            rotation: The rotation to apply. Can be a 3x3 rotation matrix
+                     or a 3-element rotation vector (axis-angle)
+            pivot: Optional pivot point. Defaults to the Rig's convergence point.
+        """
+        if pivot is None:
+            pivot = self.convergence_point
+
+        r_arr = xp.asarray(rotation, dtype=xp_float)
+        R = rotation_matrix(r_arr) if r_arr.size == 3 else r_arr
+
+        # M = T(pivot) @ R @ T(-pivot)
+        M = xp.eye(4, dtype=xp_float)
+        M[:3, :3] = R
+        M[:3, 3] = pivot - R @ pivot
+        self.transform(M)
+
+    @mutates
+    def transform(self, matrix: ArrayLike) -> None:
+        """
+        Applies a rigid transformation to the entire rig in-place.
+
+        Args:
+            matrix: 4x4 Homogeneous transformation matrix (XP array)
+        """
+        M = xp.asarray(matrix, dtype=xp_float)
+
+        # Vectorized update of the internal stack
+        # T_new = T_old @ M
+        self._ensure_synced()
+        self._T_stack = self._T_stack @ M
+
+        # Update individual camera objects to keep them in sync
+        for i, cam in enumerate(self._cameras):
+            cam.extrinsics.T = self._T_stack[i]
+
+        self._conv_point_cache = None
+        self._depths_cache = None
+
+    @mutates
+    def orient_cameras(self, target: ArrayLike, up: ArrayLike = (0, 0, 1)):
+        """
+        Non-rigidly forces every camera in the rig to face a common target point.
+
+        Unlike `reorient`, this changes the relative angles between cameras
+        so that every individual optical axis converges on the target.
+
+        Args:
+            target: The world-space point every camera should look at (3,)
+            up: The world-space "up" vector for camera orientation (3,)
+        """
+        self._ensure_synced()
+
+        new_T_stack = lookat_matrix(eye=self.centers, target=target, up=up)
+
+        # Update individual objects (to keep them in sync)
+        for i, cam in enumerate(self._cameras):
+            cam.extrinsics.T = new_T_stack[i]
+
+        # Invalidate Rig-level geometry caches
+        self._conv_point_cache = None
+        self._depths_cache = None
 
     @synchronized
     def align_rig(
@@ -1217,24 +1328,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return aligned_rig
 
     @mutates
-    def transform(self, matrix: ArrayLike) -> None:
-        """Applies a rigid transformation to the entire rig in-place."""
-
-        M = xp.asarray(matrix, dtype=xp_float)
-
-        for cam in self._cameras:
-            cam.transform(M)
-        self._conv_point_cache = None
-        self._depths_cache = None
-
-    @mutates
     def set_origin(
             self,
             target: Union[str, int, 'CameraModel', Literal['scene'], Sequence[float]],
             return_transform: bool = False
     ) -> Optional[xp.ndarray]:
         """
-        Moves the current rig's world origin (0, 0, 0) to a specific target.
+        Moves the current rig's world origin (0, 0, 0) to a specific target (keeps orientation).
 
         Args:
             target:
@@ -1248,12 +1348,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Case A: Scene center (look-at point)
         if isinstance(target, str) and target == 'scene':
+            # Convergence point becomes (0, 0, 0), keep identity rotation
             center = self.convergence_point
-
             M = xp.eye(4, dtype=xp_float)
-            M = set_at(M, (slice(3), 3), center)
-
-            self.metadata['origin'] = f"lookat:{center.tolist()}"
+            M[:3, 3] = -center  # Move world so this point is 0
+            desc = f"lookat:{center.tolist()}"
 
         # Case B: Specific camera (by object, name, or index)
         elif isinstance(target, (str, int, CameraModel)):
@@ -1263,34 +1362,63 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
                 if cam_target in self:
                     # If the camera is part of the rig already, use its name
-                    name_str = f"camera:{cam_target.name}"
+                    desc = f"camera:{cam_target.name}"
                 else:
                     # Otherwise use its position
-                    name_str = f"coords:{cam_target.center.tolist()}"
+                    desc = f"coords:{cam_target.center.tolist()}"
             else:
                 idx = self._resolve_idx(target)
                 cam_target = self._cameras[idx]
-                name_str = f"camera:{cam_target.name}"
+                desc = f"camera:{cam_target.name}"
 
-            # The transform to apply to the rig is the camera's current T_c2w
-            M = cam_target.extrinsics.T_c2w
-
+            M = cam_target.T
             self.transform(M)
-            self.metadata['origin'] = name_str
 
         # Case C: Custom coordinate
         elif len(target) == 3:
             vec = xp.asarray(target, dtype=xp_float)
             M = xp.eye(4, dtype=xp_float)
-            M = set_at(M, (slice(3), 3), vec)
-
-            self.transform(M)
-            self.metadata['origin'] = f"coords:{vec.tolist()}"
+            M[:3, 3] = -vec
+            desc = f"coords:{vec.tolist()}"
 
         else:
-            raise ValueError(f"Unknown target type: {target}")
+            raise ValueError(f"Unknown target: {target}")
 
-        return invert_transform(M) if return_transform else None
+        self.transform(invert_transform(M))
+        self.metadata['origin'] = desc
+
+        return M if return_transform else None
+
+    @mutates
+    def reorient(self, direction: ArrayLike, up: ArrayLike = (0, 0, 1)):
+        """
+        Rigidly rotates the entire rig to face a specific target direction.
+
+        The rig rotates as a single block around its centre of gravity. The
+        average optical axis of all cameras will align with the target direction.
+
+        Args:
+            direction: The world-space vector the rig should face (3,)
+            up: The world-space "up" vector to resolve rig roll (3,)
+        """
+
+        direction = xp.asarray(direction, dtype=xp_float)
+        up = xp.asarray(up, dtype=xp_float)
+
+        # Determine Rig gaze
+        pivot = xp.mean(self.centers, axis=0)
+        current_fwd = xp.mean(self.T[:, :3, 2], axis=0)  # Average world-Z of cameras
+        desired_fwd = direction / (xp.linalg.norm(direction) + 1e-9)
+
+        # Rotation for 'facing the current way'
+        R_start = lookat_matrix(eye=pivot, target=pivot + current_fwd, up=up)[:3, :3]
+        # Rotation for 'facing the new way'
+        R_end = lookat_matrix(eye=pivot, target=pivot + desired_fwd, up=up)[:3, :3]
+
+        R_delta = R_end @ R_start.T
+        self.rotate(R_delta, pivot=pivot)
+
+    # ──────────────── Coord changes ────────────────
 
     @synchronized
     def to_coordinate_system(self, target: CoordinateSystem) -> 'CameraRig':
@@ -1308,7 +1436,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         new_cameras = []
 
-        axis_desc = systems_axes_desc.get(target.lower(), 'unknown')
+        axis_desc = systems_axes_desc.get(cast(CoordinateSystem, target.lower()), 'unknown')
 
         for i, cam in enumerate(self._cameras):
 

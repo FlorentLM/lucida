@@ -1,6 +1,6 @@
 from typing import Tuple, Union
 from .rotations import rotation_matrix, matrix_from_axis_angle, flip_rotation_180, rotation_vector
-from .backend import xp, jit, ArrayLike
+from .backend import xp, jit, ArrayLike, set_at
 from .ops import homogenize
 
 
@@ -366,3 +366,51 @@ def flip_transform_180(
         batch_shape + (1, 4)
     )
     return xp.concatenate([extmat, bottom_row], axis=-2)
+
+
+@jit
+def lookat_matrix(
+        eye: xp.ndarray,
+        target: xp.ndarray,
+        up: ArrayLike = xp.array([0.0, -1.0, 0.0])
+) -> xp.ndarray:
+    """
+    Computes world-to-camera (w2c) matrices that orient a camera to face a target.
+
+    This follows the OpenCV/Lucida convention (X-Right, Y-Down, Z-Forward).
+    The resulting matrix will place the camera at 'eye' with its optical axis
+    pointing directly at 'target'.
+
+    Args:
+        eye: Camera position in world coordinates (3,) or (N, 3)
+        target: Point to face in world coordinates (3,) or (N, 3)
+        up: The "up" direction in world coordinates, defining camera roll (3,)
+            Defaults to (0, -1, 0) to align with Y-Down convention
+
+    Returns:
+        T_w2c: 4x4 Homogeneous world-to-camera transformation matrix (or N x 4 x 4)
+    """
+
+    up = xp.asarray(up)
+
+    # Forward vector (Z-axis)
+    z_axis = target - eye
+    z_axis /= (xp.linalg.norm(z_axis, axis=-1, keepdims=True) + 1e-9)
+
+    # Right vector (X-axis)
+    x_axis = xp.cross(z_axis, up, axis=-1)
+    x_axis /= (xp.linalg.norm(x_axis, axis=-1, keepdims=True) + 1e-9)
+
+    # Down vector (Y-axis)
+    y_axis = xp.cross(z_axis, x_axis, axis=-1)
+
+    R_c2w = xp.stack([x_axis, y_axis, z_axis], axis=-1)
+    batch_dims = eye.shape[:-1]
+    T_c2w = xp.eye(4)
+    if batch_dims:
+        T_c2w = xp.broadcast_to(T_c2w, batch_dims + (4, 4))
+
+    T_c2w = set_at(T_c2w, (..., slice(3), slice(3)), R_c2w)
+    T_c2w = set_at(T_c2w, (..., slice(3), 3), eye)
+
+    return invert_transform(T_c2w)

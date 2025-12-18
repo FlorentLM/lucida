@@ -423,6 +423,51 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             metadata=self.metadata.copy()
         )
 
+    # ──────────────── Translation/rotation ────────────────
+
+    @synchronized
+    def translate(self, translation: ArrayLike, relative: bool = False, local: bool = False):
+        """
+        Changes the camera position while keeping the orientation fixed.
+
+        Args:
+            translation: (3,) vector representing the movement or new position.
+            relative: If True, adds the input to the current position.
+                      If False (default), replaces the current position.
+            local: If True, the translation is applied in the camera's local
+                   coordinate system (e.g. [0, 0, 1] is moving forward).
+                   Only applicable when relative=True.
+        """
+        self.extrinsics.rotate(translation=translation, relative=relative, local=local)
+        self._check_updates()
+
+    @synchronized
+    def rotate(self, rotation: ArrayLike, relative: bool = False):
+        """
+        Changes the camera orientation while keeping its centre fixed.
+
+        Args:
+            rotation: The rotation to apply. Can be a 3x3 rotation matrix
+                     or a 3-element rotation vector (axis-angle)
+            relative: If True, the rotation is applied relative to the
+                     current orientation. If False, it replaces it
+        """
+        self.extrinsics.rotate(rotation=rotation, relative=relative)
+        self._check_updates()
+
+    @synchronized
+    def look_at(self, target: ArrayLike, up: ArrayLike = (0, -1, 0)):
+        """
+        Orients the camera to face a target point while keeping its centre fixed.
+
+        Args:
+            target: The 3D point to face in world coordinates (3,).
+            up: World vector defining the "up" direction for the camera (3,).
+                Defaults to (0, -1, 0).
+        """
+        self.extrinsics.look_at(target=target, up=up)
+        self._check_updates()
+
     # ──────────────── Coord changes ────────────────
 
     @synchronized

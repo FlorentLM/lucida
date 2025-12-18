@@ -37,7 +37,8 @@ from .transforms import (
     rotate_points,
     transform_points,
     transform_vectors,
-    flip_transform_180
+    flip_transform_180,
+    lookat_matrix
 )
 
 # Projective
