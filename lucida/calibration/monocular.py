@@ -62,17 +62,14 @@ class MonocularCalibrationTool:
         self._points_ids_stack: deque = deque(maxlen=self._max_samples)
 
     def __repr__(self) -> str:
-        cam_name = self.camera.name
-        samples = len(self._image_points_stack)
-        status = "Init" if np.isinf(
-            self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
-        return f"<{self.__class__.__name__} (cam='{cam_name}', samples={samples}/{self._max_samples}, {status})>"
+        status = "Init" if np.isinf(self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
+        return (f"<{self.__class__.__name__} "
+                f"(cam='{self.camera.name}', samples={self.samples_count}/{self.max_samples}, {status})>")
 
     def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
         """
         Tests if the new calibration errors are significantly better.
         """
-
         rmse_new = np.atleast_1d(rmse_per_view)
         rmse_curr = self.intrinsics_rmse_per_view
 
@@ -295,6 +292,14 @@ class MonocularCalibrationTool:
     def sample_count(self) -> int:
         """Number of frames accepted for calibration."""
         return len(self._image_points_stack)
+
+    @property
+    def min_samples(self):
+        return self._min_samples
+
+    @property
+    def max_samples(self):
+        return self._max_samples
 
     @property
     def current_coverage(self) -> float:

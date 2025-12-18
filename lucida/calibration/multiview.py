@@ -138,8 +138,9 @@ class MultiviewCalibrationTool:
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
         # Samples for BA
-        self._samples_stack = deque(maxlen=max_samples)
         self._min_samples = min_samples
+        self._max_samples = max_samples
+        self._samples_stack = deque(maxlen=self._max_samples)
 
         # Temporary attributes to run the BA
         self._ba_points2d: Optional[xp.ndarray] = None
@@ -155,13 +156,9 @@ class MultiviewCalibrationTool:
         self._volume_of_trust = None
         self._max_frame_rms_threshold = 5.0
 
-
     def __repr__(self) -> str:
-        rig_size = len(self.rig)
-        samples = len(self._samples_stack)
         refined = "Refined" if self._is_refined else "Online"
-        return (f"<{self.__class__.__name__} ({refined}, rig_size={rig_size}, "
-                f"samples={samples}/{self._samples_stack.maxlen})>")
+        return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.samples_count}/{self.max_samples})>"
 
     def update_origin(self, new_origin_cam: Union[str, int]):
         """
@@ -311,6 +308,7 @@ class MultiviewCalibrationTool:
         """
 
         positioned_cams = self.positioned_mask
+        print(positioned_cams)
 
         # Can't do anything if the origin is not established
         # (but the init should have taken care of this, this just hsandles edge cases where a reset happened)
@@ -964,6 +962,19 @@ class MultiviewCalibrationTool:
         self._object_poses_stack.clear()
 
     @property
+    def sample_count(self) -> int:
+        """Number of multiview frames accepted for Bundle Adjustment."""
+        return len(self._samples_stack)
+
+    @property
+    def min_samples(self):
+        return self._min_samples
+
+    @property
+    def max_samples(self):
+        return self._max_samples
+
+    @property
     def positioned_mask(self) -> np.ndarray:
         """
         Dynamically check which cameras have valid extrinsics relative to the origin.
@@ -971,11 +982,6 @@ class MultiviewCalibrationTool:
         mask = np.array([cam.extrinsics.is_set for cam in self.rig], dtype=bool)
         mask[self._origin_cam_idx] = True
         return mask
-
-    @property
-    def sample_count(self) -> int:
-        """Number of multiview frames accepted for Bundle Adjustment."""
-        return len(self._samples_stack)
 
     @property
     def buffered_count(self) -> int:
@@ -1025,4 +1031,7 @@ class MultiviewCalibrationTool:
 
     @property
     def observed_points(self) -> Optional[xp.ndarray]:
-        return self._final_points2d
+        if self._is_refined:
+            return self._final_points2d
+        else:
+            return self._ba_points2d
