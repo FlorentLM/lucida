@@ -40,21 +40,21 @@ sensors: Dict[str, Tuple[float, float]] = {
             '1/8"': (1.60, 1.20),
             '1/4"': (3.20, 2.40),
             # '1/4"': (3.60, 2.70), # Sometimes 1/4" is this...
-            '1/3.6"': (4, 3),
+            '1/3.6"': (4.00, 3.00),
             '1/3.4"': (4.23, 3.17),
             '1/3.2"': (4.5, 3.37),
             '1/3.09"': (4.66, 3.5),
-            '8 mm': (4.8, 3.5),
-            '1/3"': (4.8, 3.6),
+            '8 mm': (4.80, 3.50),
+            '1/3"': (4.80, 3.60),
             '1/2.9"': (4.98, 3.74),
-            '1/2.7"': (5.33, 4),
-            'Super 8': (4.8, 3.5),
+            '1/2.7"': (5.33, 4.00),
+            'Super 8': (5.79, 4.01),
             '1/2.5"': (5.75, 4.32),
             '1/2.4"': (5.90, 4.43),
             '1/2.35"': (6.03, 4.52),
             '1/2.33"': (6.08, 4.56),
             '1/2.3"': (6.16, 4.62),
-            '1/2"': (6.4, 4.8),
+            '1/2"': (6.40, 4.80),
             '1/1.9"': (6.74, 5.05),
             '1/1.8"': (7.11, 5.33),
             '1/1.76"': (7.27, 5.46),
@@ -63,16 +63,19 @@ sensors: Dict[str, Tuple[float, float]] = {
             '1/1.7"': (7.53, 5.64),
             '1/1.65"': (7.76, 5.81),
             '1/1.63"': (7.85, 5.89),
-            '1/1.6"': (8, 6),
-            '2/3"': (8.8, 6.6),
-            '1/1.33"': (9.6, 7.2),
+            '1/1.6"': (8.00, 6.00),
+            '1/1.43"': (8.96, 6.3),
+            '2/3"': (8.80, 6.60),
+            '1/1.33"': (9.60, 7.20),
+            '1/1.3"': (9.60, 7.20),
             '16 mm': (10.26, 7.49),
             'Super 16': (12.52, 7.41),
-            '1"': (13.2, 8.8),
-            '1.1"': (14.1, 10.3),
-            'Four thirds': (17.3, 13),
-            '4/3"': (17.3, 13),
-            '1.5"': (18.7, 14),
+            '1"': (13.20, 9.75),
+            '1.1"': (14.10, 10.30),
+            'Four thirds': (17.30, 13.00),
+            'Micro four thirds': (17.30, 13.00),
+            '4/3"': (17.30, 13.00),
+            '1.5"': (18.70, 14.00),
             'APS-C': (23.60, 15.60),
             'APS-C (Canon)': (22.30, 14.90),
             '35 mm': (22.00, 16.00),
@@ -80,7 +83,6 @@ sensors: Dict[str, Tuple[float, float]] = {
             'Super 35': (24.89, 18.66),
             'Full frame': (36.00, 24.00),
             'Medium-format': (44.00, 33.00),
-            '645 medium-format': (42.00, 56.00),
             'IMAX': (70.41, 52.63),
         }
 
@@ -93,13 +95,23 @@ class SensorConverter:
         diag_lookup[np.linalg.norm(v)] = k
 
     @staticmethod
-    def _clean_str(s: str) -> str:
+    def _clean_float(match):
+        original_str = match.group()
+        value = float(original_str)
+        nearest_int = int(round(value))
+        if math.isclose(value, nearest_int, abs_tol=1e-5):
+            return str(nearest_int)
+        return original_str
+
+    @classmethod
+    def _clean_str(cls, s: str) -> str:
         no_quotes = s.strip().replace("'", "").replace('"', '').lower() # remove all quotes
         mm_spaced = no_quotes.replace('mm', ' mm') # add a space before "mm"
         super_spaced = re.sub('^super(-?)', 'super ', mm_spaced) # add a space after "Super"
-        clean_spaces = re.sub(r'(?<=\w)\s{2,}', ' ', super_spaced) # remove any duplicated spaces
-        clean = re.sub(r'(?<=\w)\s+format', '-format', clean_spaces) # make sure it's "-format"
-        return clean
+        format_format = re.sub(r'(?<=\w)\s+format', '-format', super_spaced) # make sure it's "-format"
+        clean_spaces = re.sub(r'(?<=\w)\s{2,}', ' ', format_format) # remove any duplicated spaces
+        final = re.sub(r'-?\b\d+\.\d+\b', cls._clean_float, clean_spaces) # strip trailing zeros from natural numbers
+        return final
 
     @classmethod
     def get_dims(cls, identifier: str) -> Tuple[float, float, float]:
