@@ -11,7 +11,7 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
-from lucida.core.commons import coordinate_systems, dist_coeffs_names, CoordinateSystem
+from lucida.core.commons import coordinate_systems, dist_coeffs_names
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
@@ -233,19 +233,28 @@ def draw_cameras(
 
     corners_world = rig.frustum_corners(depth)
     centers_world = rig.centers
+    anchor = rig.anchor_camera
 
     if colors is None:
         colors = CUSTOM_COLORS * (len(rig) // len(CUSTOM_COLORS) + 1)
 
     for i, cam in enumerate(rig):
         col = colors[i]
+        is_anchor = (cam.name == anchor.name)
 
         # Transform world -> mpl viz
         frustum_viz = np.asarray(transform_points(corners_world[i, :4], view_transform))
         center_viz = np.asarray(transform_points(centers_world[i][None, :], view_transform)[0])
 
-        ax.scatter(*center_viz, color=col, s=20)
-        ax.text(*center_viz, s=f" {rig.names[i]}", color=col, fontsize=8)
+        # If it's the anchor, use a bigger/different marker
+        marker_size = 50 if is_anchor else 20
+        marker_style = '*' if is_anchor else 'o'
+
+        ax.scatter(*center_viz, color=col, s=marker_size, marker=marker_style, edgecolors='none', linewidth=0.5)
+
+        label_suffix = " (Anchor)" if is_anchor else ""
+        ax.text(*center_viz, s=f" {rig.names[i]}{label_suffix}",
+                color=col, fontsize=8, weight=('bold' if is_anchor else 'normal'))
 
         # Frustum face (the rectangular base)
         face = Poly3DCollection([frustum_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
@@ -516,7 +525,6 @@ def draw_calibration_scene(
         object_pose: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
         title: Optional[str] = None,
-        orientation: Optional['CoordinateSystem'] = 'matplotlib',
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
@@ -538,10 +546,9 @@ def draw_calibration_scene(
 
     ax = _init_plot(ax)
 
-    T_view = xp.asarray(coordinate_systems[orientation]) if orientation is not None else xp.eye(4)
+    T_view = xp.asarray(coordinate_systems['matplotlib'])
 
     # Draw elements
-
     center_point = rig.convergence_point
     viz_depths = rig.depths * frustum_scale
 

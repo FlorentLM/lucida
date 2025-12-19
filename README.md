@@ -118,17 +118,17 @@ board = CharucoBoard(rows=5, cols=7, square_length=30.0)
 
 # Init tools
 detector = CharucoDetector(board)
-tool = MultiviewCalibrationTool(rig, board, origin_cam="cam_01")
+tool = MultiviewCalibrationTool(rig, board, anchor_cam="cam_01")
 
 # Feed synchronized frames
 # (mock example with a frame_dict = { 'cam_01': img1, 'cam_02': img2 ... } )
 for idx, frame_dict in enumerate(synchronized_stream):
     for cam_name, img in frame_dict.items():
-        
+
         # Detect (stateless)
         cam_idx = rig.get_index(cam_name)
         detection = detector.detect(img, K=rig[cam_idx].K, D=rig[cam_idx].D)
-        
+
         if detection.valid:
             # Buffer for stereo matching
             # Returns True if PnP solved and frame buffered

@@ -277,7 +277,7 @@ def run_extrinsics_pipeline(
 
     tool = MultiviewCalibrationTool(
         rig, board,
-        origin_cam=kwargs.get('origin'),
+        anchor_cam=kwargs.get('anchor'),
         min_samples=kwargs.get('min_samples', 100)
     )
 

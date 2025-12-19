@@ -27,6 +27,7 @@ DEFAULT_INTRINSICS = Intrinsics.from_specs(
 
 RIG_FILE_NAME = "camera_rig.toml"
 
+UNITS = 'millimetres'
 
 ##
 
@@ -40,7 +41,8 @@ def main():
     parser.add_argument("folder", type=str, help="Path to folder containing calibration videos")
     parser.add_argument("--mode", choices=["intrinsics", "extrinsics", "both"], default="both")
     parser.add_argument("--step", type=int, default=1, help="Process every n-th frame")
-    parser.add_argument("--origin", type=str, default="", help="Name of camera to be world origin")
+    parser.add_argument("--anchor", type=str, default="",
+                        help="Name of camera to use as anchor during online phase")
     parser.add_argument("--samples", type=int, default=30, help="Min samples for intrinsics")
     parser.add_argument("--coverage", type=float, default=70.0, help="Min coverage percentage")
     parser.add_argument("--save_observed", action='store_true', help="Save observed points to disk.")
@@ -92,7 +94,7 @@ def main():
             path=target_folder,
             board=DEFAULT_BOARD,
             initial_intrinsics=DEFAULT_INTRINSICS,
-            origin=args.origin,
+            anchor=args.anchor,
             step=args.step,
             min_samples=100,
             min_coverage=args.coverage - 10
@@ -104,6 +106,7 @@ def main():
             print(format_extrinsics_report(rig))
 
             if confirm_action("Update rig file with optimized extrinsics?"):
+                rig.metadata['units'] = UNITS
                 rig.save(work_dir / RIG_FILE_NAME)
                 print("Rig file updated.")
 

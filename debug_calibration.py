@@ -127,8 +127,7 @@ if __name__ == "__main__":
         point_errors=per_obs_error_frame,
         worst_point_idx=worst_point_idx,
         frustum_scale=0.5,
-        title=f"3D Scene (Frame {frame_idx})",
-        orientation='opengl'
+        title=f"3D Scene (Frame {frame_idx})"
     )
     plt.show()
 
