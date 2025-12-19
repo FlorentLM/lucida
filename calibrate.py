@@ -41,7 +41,7 @@ def main():
     parser.add_argument("folder", type=str, help="Path to folder containing calibration videos")
     parser.add_argument("--mode", choices=["intrinsics", "extrinsics", "both"], default="both")
     parser.add_argument("--step", type=int, default=1, help="Process every n-th frame")
-    parser.add_argument("--anchor", type=str, default="",
+    parser.add_argument("--anchor", type=str, default=None,
                         help="Name of camera to use as anchor during online phase")
     parser.add_argument("--samples", type=int, default=30, help="Min samples for intrinsics")
     parser.add_argument("--coverage", type=float, default=70.0, help="Min coverage percentage")
