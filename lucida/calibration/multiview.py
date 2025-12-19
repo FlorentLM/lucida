@@ -160,9 +160,10 @@ class MultiviewCalibrationTool:
         refined = "Refined" if self._is_refined else "Online"
         return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.samples_count}/{self.max_samples})>"
 
-    def update_origin(self, new_origin_cam: Union[str, int]):
+    def rebase_to_anchor(self, new_origin_cam: Union[str, int]):
         """
-        Updates the origin camera index and all related data.
+        Moves the world origin to a specific camera and transforms all
+        buffered samples/poses to be relative to this new anchor.
         """
 
         new_origin_name = self.rig.get_name(new_origin_cam)
@@ -480,7 +481,7 @@ class MultiviewCalibrationTool:
         ba_anchor_name = self.rig.get_name(best_anchor_idx)
 
         # Re-base the rig to this anchor
-        self.update_origin(best_anchor_idx)
+        self.rebase_to_anchor(best_anchor_idx)
 
         # try loop to avoid crashes on low memory
         while current_P >= self._min_samples:
