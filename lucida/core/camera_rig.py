@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
-from typing import Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, Literal, cast
+from typing import cast, Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
 import warnings
 from collections import Counter
+import numpy as np
 
 from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
@@ -644,39 +645,48 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     focal_point = convergence_point
 
     @property
-    @synchronized
-    def depths(self) -> xp.ndarray:
+    def directionality(self) -> Tuple[xp.ndarray, float]:
         """
-        The distance from each camera centre to the rig's convergence point.
+        Computes the collective alignment of the rig's cameras.
+
+        Returns:
+            vector: The average forward unit vector (3,)
+            score:  A float [0, 1] representing coherence.
+                    1.0 = perfectly parallel, 0.0 = perfectly divergent.
         """
         self._ensure_synced()
 
-        if self._depths_cache is not None:
-            return self._depths_cache
+        if len(self) == 0:
+            return xp.array([0., 0., 1.]), 0.0
 
-        centers = self.centers
-        lookat = self.convergence_point
+        # Average of all Z-axes
+        avg_fwd = xp.mean(self.T[:, :3, 2], axis=0)
+        strength = float(xp.linalg.norm(avg_fwd))
 
-        # Calculate Euclidean distances
-        dists = xp.linalg.norm(centers - lookat, axis=1)
+        if strength < 0.1:
+            # Rig is highly divergent: fallback to first camera's direction
+            return self.anchor_camera.T[0, :3, 2], 0.0
 
-        # Safety check: Rig diameter (max span between centers)
-        if len(self) > 1:
-            rig_diameter = xp.max(xp.linalg.norm(centers[:, None, :] - centers[None, :, :], axis=-1))
+        return avg_fwd / strength, strength
+
+    @property
+    @synchronized
+    def depths(self) -> xp.ndarray:
+        self._ensure_synced()
+
+        if self.is_convergent:
+            # Use the distance to the actual intersection point
+            lookat = self.convergence_point
+            dists = xp.linalg.norm(self.centers - lookat, axis=1)
         else:
-            rig_diameter = 1.0
+            # Divergent rig: intersection is meaningless
+            # -> depth proportional to the rig's physical size
+            centers = self.centers
+            rig_diameter = xp.max(xp.linalg.norm(centers[:, None] - centers[None, :], axis=-1))
+            dists = xp.full(len(self), rig_diameter * 2.0)
 
-        # Handle divergence (parallel cameras)
-        # If intersection is behind cameras or > 1000x the rig size, it's divergent
-        # so fallback to a reasonable view distance (3x rig diameter)
-        limit = rig_diameter * 1000.0
-        is_divergent = (dists > limit) | (xp.isnan(dists))
-
-        safe_depths = xp.where(is_divergent, rig_diameter * 3.0, dists)
-
-        # Absolute minimum floor (1 mm)
-        self._depths_cache = xp.maximum(safe_depths, 1e-3)
-        return self._depths_cache
+        # 1 mm as the very minimum
+        return xp.maximum(dists, 1e-3)
 
     @synchronized
     def frustum_corners(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
@@ -752,29 +762,43 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def centers(self):
+        self._ensure_synced()
         return self.center
 
     @property
+    @synchronized
     def is_convergent(self) -> bool:
         """Detects if the rig is convergent (facing in) or divergent (facing out)."""
-
+        self._ensure_synced()
         if len(self) < 2:
             return True
+        _, strength = self.directionality
+        return strength > 0.2  # > 0 means generally inward-facing
 
-        # Forward vectors (Z-axis) for all cameras in world space
-        optical_axes = self.T[:, :3, 2]
+    @property
+    @synchronized
+    def origin_type(self) -> str:
+        """Returns the description of the world origin (e.g. 'convergence', 'camera:0')."""
+        return self.metadata.get('origin', 'unknown')
 
-        # Vector from each camera centre to the rig centroid
-        centers = self.centers
-        centroid = xp.mean(centers, axis=0)
-        to_centroid = centroid - centers
-        # Normalise
-        to_centroid /= (xp.linalg.norm(to_centroid, axis=1, keepdims=True) + 1e-8)
+    @property
+    @synchronized
+    def anchor_camera(self) -> 'CameraModel':
+        """
+        Finds the 'primary' camera of the rig.
+        Checks metadata first, then falls back to finding the camera at Identity.
+        """
+        # Check metadata
+        if 'refinement_anchor' in self.metadata:
+            return self[self.metadata['refinement_anchor']]
 
-        alignment = xp.sum(optical_axes * to_centroid, axis=1)
-        avg_alignment = xp.mean(alignment)
+        # Heuristic: Look if there is one (and only one) camera at [0, 0, 0]
+        at_zero = [xp.allclose(cam.center, 0, atol=1e-5) for cam in self]
+        if sum(at_zero) == 1:
+            return self[int(np.argmax(at_zero))]
 
-        return avg_alignment > 0.2  # > 0 means generally inward-facing
+        # Fallback to first camera
+        return self[0]
 
     # ──────────────── Full rig methods ────────────────
 
@@ -1060,155 +1084,119 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def scene_bounds(
+    def rig_bounds(self, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
+        """
+        Computes the bounding box encompassing all the cameras.
+
+        Args:
+            padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
+
+        Returns:
+            Dict with 'x', 'y', 'z' tuples (min, max)
+        """
+        self._ensure_synced()
+        centers = self.centers
+        mins, maxs = xp.min(centers, axis=0), xp.max(centers, axis=0)
+
+        if padding > 0:
+            span = xp.maximum(maxs - mins, 1e-6)
+            mins -= span * padding
+            maxs += span * padding
+
+        return {'x': (float(mins[0]), float(maxs[0])),
+                'y': (float(mins[1]), float(maxs[1])),
+                'z': (float(mins[2]), float(maxs[2]))}
+
+    @synchronized
+    def subject_bounds(
             self,
             points2d: Optional[ArrayLike] = None,
+            points3d: Optional[ArrayLike] = None,
             weights: Optional[ArrayLike] = None,
-            error_threshold: float = 2.0,
-            frustum_overlap_threshold: float = 0.75,
-            frustum_depth_range: Optional[Tuple[float, float]] = None,
-            method: str = 'iqr',  # 'iqr' or 'percentile'
+            error_threshold: Optional[float] = None,
+            method: str = 'iqr',
             percentile: float = 1.0,
             iqr_factor: float = 1.5
     ) -> Dict[str, Tuple[float, float]]:
         """
-        Estimates the bounding box of the working volume.
-
-        Two modes:
-            - If 'points2d' observations are provided, triangulates 3D points and computes
-            bounds based on valid observations. Precise, but requires sparse data.
-
-            - If no observations are provided, uses the volume where the frustums overlap.
-           Useful for initialising volumes (NeRF/Voxel) without sparse features.
+        The bounding box of the working volume.
 
         Args:
-            points2d: Optional observations (C, N, 2): if not provided, the frustum intersection is used
+            points2d: Optional observations (C, N, 2)
+            points3d: Optional 3D points (N, 2)
             weights: Optional weights for triangulation
-            error_threshold: Max error for triangulation filtering (in pixels)
-            frustum_overlap_threshold: (0.0 to 1.0). When using frustum intersection, a point must be
-                                       seen by this fraction of cameras to be included
-            frustum_depth_range: (min, max) depth. If None, estimated automatically from camera convergence
-            method: Which method to use, IQR or percentile
-            percentile: Percentile to clip outliers when computing bounds, defaults to 1.0 (only used when method = 'percentile')
-            iqr_factor: Multiplier for IQR, defaults to 1.5 (only used when method = 'iqr')
+            error_threshold: Optional error threshold (in pixels) to use for filtering
+            method: Which method to use for filtering: IQR or percentile
+            percentile: Percentile to clip outliers, defaults to 1.0 (only used for Percentile method)
+            iqr_factor: Multiplier for IQR, defaults to 1.5 (only used for IQR method)
 
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
 
-        # Reprojection error mode
-        if points2d is not None:
-            points2d = xp.asarray(points2d)
+        self._ensure_synced()
+        cloud = None
 
-            points3d = self.triangulate(
-                points2d=points2d,
-                weights=xp.asarray(weights) if weights is not None else None,
-            )
+        if points2d is not None or points3d is not None:
+            p3d = xp.asarray(points3d) if points3d is not None else self.triangulate(points2d, weights=weights)
 
-            # Compute errors for filtering
-            metrics_dict = self.reprojection_metrics(
-                points2d=points2d,
-                points3d=points3d,
-                per_point=True
-            )
-
-            return compute_bounds(
-                points3d=points3d,
-                errors=metrics_dict['mre_per_point'],
-                error_threshold=error_threshold,
-                method=method,
-                percentile=percentile,
-                iqr_factor=iqr_factor
-            )
-
-        # Frustum intersection mode
-        else:
-            if frustum_depth_range is not None:
-                z_min, z_max = frustum_depth_range
+            if error_threshold is not None and points2d is not None:
+                metrics = self.reprojection_metrics(points2d, p3d, per_point=True)
+                mask = (metrics['mre_per_point'] <= error_threshold) & xp.all(xp.isfinite(p3d), axis=-1)
+                cloud = p3d[mask]
             else:
-                avg_depth = xp.median(self.depths)
-                z_min, z_max = avg_depth * 0.2, avg_depth * 2.0
+                # Use all finite points
+                cloud = p3d[xp.all(xp.isfinite(p3d), axis=-1)]
 
-            # Generate candidate points using cached frustum geometry
-            # Get corners at various depth slices
-            depth_steps = xp.linspace(z_min, z_max, num=5)
+        # Geometric fallback (if no points provided or triangulation failed)
+        if cloud is None or len(cloud) == 0:
+            if self.is_convergent:
+                # Single point at intersection
+                cloud = self.convergence_point[None, :]
+            else:
+                # A ring/shell of points at working depth
+                cloud = self.centers + (self.anchor_camera.T[:, :3, 2] * self.depths[:, None])
 
-            # Use raycast on corners directly
-            corners_2d = xp.stack([c.intrinsics.image_corners[:4] for c in self._cameras])  # (C, 4, 2)
-            origins, directions = self.raycast(corners_2d)  # O: (C, 3), D: (C, 4, 3)
-
-            candidates = []
-            for z in depth_steps:
-                # P = O + D * z
-                pts = origins[:, None, :] + directions * z  # (C, 4, 3)
-                candidates.append(pts.reshape(-1, 3))
-
-            all_candidates = xp.concatenate(candidates, axis=0)
-
-            # Filter visibility
-            proj = self.project(all_candidates)  # (C, N, 2)
-            visibility_counts = xp.sum(xp.isfinite(proj[..., 0]).astype(xp.float32), axis=0)
-
-            # Ensure at least 2 cameras if threshold yields 0 or 1
-            required_counts = max(len(self) * frustum_overlap_threshold, 2.0)
-            survivors = all_candidates[visibility_counts >= required_counts]
-
-            if survivors.shape[0] == 0:
-                # Fallback: returning bounds of all candidates limited by z_range
-                survivors = all_candidates
-
-            # Compute bounds
-            mins = xp.nanmin(survivors, axis=0)
-            maxs = xp.nanmax(survivors, axis=0)
-
-            return {
-                'x': (float(mins[0]), float(maxs[0])),
-                'y': (float(mins[1]), float(maxs[1])),
-                'z': (float(mins[2]), float(maxs[2]))
-            }
+        # Stats-based bounds (IQR or percentile)
+        return compute_bounds(
+            points3d=cloud,
+            errors=xp.zeros(cloud.shape[0]),  # already filtered
+            error_threshold=1.0,
+            method=method,
+            percentile=percentile,
+            iqr_factor=iqr_factor
+        )
 
     @synchronized
-    def rig_bounds(
-            self,
-            scene_bounds: Optional[Dict[str, Tuple[float, float]]] = None,
-            padding: float = 0.0,
-            **kwargs
-    ) -> Dict[str, Tuple[float, float]]:
+    def scene_bounds(self, **kwargs) -> Dict[str, Tuple[float, float]]:
         """
-        Computes the bounding box encompassing the cameras and the scene.
-
-        If 'scene_bounds' is not passed, it generates it internally,
-        then expands that box to include the camera centers.
+        Convenience method: Bounding box of the full scene (union of rig volume and working volume).
 
         Args:
-            padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
-            **kwargs: Arguments passed directly to `scene_bounds()` method
+            All keyword args that subject_bounds() method accepts:
+
+            points2d: Optional observations (C, N, 2)
+            points3d: Optional 3D points (N, 2)
+            weights: Optional weights for triangulation
+            error_threshold: Optional error threshold (in pixels) to use for filtering
+            method: Which method to use for filtering: IQR or percentile
+            percentile: Percentile to clip outliers, defaults to 1.0 (only used for Percentile method)
+            iqr_factor: Multiplier for IQR, defaults to 1.5 (only used for IQR method)
 
         Returns:
-            Dict with 'x', 'y', 'z' tuples (min, max).
+            Dict with 'x', 'y', 'z' tuples (min, max)
         """
 
-        sb = scene_bounds if scene_bounds is not None else self.scene_bounds(**kwargs)
+        rb = self.rig_bounds()
+        sb = self.subject_bounds(**kwargs)
 
-        scene_min = xp.array([sb['x'][0], sb['y'][0], sb['z'][0]], dtype=xp_float)
-        scene_max = xp.array([sb['x'][1], sb['y'][1], sb['z'][1]], dtype=xp_float)
+        res = {}
+        for axis in ['x', 'y', 'z']:
+            low = min(rb[axis][0], sb[axis][0])
+            high = max(rb[axis][1], sb[axis][1])
+            res[axis] = (low, high)
 
-        points = xp.concatenate([self.centers, scene_min[None, :], scene_max[None, :]], axis=0)
-
-        g_min = xp.min(points, axis=0)
-        g_max = xp.max(points, axis=0)
-
-        if padding > 0:
-            # Avoid zero-span issues (single point)
-            span = xp.maximum(g_max - g_min, 1e-6)
-            g_min -= span * padding
-            g_max += span * padding
-
-        return {
-            'x': (float(g_min[0]), float(g_max[0])),
-            'y': (float(g_min[1]), float(g_max[1])),
-            'z': (float(g_min[2]), float(g_max[2]))
-        }
+        return res
 
     # ──────────────── Translation/rotation ────────────────
 
@@ -1357,46 +1345,51 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @mutates
     def set_origin(
             self,
-            target: Union[str, int, 'CameraModel', Literal['scene'], Sequence[float]],
+            target: Optional[Union[str, int, 'CameraModel', Sequence[float]]],
             return_transform: bool = False
     ) -> Optional[xp.ndarray]:
         """
-        Moves the current rig's world origin (0, 0, 0) to a specific target (keeps orientation).
+        Moves the current rig's world origin (0, 0, 0) to a specific target.
 
         Args:
-            target:
-                - str/int: Name or index of a camera. That camera becomes (0, 0, 0)
-                - CameraModel: The camera to become the origin (it doesn't have to be part of the rig).
-                - 'scene': Computes the intersection of all optical axes (look-at point)
-                - Sequence[float]: A (3,) vector to become the new origin (keeping rotation)
-             return_transform: If True, returns the 4x4 matrix 'T_old2new' that maps
-                              points from the old coordinate system to the new one.
+            target: Optional. If not passed, the intersection of all optical axes (convergence point) is used
+                if the rig is convergent. Otherwise, the centroid of the rig is used.
+
+                If specified, it accepts:
+                    - Name (str) or index (int) of a camera in the rig. That camera becomes (0, 0, 0) and the
+                        world is aligned with its local axes.
+                    - CameraModel: A camera to become the origin (it doesn't necessarily have to be part of the rig).
+                        The world origin is also aligned with this camera's local axes.
+                    - Sequence[float]: A (3,) vector to become the new origin (keeping rotation)
+
+            return_transform: If True, returns the 4x4 matrix 'T_old2new' that maps points from the old
+                coordinate system to the new one.
         """
 
-        # Case A: Scene center (look-at point)
+        # Case A: Scene center
         if isinstance(target, str) and target == 'scene':
-            # Convergence point becomes (0, 0, 0), keep identity rotation
-            center = self.convergence_point
+            if self.is_convergent:
+                # Puts (0, 0, 0) where the cameras are looking
+                center = self.convergence_point
+            else:
+                # Divergent/360 Rig: Puts (0, 0, 0) in the middle of the camera ring
+                center = xp.mean(self.centers, axis=0)
+
             M = xp.eye(4, dtype=xp_float)
-            M[:3, 3] = -center  # Move world so this point is 0
-            desc = f"lookat:{center.tolist()}"
+            M[:3, 3] = -center
+            orig_desc = 'convergence' if self.is_convergent else 'centroid'
 
         # Case B: Specific camera (by object, name, or index)
         elif isinstance(target, (str, int, CameraModel)):
 
             if isinstance(target, CameraModel):
                 cam_target = target
-
-                if cam_target in self:
-                    # If the camera is part of the rig already, use its name
-                    desc = f"camera:{cam_target.name}"
-                else:
-                    # Otherwise use its position
-                    desc = f"coords:{cam_target.center.tolist()}"
+                # If the camera is part of the rig already, use its name. If not part of the rig, it is just a coord.
+                orig_desc = f"camera:{cam_target.name}" if cam_target in self else 'manual_offset'
             else:
                 idx = self._resolve_idx(target)
                 cam_target = self._cameras[idx]
-                desc = f"camera:{cam_target.name}"
+                orig_desc = f"camera:{cam_target.name}"
 
             M = cam_target.T
 
@@ -1405,13 +1398,15 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             vec = xp.asarray(target, dtype=xp_float)
             M = xp.eye(4, dtype=xp_float)
             M[:3, 3] = -vec
-            desc = f"coords:{vec.tolist()}"
+            orig_desc = 'manual_offset'
 
         else:
             raise ValueError(f"Unknown target: {target}")
 
         self.transform(invert_transform(M))
-        self.metadata['origin'] = desc
+
+        self.metadata['origin'] = orig_desc
+        self.metadata['axes'] = systems_axes_desc.get(self.metadata.get('coordinate_system', 'lucida'), 'unknown')
 
         return M if return_transform else None
 
@@ -1428,17 +1423,15 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             up: The world-space "up" vector to resolve rig roll (3,)
         """
 
-        direction = xp.asarray(direction, dtype=xp_float)
-        up = xp.asarray(up, dtype=xp_float)
+        self._ensure_synced()
 
-        # Determine Rig gaze
+        direction = xp.asarray(direction, dtype=xp_float)
         pivot = xp.mean(self.centers, axis=0)
-        current_fwd = xp.mean(self.T[:, :3, 2], axis=0)  # Average world-Z of cameras
+
+        current_fwd, strength = self.directionality
         desired_fwd = direction / (xp.linalg.norm(direction) + 1e-9)
 
-        # Rotation for 'facing the current way'
         R_start = lookat_matrix(eye=pivot, target=pivot + current_fwd, up=up)[:3, :3]
-        # Rotation for 'facing the new way'
         R_end = lookat_matrix(eye=pivot, target=pivot + desired_fwd, up=up)[:3, :3]
 
         R_delta = R_end @ R_start.T
