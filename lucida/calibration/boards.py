@@ -43,7 +43,7 @@ class ChessBoard:
 
     def __repr__(self) -> str:
         return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
-                f" (world units: {self.width:.2f}x{self.height:.2f}, squares={self.square_length:.2f})>")
+                f" (dims=[{self.width:.2f}, {self.height:.2f}], squares={self.square_length:.2f})>")
 
     def __str__(self) -> str:
 
@@ -169,7 +169,7 @@ class CharucoBoard(ChessBoard):
 
     def __repr__(self) -> str:
         return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
-                f" (world units: {self.width:.2f}x{self.height:.2f},"
+                f" (dims=[{self.width:.2f}, {self.height:.2f}],"
                 f" squares={self.square_length:.2f},"
                 f" markers={self.marker_length:.3f})>")
 
