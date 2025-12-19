@@ -611,10 +611,16 @@ class MultiviewCalibrationTool:
                     camera_centers=camera_centers
                 )
 
-                mre_per_view = metrics.get('mre_per_view')
-                if mre_per_view:
-                    for i, cam in enumerate(self.rig):
-                        cam.stats['mre'] = float(xp.nanmean(mre_per_view[i]))
+                rms_per_view = metrics.get('rms_per_view')
+                # mre_per_view = metrics.get('mre_per_view')
+                for i, cam in enumerate(self.rig):
+                    # if mre_per_view:
+                    #     cam.stats['mre'] = float(xp.nanmean(mre_per_view[i]))
+
+                    if rms_per_view:
+                        val = float(xp.nanmean(rms_per_view[i]))
+                        cam.intrinsics.rms = val
+                        cam.extrinsics.rms = val
 
                 # Compute parallax statistics if available
                 parallax_stats = None
@@ -652,7 +658,6 @@ class MultiviewCalibrationTool:
                     T_c2w_stack=current_T_c2w,
                     cov_intr_stack=cov_intr_final,
                     cov_extr_stack=cov_extr_final,
-                    rms_per_view=rms_per_view
                 )
 
                 # Store metrics in rig metadata
@@ -706,11 +711,6 @@ class MultiviewCalibrationTool:
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]
-
-                if rms_per_view is not None:
-                    val = float(xp.nanmean(rms_per_view[i]))
-                    cam.intrinsics.rms = val
-                    cam.extrinsics.rms = val
 
                 if cov_intr_stack is not None:
                     # If shared, cov_intr_stack is (1, dim, dim), use index 0
