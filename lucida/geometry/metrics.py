@@ -207,8 +207,12 @@ def reprojection_metrics(
         axes = tuple(range(sq_diff_safe.ndim))
         view_axes_tuple = (view_axis,) if isinstance(view_axis, int) else view_axis
 
-        # sum_axes will be (1, 2) if input is (C, P, N) and view_axis is 0
-        sum_axes = tuple(ax for ax in axes if ax not in view_axes_tuple)
+        # Sum over every axis that is not a view axis
+        if len(axes) <= 1:
+            sum_axes = axes
+        else:
+            # sum_axes will be (1, 2) if input is (C, P, N) and view_axis is 0
+            sum_axes = tuple(ax for ax in axes if ax not in view_axes_tuple)
 
         count_per_view = xp.sum(final_mask.astype(xp.float32), axis=sum_axes)
         has_data_view = count_per_view > 0
