@@ -49,7 +49,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             covariance: Optional[ArrayLike] = None,
             stats: Optional[Dict[str, float]] = None,
             metadata: Optional[Dict[str, Any]] = None
-    ):
+        ):
 
         self._identity = xp.eye(4, dtype=xp_float)
 
@@ -150,9 +150,13 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @synchronized
     def is_set(self) -> bool:
         """
-        Returns True if the extrinsics are valid and not identity.
+        Returns True if extrinsics are valid and not the default state.
+        Identity is considered 'set' if it has calibration statistics.
         """
-        return self._is_set_extrinsics
+        is_identity = xp.allclose(self.T, self._identity, atol=1e-6)
+        if is_identity:
+            return self._is_valid_extrinsics and len(self.stats) > 0
+        return self._is_valid_extrinsics
 
     # ──────────────── Main properties ────────────────
 
@@ -460,7 +464,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             'T': np.asarray(self._T).tolist(),
             'rvec': np.asarray(rotation_vector(self._T[:3, :3])).tolist(),
             'tvec': np.asarray(self._T[:3, 3]).tolist(),
-            'center': np.asarray(-self._T[:3, :3].T @ self._T[:3, 3]).tolist(),
+            'center': np.asarray(-self._T[:3, :3].T @ self._T[:3, 3]).tolist()
         }
 
         if self.covariance is not None:
