@@ -29,9 +29,8 @@ if __name__ == "__main__":
         sys.exit(1)
 
     rig = CameraRig.load(param_file)
+    rig.set_origin('banana')
     print(f"Loaded rig with {len(rig)} cameras: {[c.name for c in rig]}")
-
-    volume = rig.metadata.get('volume_of_trust', None)
 
     # Check for debug point data
     points_filename = 'detections.npz'
@@ -41,7 +40,6 @@ if __name__ == "__main__":
         print(f"No debug points found ({points_filename}). Plotting cameras only.")
         viz.draw_calibration_scene(
             rig=rig,
-            trust_volume=volume,
             title=f"Calibration Setup: {folder_path.name}"
         )
         plt.show()
@@ -124,11 +122,10 @@ if __name__ == "__main__":
         points3d=points3d_frame,
         points2d=points2d_frame,
         visibility_mask=vis_mask_frame,
-        trust_volume=volume,
         point_errors=per_obs_error_frame,
         worst_point_idx=worst_point_idx,
         frustum_scale=0.5,
-        rig_orientation='right',
+        rig_orientation='down',
         title=f"3D Scene (Frame {frame_idx})"
     )
     plt.show()

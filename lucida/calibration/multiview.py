@@ -195,7 +195,7 @@ class MultiviewCalibrationTool:
             if self._final_points2d is not None:
                 # Use previous threshold from metadata if available, else default
                 thresh = self.rig.metadata.get('volume_err_thresh', 1.5)
-                self._compute_vot(threshold=thresh)
+                self._compute_working_volume(threshold=thresh)
         else:
             self._volume_of_trust = None
 
@@ -583,7 +583,7 @@ class MultiviewCalibrationTool:
 
                 self._is_refined = True
 
-                self._compute_vot()
+                self._compute_working_volume()
 
                 self.clear_samples()
 
@@ -961,20 +961,19 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def _compute_vot(self, threshold: float = 1.5, iqr_factor: float = 1.5):
+    def _compute_working_volume(self, threshold: float = 1.5, iqr_factor: float = 1.5):
+        """
+        Calculates the working volume bounds based on final triangulated points and commits them to the CameraRig.
+        """
 
         if not self._is_refined:
             return
 
-        self._volume_of_trust = self.rig.subject_bounds(
+        self.rig.set_working_volume(
             points2d=self._final_points2d.reshape(self._nb_cameras, -1, 2),
             error_threshold=threshold,
             iqr_factor=iqr_factor
         )
-
-        # TODO: Maybe this should be set internally in the rig class?
-        self.rig.metadata['volume_of_trust'] = self._volume_of_trust
-        self.rig.metadata['volume_err_thresh'] = threshold
 
     def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
         """

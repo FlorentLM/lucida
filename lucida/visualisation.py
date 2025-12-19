@@ -583,7 +583,7 @@ def draw_calibration_scene(
         points3d: Optional[ArrayLike] = None,
         points2d: Optional[ArrayLike] = None,
         visibility_mask: Optional[ArrayLike] = None,
-        trust_volume: Optional[Dict] = None,
+        working_volume: Optional[Dict] = None,
         point_errors: Optional[ArrayLike] = None,
         worst_point_idx: Optional[int] = None,
         object_points: Optional[ArrayLike] = None,
@@ -602,7 +602,7 @@ def draw_calibration_scene(
         points3d: Triangulated points (N, 3)
         points2d: Observed points (C, N, 2)
         visibility_mask: Mask of valid observations (C, N)
-        trust_volume: Dictionary defining the volume of trust
+        working_volume: Optional dict, override the rig's working volume
         point_errors: Per-camera per-point errors (C, N) for colouring
         worst_point_idx: Index of the worst point to highlight
         object_points: Local coordinates of calibration board points (N, 3)
@@ -630,9 +630,11 @@ def draw_calibration_scene(
     center_point = rig.convergence_point
     viz_depths = rig.depths * frustum_scale
 
-    if trust_volume is not None:
+    volume_aabb = working_volume or rig.metadata.get('working_volume', None)
+
+    if volume_aabb is not None:
         draw_aabb(
-            trust_volume,
+            volume_aabb,
             center_point=center_point,
             view_transform=T_view,
             ax=ax
