@@ -567,12 +567,21 @@ class MultiviewCalibrationTool:
                 # Calculate final residuals for all optimised parameters
                 reproj_object = self.rig.project_object(self._object_points, current_obj_poses)
 
+                metrics = self.rig.reprojection_metrics(
+                    points2d=self._ba_points2d,
+                    points3d=reproj_object,
+                    visibility_mask=self._ba_visibility,
+                    per_view=True,
+                    view_axis=0
+                )
+
                 self._apply_results_to_rig(
                     K_stack=current_K,
                     D_stack=current_D,
                     T_c2w_stack=current_T_c2w,
                     cov_intr_stack=cov_intr_final,
-                    cov_extr_stack=cov_extr_final
+                    cov_extr_stack=cov_extr_final,
+                    rms_per_view=metrics['rms_per_view']
                 )
 
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'
@@ -608,7 +617,8 @@ class MultiviewCalibrationTool:
             D_stack,
             T_c2w_stack,
             cov_intr_stack=None,
-            cov_extr_stack=None
+            cov_extr_stack=None,
+            rms_per_view=None
         ):
         """
         Updates the CameraRig with optimised parameters, covariances, and final RMS.
@@ -622,6 +632,11 @@ class MultiviewCalibrationTool:
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]
+
+                if rms_per_view is not None:
+                    val = float(xp.nanmean(rms_per_view[i]))
+                    cam.intrinsics.rms = val
+                    cam.extrinsics.rms = val
 
                 if cov_intr_stack is not None:
                     # If shared, cov_intr_stack is (1, dim, dim), use index 0

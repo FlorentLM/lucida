@@ -203,21 +203,24 @@ def reprojection_metrics(
             )
 
     if per_view_errors:
-        # Summing over points: last dimension of the batch excluding coords
-        # (if input is (C, N, 2), points axis is -2, which becomes -1 in sq_diff (C, N))
-        points_axis = -1
 
-        count_per_view = xp.sum(final_mask.astype(xp.float32), axis=points_axis)
+        axes = tuple(range(sq_diff_safe.ndim))
+        view_axes_tuple = (view_axis,) if isinstance(view_axis, int) else view_axis
+
+        # sum_axes will be (1, 2) if input is (C, P, N) and view_axis is 0
+        sum_axes = tuple(ax for ax in axes if ax not in view_axes_tuple)
+
+        count_per_view = xp.sum(final_mask.astype(xp.float32), axis=sum_axes)
         has_data_view = count_per_view > 0
         safe_view_counts = xp.maximum(count_per_view, 1.0)
 
-        # RMS per view
-        sse_per_view = xp.sum(sq_diff_safe, axis=points_axis)
+        # RMS per view (collapsing all non-view dimensions, e.g. time and points)
+        sse_per_view = xp.sum(sq_diff_safe, axis=sum_axes)
         rms_per_view = xp.sqrt(sse_per_view / safe_view_counts)
         results['rms_per_view'] = xp.where(has_data_view, rms_per_view, xp.nan)
 
         # MRE per view
-        sum_dist_per_view = xp.sum(dist_safe, axis=points_axis)
+        sum_dist_per_view = xp.sum(dist_safe, axis=sum_axes)
         mre_per_view = sum_dist_per_view / safe_view_counts
         results['mre_per_view'] = xp.where(has_data_view, mre_per_view, xp.nan)
 
