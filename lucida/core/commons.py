@@ -2,6 +2,7 @@ import re
 import math
 from typing import Literal, Dict, Tuple, Union
 import numpy as np
+
 from lucida.geometry.backend import xp, xp_float
 
 
@@ -325,30 +326,3 @@ systems_axes_desc: Dict['CoordinateSystem', str] = {
     'colmap': 'X-Right, Y-Down, Z-Forward',
 
 }
-
-##
-
-def _get_origin_cam(rig: 'CameraRig'):
-    # TODO: Integrate this somewhere AND decide on a standard for the metadata keys...
-
-    if 'origin' in rig.metadata:
-        origin_val = rig.metadata['origin']
-        if origin_val.startswith('camera:'):
-            cam_name = origin_val.split(':')[-1]
-            origin_cam = rig[cam_name]
-    elif 'origin_camera' in rig.metadata:
-        origin_val = rig.metadata['origin_camera']
-        origin_cam = rig[origin_val]
-    else:
-        # Fallback to first camera (for now)
-        origin_cam = rig[0]
-
-    # Try to see if one (and only one) camera looks like the origin
-    non_orig_cam = np.zeros(len(rig), dtype=bool)
-    for i, cam in enumerate(rig):
-        if cam.extrinsics.is_set:
-            non_orig_cam[i] = True
-    if np.sum(~non_orig_cam) == 1:
-        origin_cam = rig[int(np.argwhere(~non_orig_cam).squeeze())]
-
-    return origin_cam
