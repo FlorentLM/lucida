@@ -90,7 +90,7 @@ class MultiviewCalibrationTool:
             self,
             rig: CameraRig,
             calibration_board: Union['ChessBoard', 'CharucoBoard'],
-            origin_cam: Optional[Union[int, str]] = None,
+            anchor_cam: Optional[Union[int, str]] = None,
             min_samples: int = 100,
             max_samples: int = 300,
             angular_thresh_deg: float = 10.0,
@@ -100,7 +100,7 @@ class MultiviewCalibrationTool:
         Args:
             rig: The CameraRig instance to calibrate
             calibration_board: The target board definition
-            origin_cam: Optional, the name or index of the camera to fix at Identity (0, 0, 0)
+            anchor_cam: Optional, the name or index of the camera to use as anchor during the online estimation
             min_samples: Minimum number of frames required to run the final Bundle Adjustment
             max_samples: Maximum size of the rolling buffer for samples
             angular_thresh_deg: Consistency threshold for rotation consensus
@@ -109,7 +109,7 @@ class MultiviewCalibrationTool:
 
         self.rig = rig
         self._nb_cameras = len(self.rig)
-        self._origin_cam_idx = self.rig.get_index(origin_cam) if isinstance(origin_cam, str) else origin_cam
+        self._anchor_cam_idx = self.rig.get_index(anchor_cam) if anchor_cam is not None else None
 
         self.calibration_board = calibration_board
 
@@ -168,13 +168,13 @@ class MultiviewCalibrationTool:
         new_origin_name = self.rig.get_name(new_origin_cam)
         new_orig_idx = self.rig.get_index(new_origin_cam) if isinstance(new_origin_cam, str) else new_origin_cam
 
-        if new_orig_idx == self._origin_cam_idx:
+        if new_orig_idx == self._anchor_cam_idx:
             return
 
         # Call rig set_origin and get the transform matrix used (old world -> new world)
         T_old2new = self.rig.set_origin(new_origin_cam, return_transform=True)
 
-        self._origin_cam_idx = new_orig_idx
+        self._anchor_cam_idx = new_orig_idx
 
         # Update current pose
         if self._current_object_pose is not None:
@@ -212,7 +212,7 @@ class MultiviewCalibrationTool:
 
         Behaviour:
             1. Solves PnP for this single view to verify geometry.
-            2. If valid, buffers the frame in the synchronization queue.
+            2. If valid, buffers the frame in the synchronisation queue.
             3. Attempts to match this frame with buffered frames from other cameras.
 
         Returns:
@@ -306,17 +306,19 @@ class MultiviewCalibrationTool:
         Estimates object pose from consensus and updates CameraRig.
         Syncs with coverage monitors/stack.
         """
-
         positioned_cams = self.positioned_mask
 
-        # Can't do anything if the origin is not established
-        # (but the init should have taken care of this, this just hsandles edge cases where a reset happened)
         if not np.any(positioned_cams):
-            self._current_object_pose = None
-            return
+            self._anchor_cam_idx = detections[0].cam_index
+
+            with self.rig.locked():
+                self.rig[self._anchor_cam_idx].extrinsics.T = xp.eye(4)
+
+            # Re-fetch positioned_mask now that _origin_cam_idx is set
+            positioned_cams = self.positioned_mask
+            logger.info(f"Tool bootstrapped origin using camera: {self.rig.get_name(self._anchor_cam_idx)}")
 
         sample = self._pack_observations(detections)
-
         # Identify which detecting cameras are already positioned in the rig
         # (we only use 'positioned' cameras to vote for the object pose)
         active_indices = sample.cam_indices
@@ -369,7 +371,7 @@ class MultiviewCalibrationTool:
         # Update CameraRig extrinsics
         with self.rig.locked():
             for i, cam_idx in enumerate(active_indices):
-                if cam_idx == self._origin_cam_idx:
+                if cam_idx == self._anchor_cam_idx:
                     continue  # dont update origin
 
                 # T_c2w_detected[i] is the new world position for camera cam_idx
@@ -397,7 +399,7 @@ class MultiviewCalibrationTool:
         has_extr_prior = True
 
         for i, cam in enumerate(self.rig):
-            if i == self._origin_cam_idx:
+            if i == self._anchor_cam_idx:
                 continue
 
             if cam.extrinsics.covariance is None:
@@ -473,6 +475,13 @@ class MultiviewCalibrationTool:
 
         current_P = len(self._samples_stack)
 
+        # Switch from the temporary anchor to the highest-quality one
+        best_anchor_idx = self._identify_best_anchor()
+        ba_anchor_name = self.rig.get_name(best_anchor_idx)
+
+        # Re-base the rig to this anchor
+        self.update_origin(best_anchor_idx)
+
         # try loop to avoid crashes on low memory
         while current_P >= self._min_samples:
             try:
@@ -528,7 +537,7 @@ class MultiviewCalibrationTool:
                         visibility_mask=self._ba_visibility,
                         object_points=self._object_points,
                         object_poses=current_obj_poses,
-                        origin_cam_idx=self._origin_cam_idx,
+                        origin_cam_idx=self._anchor_cam_idx,
                         distortion_model=config.distortion_model,
                         fix_intrinsics=config.fix_intrinsics,
                         fix_extrinsics=config.fix_extrinsics,
@@ -560,6 +569,11 @@ class MultiviewCalibrationTool:
                     cov_intr_stack=cov_intr_final,
                     cov_extr_stack=cov_extr_final
                 )
+
+                # Normalise: move from the 'mathematical anchor' to a 'logical origin'
+                self.rig.set_origin()
+                self._anchor_cam_idx = None  # no more temporary anchor
+                self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
@@ -596,7 +610,7 @@ class MultiviewCalibrationTool:
 
             # Map optimization indices (0..N-1) back to rig indices
             # The BA removes the origin camera from the optimization vector
-            optim_indices = [i for i in range(self._nb_cameras) if i != self._origin_cam_idx]
+            optim_indices = [i for i in range(self._nb_cameras) if i != self._anchor_cam_idx]
 
             for i, cam in enumerate(self.rig):
                 cam.intrinsics.K = K_stack[i]
@@ -610,7 +624,7 @@ class MultiviewCalibrationTool:
                     cam.intrinsics.covariance = cov_intr_stack[idx]
 
                 if cov_extr_stack is not None:
-                    if i == self._origin_cam_idx:
+                    if i == self._anchor_cam_idx:
                         # The origin is fixed, so 0 variance
                         cam.extrinsics.covariance = None
                     else:
@@ -754,6 +768,34 @@ class MultiviewCalibrationTool:
 
         logger.debug(f"[ACCEPTED] Frame {sample.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
         return True
+
+    def _identify_best_anchor(self) -> int:
+        """Finds the camera best suited to be the BA anchor based on connectivity and quality."""
+        scores = np.zeros(self._nb_cameras)
+
+        for cam_idx in range(self._nb_cameras):
+            # Connectivity: How many multi-view samples included this camera?
+            visibility_count = sum(1 for s in self._samples_stack if cam_idx in s.cam_indices)
+
+            # Quality: Average PnP error from the buffer for this camera
+            relevant_obs = [
+                obs for buf in self._detection_buffer
+                for obs in buf.values() if obs.cam_index == cam_idx
+            ]
+
+            if visibility_count == 0:
+                scores[cam_idx] = -1
+                continue
+
+            avg_rms = np.mean([obs.detection.rms for obs in relevant_obs]) if relevant_obs else 1.0
+
+            # Scoring: High count is good, high RMS is bad
+            # 1.0 added to avg_rms to avoid division by very small numbers
+            scores[cam_idx] = visibility_count / (1.0 + avg_rms)
+
+        best_idx = int(np.argmax(scores))
+        logger.info(f"Selected camera {self.rig.get_name(best_idx)} as BA anchor (Score: {scores[best_idx]:.2f})")
+        return best_idx
 
     def _prepare_ba_data(self, P):
         """Unpacks sample deque into dense arrays for backend."""
@@ -921,18 +963,17 @@ class MultiviewCalibrationTool:
     def _compute_vot(self, threshold: float = 1.5, iqr_factor: float = 1.5):
 
         if not self._is_refined:
-            return None
+            return
 
-        self._volume_of_trust = self.rig.scene_bounds(
+        self._volume_of_trust = self.rig.subject_bounds(
             points2d=self._final_points2d.reshape(self._nb_cameras, -1, 2),
             error_threshold=threshold,
             iqr_factor=iqr_factor
         )
 
+        # TODO: Maybe this should be set internally in the rig class?
         self.rig.metadata['volume_of_trust'] = self._volume_of_trust
         self.rig.metadata['volume_err_thresh'] = threshold
-
-        return self._volume_of_trust
 
     def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
         """
@@ -976,10 +1017,15 @@ class MultiviewCalibrationTool:
     @property
     def positioned_mask(self) -> np.ndarray:
         """
-        Dynamically check which cameras have valid extrinsics relative to the origin.
+        Dynamically check which cameras have valid extrinsics.
+        The current origin/anchor is always considered positioned.
         """
         mask = np.array([cam.extrinsics.is_set for cam in self.rig], dtype=bool)
-        mask[self._origin_cam_idx] = True
+
+        # If the tool has designated an origin, force it to True in the mask
+        if self._anchor_cam_idx is not None:
+            mask[self._anchor_cam_idx] = True
+
         return mask
 
     @property
