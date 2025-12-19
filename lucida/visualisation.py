@@ -231,8 +231,14 @@ def draw_cameras(
         if len(depth) == 1:
             depth = np.ones(len(rig), dtype=np.float32) * depth
 
-    corners_world = rig.frustum_corners(depth)
-    centers_world = rig.centers
+    # Frustums in world coordinates: the apex is the camera centre
+    frustums_world = rig.frustum_points(depth)
+
+    # Cast to numpy and split for plotting
+    frustums_viz = np.asarray(transform_points(frustums_world, view_transform))
+    frustum_bases = frustums_viz[:, :4, :]
+    centers = frustums_viz[:, -1, :]
+
     anchor = rig.anchor_camera
 
     if colors is None:
@@ -241,28 +247,28 @@ def draw_cameras(
     for i, cam in enumerate(rig):
         col = colors[i]
         is_anchor = (cam.name == anchor.name)
+        cam_pos = centers[i]
+        frustum_plane = frustum_bases[i]
 
         # Transform world -> mpl viz
-        frustum_viz = np.asarray(transform_points(corners_world[i, :4], view_transform))
-        center_viz = np.asarray(transform_points(centers_world[i][None, :], view_transform)[0])
 
         # If it's the anchor, use a bigger/different marker
         marker_size = 50 if is_anchor else 20
         marker_style = '*' if is_anchor else 'o'
 
-        ax.scatter(*center_viz, color=col, s=marker_size, marker=marker_style, edgecolors='none', linewidth=0.5)
+        ax.scatter(*cam_pos, color=col, s=marker_size, marker=marker_style, edgecolors='none', linewidth=0.5)
 
         label_suffix = " (Anchor)" if is_anchor else ""
-        ax.text(*center_viz, s=f" {rig.names[i]}{label_suffix}",
+        ax.text(*cam_pos, s=f" {rig.names[i]}{label_suffix}",
                 color=col, fontsize=8, weight=('bold' if is_anchor else 'normal'))
 
         # Frustum face (the rectangular base)
-        face = Poly3DCollection([frustum_viz], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
+        face = Poly3DCollection([frustum_plane], facecolors=col, alpha=0.1, linewidths=1.2, edgecolors=col)
         ax.add_collection3d(face)
 
-        # Frustum edges (connect camera centre to corners)
-        for p in frustum_viz:
-            ax.plot(*zip(center_viz, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
+        # Frustum edges (connect camera centre to frustum corners)
+        for p in frustum_plane:
+            ax.plot(*zip(cam_pos, p), color=col, linestyle='-', linewidth=1.0, alpha=0.3)
 
     ax = _finalize_plot(ax, title)
 

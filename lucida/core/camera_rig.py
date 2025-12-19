@@ -689,9 +689,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return xp.maximum(dists, 1e-3)
 
     @synchronized
-    def frustum_corners(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
+    def frustum_points(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
         """
-        Returns the 5 frustum corners (top-left, top-right, bottom-left, bottom-right, centre) in world coordinates.
+        Returns the 5 frustum points (top-left, top-right, bottom-left, bottom-right, apex) in world coordinates.
         Uses the estimated convergence depth for each camera if depth is not provided.
 
         Returns:
@@ -707,12 +707,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if depth.ndim == 0:
             depth = xp.broadcast_to(depth, (len(self),))
 
-        # 5 corners per camera (image_corners is (C, 5, 2))
-        corners_2d = xp.stack([c.intrinsics.image_corners for c in self._cameras])
-
-        # Unproject expects depth broadcastable to (C, 5)
-        # depth[:, None] -> (C, 1)
-        return self.unproject(corners_2d, depth[:, None])
+        frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None])
+        return xp.concatenate((frustum_bases, self.centers[:, None, :]), axis=1)
 
     @synchronized
     def raycast(

@@ -287,7 +287,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @property
     @synchronized
     def x(self) -> float:
-        return super().x
+        return float(super().x)
 
     @x.setter
     @mutates
@@ -297,7 +297,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @property
     @synchronized
     def y(self) -> float:
-        return super().y
+        return float(super().y)
 
     @y.setter
     @mutates
@@ -307,7 +307,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @property
     @synchronized
     def z(self) -> float:
-        return super().z
+        return float(super().z)
 
     @z.setter
     @mutates

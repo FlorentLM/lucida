@@ -540,15 +540,15 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @property
     def x(self) -> Union[float, xp.ndarray]:
-        return self.center[0]
+        return self.T_c2w[..., 0, 3]
 
     @property
     def y(self) -> Union[float, xp.ndarray]:
-        return self.center[1]
+        return self.T_c2w[..., 1, 3]
 
     @property
     def z(self) -> Union[float, xp.ndarray]:
-        return self.center[2]
+        return self.T_c2w[..., 2, 3]
 
     # ──────────────── Methods ────────────────
 
