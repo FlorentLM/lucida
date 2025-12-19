@@ -665,7 +665,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         if strength < 0.1:
             # Rig is highly divergent: fallback to first camera's direction
-            return self.anchor_camera.T[0, :3, 2], 0.0
+            return self.anchor_camera.T[:3, 2], 0.0
 
         return avg_fwd / strength, strength
 
@@ -1346,7 +1346,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @mutates
     def set_origin(
             self,
-            target: Optional[Union[str, int, 'CameraModel', Sequence[float]]],
+            target: Optional[Union[str, int, 'CameraModel', Sequence[float]]] = None,
             return_transform: bool = False
     ) -> Optional[xp.ndarray]:
         """
@@ -1368,7 +1368,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """
 
         # Case A: Scene center
-        if isinstance(target, str) and target == 'scene':
+        if target is None:
             if self.is_convergent:
                 # Puts (0, 0, 0) where the cameras are looking
                 center = self.convergence_point
