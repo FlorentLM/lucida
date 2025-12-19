@@ -29,7 +29,6 @@ if __name__ == "__main__":
         sys.exit(1)
 
     rig = CameraRig.load(param_file)
-    rig.set_origin('banana')
     print(f"Loaded rig with {len(rig)} cameras: {[c.name for c in rig]}")
 
     # Check for debug point data

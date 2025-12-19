@@ -22,7 +22,7 @@ if USE_JAX:
     def set_at(arr, indices, values, inplace=True):
         return arr.at[indices].set(values)
 
-    print(f'Lucida math backend: JAX')
+    print(f'[INFO] Lucida math backend: JAX')
 
 else:
     from itertools import repeat
@@ -123,7 +123,7 @@ else:
 
         return wrapper
 
-    print(f'Lucida math backend: NumPy')
+    print(f'[INFO] Lucida math backend: NumPy')
 
 
 def align_batch_dims(target_ndim: int, arr: xp.ndarray, data_dims: int = 1) -> xp.ndarray:

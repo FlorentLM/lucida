@@ -567,11 +567,12 @@ class MultiviewCalibrationTool:
                 # Calculate final residuals for all optimised parameters
                 reproj_object = self.rig.project_object(self._object_points, current_obj_poses)
 
-                metrics = self.rig.reprojection_metrics(
-                    points2d=self._ba_points2d,
-                    points3d=reproj_object,
+                # TODO: should probably return *all* the metrics from that and store them in the rig's metadata
+                metrics = reprojection_metrics(
+                    points2d_observed=self._ba_points2d,
+                    points2d_reprojected=reproj_object,
                     visibility_mask=self._ba_visibility,
-                    per_view=True,
+                    per_view_errors=True,
                     view_axis=0
                 )
 

@@ -51,12 +51,12 @@ def main():
 
     target_folder = Path(args.folder)
     if not target_folder.exists():
-        print(f"Error: Folder {target_folder} not found.")
+        print(f"[ERROR]: Folder {target_folder} not found.")
         sys.exit(1)
 
     # Intrinsics mode
     if args.mode in ["intrinsics", "both"]:
-        print(f"\nStarting Intrinsics calibration...")
+        print(f"[INFO] Starting Intrinsics calibration...")
         success, rig, work_dir = run_intrinsics_pipeline(
             path=target_folder,
             board=DEFAULT_BOARD,
@@ -77,18 +77,18 @@ def main():
 
             if confirm_action(f"Save results to {RIG_FILE_NAME}?"):
                 rig.save(work_dir / RIG_FILE_NAME)
-                print(f"Rig saved to {work_dir / RIG_FILE_NAME}")
+                print(f"[INFO] Rig saved to {work_dir / RIG_FILE_NAME}")
 
             elif args.mode == "both":
-                print("Intrinsics not saved. Aborting Extrinsics.")
+                print("[INFO] Intrinsics not saved. Aborting Extrinsics.")
                 return
         else:
-            print("\nIntrinsics computation failed. Aborting Extrinsics.")
+            print("[INFO] Intrinsics computation failed. Aborting Extrinsics.")
             return
 
     # Extrinsics mode
     if args.mode in ["extrinsics", "both"]:
-        print(f"\nStarting Extrinsics calibration...")
+        print(f"[INFO] Starting Extrinsics calibration...")
 
         success, rig, work_dir, observed_points = run_extrinsics_pipeline(
             path=target_folder,
@@ -101,24 +101,24 @@ def main():
         )
 
         if success:
-            print("\nBundle adjustment complete.")
+            print("[INFO] Bundle adjustment complete.")
             print(format_intrinsics_report(rig))
             print(format_extrinsics_report(rig))
 
             if confirm_action("Update rig file with optimized extrinsics?"):
                 rig.metadata['units'] = UNITS
                 rig.save(work_dir / RIG_FILE_NAME)
-                print("Rig file updated.")
+                print("[INFO] Rig file updated.")
 
                 if args.save_observed:
                     np.savez(work_dir / 'detections.npz', observed_points)
         else:
-            print("\nBundle Adjustment failed to converge.")
+            print("[INFO] Bundle Adjustment failed to converge.")
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as e:
-        print(f"\n[ERROR] {e}")
+        print(f"[ERROR] {e}")
         sys.exit(1)

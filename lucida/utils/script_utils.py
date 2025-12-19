@@ -12,6 +12,7 @@ from lucida.utils import MultiVideoCapture, match_strings
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
 
+# TODO: Move the prints to the logger
 
 def resolve_video_paths(videos: Union[str, Path, Sequence[Union[str, Path]]]) -> List[Path]:
     """
@@ -318,24 +319,24 @@ def run_extrinsics_pipeline(
                 if frame_idx > 0 and (frame_idx // step) % 10 == 0:
                     cov = tool.current_coverage
                     cov_str = ", ".join([f"{c:.0f}%".rjust(4) for c in cov])
-                    print(f"\rFrame {frame_idx} | BA Samples: {tool.sample_count} | Coverage: [{cov_str}]", end="",
+                    print(f"\r[INFO] Frame {frame_idx} | BA Samples: {tool.sample_count} | Coverage: [{cov_str}]", end="",
                           flush=True)
 
                 if tool.sample_count >= tool.min_samples:
                     if all(c >= min_coverage for c in tool.current_coverage):
-                        print("\n[Ready] Sufficient coverage and BA samples collected.")
+                        print("[Ready] Sufficient coverage and BA samples collected.")
                         break
 
                 frame_idx += 1
 
         except KeyboardInterrupt:
-            print("\n[Interrupt] Stopping collection, proceeding to final optimisation.")
+            print("[Interrupt] Stopping collection, proceeding to final optimisation.")
 
     if tool.sample_count < 10:
         logger.error("Not enough samples collected for Bundle Adjustment.")
         return False, rig, work_dir, np.asarray(tool.observed_points)
 
-    print("\nRunning optimisation...")
+    print("[INFO] Running optimisation...")
     success = tool.refine()
     observed_points = np.asarray(tool.observed_points)
 

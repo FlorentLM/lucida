@@ -305,7 +305,7 @@ def draw_cameras(
 
     for i, cam in enumerate(rig):
         col = colors[i]
-        is_anchor = (cam.name == anchor.name)
+        is_anchor = (cam.name == anchor.name) if anchor is not None else False
         cam_pos = centers[i]
         frustum_plane = frustum_bases[i]
 
