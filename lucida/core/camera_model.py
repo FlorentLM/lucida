@@ -40,14 +40,14 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     def __init__(
             self,
             intrinsics: Intrinsics,
-            extrinsics: Extrinsics,
+            extrinsics: Optional[Extrinsics] = None,
             name: Optional[str] = 'unnamed',
             metadata: Optional[Dict[str, Any]] = None
     ):
         self.name = name
 
         self._intrinsics = intrinsics
-        self._extrinsics = extrinsics
+        self._extrinsics = extrinsics if extrinsics is not None else Extrinsics()
 
         self.metadata = metadata if metadata is not None else {}
 

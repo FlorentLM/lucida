@@ -46,13 +46,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _depths_cache: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
 
     metadata: Dict[str, Any] = field(default_factory=dict)
+    stats: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
             self,
             cameras: Union['CameraModel', Sequence['CameraModel']],
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            stats: Optional[Dict[str, Any]] = None
     ):
         self.metadata = metadata if metadata is not None else {}
+        self.stats = stats if stats is not None else {}
 
         if isinstance(cameras, CameraModel):
             input_cams = [cameras]
@@ -1641,6 +1644,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if self.metadata:
             data['metadata'] = self.metadata
 
+        if self.stats:
+            data['stats'] = self.stats
+
         return data
 
     @classmethod
@@ -1652,11 +1658,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return cls(
             cameras=cams,
-            metadata=data.get('metadata', {})
+            metadata=data.get('metadata', {}),
+            stats=data.get('stats', {})
         )
 
     @synchronized
     def copy(self) -> 'CameraRig':
         """Returns a deep copy of the camera rig."""
         new_cams = [cam.copy() for cam in self._cameras]
-        return CameraRig(new_cams, metadata=self.metadata.copy())
+        return CameraRig(new_cams, metadata=self.metadata.copy(), stats=self.stats.copy())

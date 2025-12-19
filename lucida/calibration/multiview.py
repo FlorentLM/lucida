@@ -645,7 +645,7 @@ class MultiviewCalibrationTool:
                         }
 
                 # Build calibration metrics dict for rig metadata
-                calibration_metrics = {
+                calibration_stats = {
                     'global_rms': float(metrics['rms']),
                     'global_rms_component': float(metrics['rms_component']),
                     'global_mre': float(metrics['mre']),
@@ -673,7 +673,7 @@ class MultiviewCalibrationTool:
                 )
 
                 # Store metrics in rig metadata
-                self.rig.metadata['calibration_metrics'] = calibration_metrics
+                self.rig.stats = calibration_stats
 
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'
                 self.rig.set_origin()

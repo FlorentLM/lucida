@@ -47,7 +47,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     def __init__(
             self,
-            K: ArrayLike,
+            K: ArrayLike,   # TODO: make a default for this so Intrinsics() can be called empty
             D: Optional[ArrayLike] = None,
             image_size: Optional[ArrayLike] = None,
             distortion_model: 'DistortionModel' = 'standard',
