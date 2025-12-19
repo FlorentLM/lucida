@@ -31,6 +31,7 @@ class Observation:
     cam_index: int
     T_o2c: xp.ndarray  # (4, 4)
     detection: Detection
+    pnp_rms: float  # Euclidian RMSE from solve_pnp
 
 
 @dataclass
@@ -257,7 +258,8 @@ class MultiviewCalibrationTool:
             frame_idx=frame_idx,
             cam_index=cam_idx,
             T_o2c=T_o2c,
-            detection=detection
+            detection=detection,
+            pnp_rms=float(errors_dict['rms_euclidean'])
         )
 
         self._min_new_area = min_area   # TODO: having to set this here is not ideal
@@ -562,7 +564,9 @@ class MultiviewCalibrationTool:
                     cov_intr_final = results.get('covariance_intrinsics')
                     cov_extr_final = results.get('covariance_extrinsics')
 
-                # Update CameraRig
+                # Calculate final residuals for all optimised parameters
+                reproj_object = self.rig.project_object(self._object_points, current_obj_poses)
+
                 self._apply_results_to_rig(
                     K_stack=current_K,
                     D_stack=current_D,
@@ -598,19 +602,20 @@ class MultiviewCalibrationTool:
 
         return False
 
-    def _apply_results_to_rig(self,
-                              K_stack,
-                              D_stack,
-                              T_c2w_stack,
-                              cov_intr_stack=None,
-                              cov_extr_stack=None):
+    def _apply_results_to_rig(
+            self,
+            K_stack,
+            D_stack,
+            T_c2w_stack,
+            cov_intr_stack=None,
+            cov_extr_stack=None
+        ):
         """
-        Updates the CameraRig with optimised parameters and covariance matrices.
+        Updates the CameraRig with optimised parameters, covariances, and final RMS.
         """
         with self.rig.locked():
-
-            # Map optimization indices (0..N-1) back to rig indices
-            # The BA removes the origin camera from the optimization vector
+            # Map optimization indices (0 ... N-1) back to rig indices
+            # (the BA removes the anchor camera from the optimization vector)
             optim_indices = [i for i in range(self._nb_cameras) if i != self._anchor_cam_idx]
 
             for i, cam in enumerate(self.rig):
@@ -626,7 +631,7 @@ class MultiviewCalibrationTool:
 
                 if cov_extr_stack is not None:
                     if i == self._anchor_cam_idx:
-                        # The origin is fixed, so 0 variance
+                        # The anchor is fixed, so 0 variance
                         cam.extrinsics.covariance = None
                     else:
                         # Find which index this camera had in the optimization vector
@@ -788,11 +793,11 @@ class MultiviewCalibrationTool:
                 scores[cam_idx] = -1
                 continue
 
-            avg_rms = np.mean([obs.detection.rms for obs in relevant_obs]) if relevant_obs else 1.0
+            avg_pnp_rms = np.mean([obs.pnp_rms for obs in relevant_obs]) if relevant_obs else 1.0
 
             # Scoring: High count is good, high RMS is bad
             # 1.0 added to avg_rms to avoid division by very small numbers
-            scores[cam_idx] = visibility_count / (1.0 + avg_rms)
+            scores[cam_idx] = visibility_count / (1.0 + avg_pnp_rms)
 
         best_idx = int(np.argmax(scores))
         logger.info(f"Selected camera {self.rig.get_name(best_idx)} as BA anchor (Score: {scores[best_idx]:.2f})")

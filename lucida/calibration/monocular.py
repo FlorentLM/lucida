@@ -222,6 +222,9 @@ class MonocularCalibrationTool:
                 self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
                 self.camera.intrinsics.stats['rms_per_view'] = new_rms_per_view.tolist()
 
+                # This is the overall calibration quality
+                self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
+
         if not keep_samples:
             self.clear_samples()
 
@@ -258,6 +261,7 @@ class MonocularCalibrationTool:
         if success:
             with self.camera.extrinsics.locked():
                 self.camera.extrinsics.T = T_b2c
+                # This is the specific quality for *this* frame's pose
                 self.camera.extrinsics.rms = metrics_dict.get('rms_euclidean')
             self._pose_valid = True
             return True
