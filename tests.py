@@ -5,6 +5,8 @@ import tempfile
 import os
 import numpy as np
 
+from lucida.calibration import CharucoBoard, MultiviewCalibrationTool, Detection
+from lucida.calibration.multiview import Observation
 from lucida.core.commons import SensorConverter
 from lucida.geometry.backend import xp
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
@@ -887,6 +889,30 @@ def test_transform_logic():
     print("✓ test_transform_logic passed")
 
 
+def test_rig_convergent_vs_divergent():
+    """Verify that is_convergent and depths adapt to rig geometry."""
+    intr = Intrinsics.from_specs((640, 480), 50, sensor='Full frame')
+
+    # Convergent: two cameras facing each other (inward)
+    c1 = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, 100]))  # at Z=-100, looking +Z
+    R_180_Y = xp.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1]])
+    c2 = CameraModel(intr.copy(), Extrinsics(R=R_180_Y.T, tvec=[0, 0, 100]))  # at Z=+100, looking -Z
+    rig_in = CameraRig([c1, c2])
+
+    assert rig_in.is_convergent is True
+    # Depth should be 100 (distance to intersection at 0,0,0)
+    assert xp.allclose(rig_in.depths, 100.0, atol=1e-3)
+
+    # Divergent: two cameras facing away from each other
+    c3 = CameraModel(intr.copy(), Extrinsics(tvec=[0, 0, -100]))  # at Z=+100, looking +Z
+    c4 = CameraModel(intr.copy(), Extrinsics(R=R_180_Y.T, tvec=[0, 0, -100]))  # at Z=-100, looking -Z
+    rig_out = CameraRig([c3, c4])
+
+    assert rig_out.is_convergent is False
+
+    print("✓ test_rig_convergent_vs_divergent passed")
+
+
 def test_rig_set_origin():
     """
     Test setting the rig origin to a camera, a coordinate, or the scene center.
@@ -908,54 +934,45 @@ def test_rig_set_origin():
 
     rig = CameraRig([cA, cB])
 
-    # Set origin to Camera A
+    # Set origin to Camera A (anchor mode)
     rig.set_origin("A")
 
     # Cam A should now be at [0, 0, 0] (Identity)
     assert xp.allclose(rig['A'].tvec_c2w, [0, 0, 0])
     assert xp.allclose(rig['A'].T, xp.eye(4))
 
+    assert rig.metadata['origin'] == 'camera:A'
+
     # Cam B should maintain relative distance (was +10 from A, should still be +10)
     assert xp.allclose(rig['B'].tvec_c2w, [10, 0, 0])
-
-    # Verify metadata update
-    assert rig.metadata.get('origin') == 'camera:A'
 
     # Verify stack sync: rig.T should reflect the new values immediately
     assert xp.allclose(rig.T[0], xp.eye(4))
 
-    # Set origin to vector
-    # Move origin to [10, 0, 0]
-    # Current B is at [10, 0, 0], so B should become [0, 0, 0]
-    rig.set_origin([10, 0, 0])
-
-    assert xp.allclose(rig['B'].tvec_c2w, [0, 0, 0], atol=1e-6)
-    assert xp.allclose(rig['A'].tvec_c2w, [-10, 0, 0], atol=1e-6)
-
     # Set origin to scene center
-    # Cam Left at [-10, 0, 0] looking at [0, 0, 10]
-    # Cam Right at [10, 0, 0] looking at [0, 0, 10]
+    # Since these cameras are parallel, it should fallback to the centroid
+    rig.set_origin()
+    assert rig.metadata['origin'] == 'centroid'
 
-    # Simple setup where optical axes are parallel Z+
-    # Fake the intersection test by putting cams symmetric around 0
-    c_left = CameraModel(intr.copy(), Extrinsics(tvec=[10, 0, 0]), name="L")  # pos -10
-    c_right = CameraModel(intr.copy(), Extrinsics(tvec=[-10, 0, 0]), name="R")  # pos +10
-
-    rig_scene = CameraRig([c_left, c_right])
-
-    # If we raycast centers now, they are parallel (infinite intersection)
-    # But intersect_rays handles this by finding the midpoint of the closest approach
-
-    # With parallel rays at x=-10 and x=10, intersection is at x=0
-    rig_scene.set_origin('scene')
-
-    # Verify it ran without error and updated metadata
-    assert rig_scene.metadata['origin'].startswith('lookat')
+    # Rig should be centered (A at -5, B at +5)
+    assert xp.allclose(rig['A'].x + rig['B'].x, 0, atol=1e-5)
 
     # Verify centers are still symmetric
-    c1 = rig_scene['L'].tvec_c2w
-    c2 = rig_scene['R'].tvec_c2w
+    c1 = rig['A'].tvec_c2w
+    c2 = rig['B'].tvec_c2w
     assert xp.allclose(c1 + c2, [0, 0, 0], atol=1e-5)  # sum should be 0 if symmetric
+
+    # Set origin to vector
+    cA = CameraModel(intr.copy(), Extrinsics(tvec=[10, 0, 0], convention='c2w'), name="A")
+    cB = CameraModel(intr.copy(), Extrinsics(tvec=[20, 0, 0], convention='c2w'), name="B")
+    rig = CameraRig([cA, cB])
+
+    # Move origin to [10, 0, 0]
+    # A is at [10, 0, 0], so should become [0, 0, 0]
+    rig.set_origin([10, 0, 0])
+
+    assert xp.allclose(rig['A'].tvec_c2w, [0, 0, 0], atol=1e-6)
+    assert xp.allclose(rig['B'].tvec_c2w, [10, 0, 0], atol=1e-6)
 
     print("✓ test_rig_set_origin passed")
 
@@ -1293,15 +1310,13 @@ def test_rig_raycasting_bounds():
     assert xp.allclose(dirs[1, 0], [0, 0, -1])
 
     # Intersect Rays (should meet at 0, 0, 0)
-    # We pass uvs of shape (C, 2) for single point intersection
     uv_flat = uvs[:, 0, :]
     intersection = rig.intersect_rays(uv_flat)
-
     assert xp.allclose(intersection, [0, 0, 0], atol=1e-3)
 
     # Scene Bounds
     # Should encompass the intersection point
-    bounds = rig.scene_bounds(frustum_overlap_threshold=1.0)  # Needs to be seen by both
+    bounds = rig.scene_bounds()
 
     # The center [0, 0, 0] should be within bounds x, y, z
     assert bounds['z'][0] <= 0 <= bounds['z'][1]
@@ -1341,6 +1356,48 @@ def test_distortion_handling():
     print("✓ test_distortion_handling passed")
 
 
+
+## Calibration tests
+# TODO: Add more
+
+def test_multiview_rebase_and_anchor():
+    """Verify tool bootstrapping and the rebase_to_anchor logic."""
+    board = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
+    intr = Intrinsics.from_specs((1440, 1080), 60, pixel_pitch=3.45)
+    rig = CameraRig([CameraModel(intr.copy(), Extrinsics(), name=f"c{i}") for i in range(3)])
+
+    tool = MultiviewCalibrationTool(rig, board)
+
+    # Test bootstrap
+    # Fake a detection for camera index 1
+    points = np.full((board.points_count, 2), np.nan)
+    points[:10] = 1.0
+    fake_det = Detection(xp.asarray(points), valid=True)
+    obs = Observation(frame_idx=0, cam_index=1, T_o2c=xp.eye(4), detection=fake_det)
+
+    # Running pose estimation on this single observation should trigger bootstrap
+    tool._estimate_poses([obs])
+
+    assert tool._anchor_cam_idx == 1
+    assert xp.allclose(rig[1].center, 0)
+    assert tool.positioned_mask[1] == True
+
+    # Test re-base
+    # Manually add a sample to the stack (at identity relative to c1)
+    tool._samples_stack.append(tool._pack_observations([obs]))
+
+    # Re-base to camera 0
+    tool.rebase_to_anchor(0)
+
+    assert tool._anchor_cam_idx == 0
+    assert xp.allclose(rig[0].center, 0)
+
+    # The sample in the stack should have been transformed
+    assert tool._samples_stack[0].cam_indices[0] == 1
+
+    print("✓ test_multiview_rebase_and_anchor passed")
+
+
 if __name__ == '__main__':
 
     print("\nRunning basic functionality tests...\n")
@@ -1356,6 +1413,7 @@ if __name__ == '__main__':
     test_rig_name_collision_renaming()
     test_transform_logic()
     test_rig_set_origin()
+    test_rig_convergent_vs_divergent()
     print("\n✓ All basic functionality tests passed!")
 
     print("\nRunning thread safety tests...\n")
@@ -1390,3 +1448,7 @@ if __name__ == '__main__':
     test_rig_raycasting_bounds()
     test_distortion_handling()
     print("\n✓ All Geometry & Projection tests passed!")
+
+    print("\nRunning calibration tests...\n")
+    test_multiview_rebase_and_anchor()
+    print("\n✓ All calibration tests passed!")
