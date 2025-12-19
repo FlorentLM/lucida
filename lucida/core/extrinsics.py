@@ -47,16 +47,13 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             tvec: Optional[ArrayLike] = None,
             convention: ExtrinsicsConvention = 'w2c',
             covariance: Optional[ArrayLike] = None,
-            stats: Optional[Dict[str, float]] = None,
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            stats: Optional[Dict[str, Any]] = None
         ):
 
-        self._identity = xp.eye(4, dtype=xp_float)
-
+        self.metadata = metadata if metadata is not None else {}
         self.stats = stats if stats is not None else {}
         self.covariance = xp.asarray(covariance) if covariance is not None else None
-
-        self.metadata = metadata if metadata is not None else {}
 
         r_input = r if r is not None else rvec
         t_input = t if t is not None else tvec
@@ -74,18 +71,18 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             if R is not None:
                 # R was passed directly
                 R_arr = xp.asarray(R, dtype=xp_float)
-                T_mat = set_at(self._identity, (slice(3), slice(3)), R_arr)
+                T_mat = set_at(T_mat, (slice(3), slice(3)), R_arr)
 
             elif r_input is not None:
                 # rvec was passed
                 r_arr = xp.asarray(r_input, dtype=xp_float).flatten()
                 R_from_vec = rotation_matrix(r_arr)
-                T_mat = set_at(self._identity, (slice(3), slice(3)), R_from_vec)
+                T_mat = set_at(T_mat, (slice(3), slice(3)), R_from_vec)
 
             # Resolve Translation
             if t_input is not None:
                 t_arr = xp.asarray(t_input, dtype=xp_float).flatten()
-                T_mat = set_at(self._identity, (slice(3), 3), t_arr)
+                T_mat = set_at(T_mat, (slice(3), 3), t_arr)
 
         # Handle convention
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
@@ -340,10 +337,10 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         diag = xp.diag(self.covariance)
         std = xp.sqrt(xp.abs(diag))
 
-        std_rot = std[:3]   # (3,) array
-        std_trans = std[3:] # (3,) array
+        # Sync with stats dict as a flat list [rx, ry, rz, tx, ty, tz]
+        self.stats['std_pose'] = std.tolist()
 
-        return std_rot, std_trans
+        return std[:3], std[3:]
 
     # ──────────────── Translation/rotation ────────────────
 

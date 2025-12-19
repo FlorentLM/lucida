@@ -1373,7 +1373,7 @@ def test_multiview_rebase_and_anchor():
     points = np.full((board.points_count, 2), np.nan)
     points[:10] = 1.0
     fake_det = Detection(xp.asarray(points), valid=True)
-    obs = Observation(frame_idx=0, cam_index=1, T_o2c=xp.eye(4), detection=fake_det)
+    obs = Observation(frame_idx=0, cam_index=1, T_o2c=xp.eye(4), detection=fake_det, pnp_rms=0.1)
 
     # Running pose estimation on this single observation should trigger bootstrap
     tool._estimate_poses([obs])

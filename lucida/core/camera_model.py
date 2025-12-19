@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, Tuple, Union, Sequence
 
-from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin
+from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.commons import CoordinateSystem, DistortionModel, ExtrinsicsConvention, systems_axes_desc
 from lucida.core.intrinsics import Intrinsics
@@ -462,13 +462,13 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     # ──────────────── Stats and metrics ────────────────
 
     @CameraMixin.rms.setter
-    @synchronized
+    @mutates
     def rms(self, value: float):
         self.intrinsics.rms = value
         self.extrinsics.rms = value
 
     @CameraMixin.mre.setter
-    @synchronized
+    @mutates
     def mre(self, value: float):
         self.intrinsics.mre = value
         self.extrinsics.mre = value
@@ -477,12 +477,14 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     @synchronized
     def stats(self) -> Dict[str, Any]:
         """
-        Consolidated dictionary of statistics from the encompassed classes.
-        Prioritizes extrinsics for pose-related stats, and intrinsics for hardware-related ones.
+        Consolidated statistics.
+        - rms, mre (from latest measurement)
+        - std_intr (hardware uncertainty)
+        - std_pose (spatial uncertainty)
         """
-        # Start with intrinsics (focal/distortion quality)
+        # Start with Intrinsics (focal, distortion, std_intr)
         res = self.intrinsics.stats.copy()
-        # Overlay extrinsics (pose quality)
+        # Update with Extrinsics
         res.update(self.extrinsics.stats)
         return res
 

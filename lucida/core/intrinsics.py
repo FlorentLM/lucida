@@ -1,4 +1,3 @@
-import difflib
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
@@ -50,8 +49,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             image_size: Optional[ArrayLike] = None,
             distortion_model: 'DistortionModel' = 'standard',
             covariance: Optional[ArrayLike] = None,
-            stats: Optional[Dict[str, float]] = None,
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            stats: Optional[Dict[str, Any]] = None
     ):
         self.distortion_model = distortion_model
         self.K = K
@@ -92,7 +91,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             D: Optional[ArrayLike] = None,
             skew: float = 0.0,
             strict_square_pixels: bool = True,
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            stats: Optional[Dict[str, Any]] = None
     ) -> 'Intrinsics':
         """
         Creates an Intrinsics object from physical camera specifications.
@@ -110,6 +110,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             strict_square_pixels: If True, enforces fx == fy based on image width
                                   if aspect ratios mismatch (common in video crops)
             metadata: Optional info dictionary to attach to the object
+            stats: Optional stats dictionary to attach to the object
         """
 
         # Physical sensor dimensions
@@ -155,6 +156,9 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         if metadata is None:
             metadata = {}
 
+        if stats is None:
+            stats = {}
+
         # Metadata injection
 
         if pixel_pitch is not None:
@@ -171,7 +175,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             D=D,
             image_size=final_size,
             distortion_model=distortion_model,
-            metadata=metadata
+            metadata=metadata,
+            stats=stats
         )
 
     def _estimate_image_size(self) -> Tuple[int, int]:
@@ -418,6 +423,28 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         w, h = self._image_size[0], int(value)
         self._image_size = w, h
 
+    @property
+    @synchronized
+    def aspect_ratio(self) -> float:
+        return self.width / self.height
+
+    @property
+    @synchronized
+    def pixel_ratio(self) -> float:
+        return self.fx / self.fy
+
+    @property
+    @synchronized
+    def central_offset(self) -> float:
+        w, h = self.image_size
+        return float(xp.linalg.norm(xp.asarray([self.cx - w/2, self.cy - h/2])))
+
+    @property
+    @synchronized
+    def fov(self) -> Tuple[float, float]:
+        fov = xp.degrees(2 * xp.arctan(0.5 * xp.asarray(self.image_size) / self.f))
+        return float(fov[0]), float(fov[1])
+
     # ──────────────── Stats and metrics ────────────────
 
     @property
@@ -433,8 +460,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         if self.covariance is None:
             return None
 
-        # abs just in case of tiny negative numerical errors in diagonal
-        return xp.asarray(xp.sqrt(xp.abs(xp.diag(self.covariance))))
+        # Calculate from covariance diagonal
+        errs = xp.asarray(xp.sqrt(xp.abs(xp.diag(self.covariance))))
+
+        # Sync with stats dict
+        self.stats['std_intr'] = errs.tolist()
+        return errs
 
     # ──────────────── Methods ────────────────
 

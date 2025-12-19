@@ -376,12 +376,6 @@ class IOMixin(ABC):
 class IntrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Intrinsic parameters."""
 
-    @property
-    @abstractmethod
-    def stats(self) -> Dict[str, Any]:
-        """Dictionary of calibration/estimation statistics."""
-        pass
-
     # ──────────────── Main properties ────────────────
     # These are fully abstract and need to be implemented in the concrete classes
 
@@ -492,6 +486,7 @@ class IntrinsicsAccessorMixin(ABC):
         return self.stats.get('rms')
 
     @rms.setter
+    @mutates
     def rms(self, value: Optional[float]):
         if value is not None:
             self.stats['rms'] = float(value)
@@ -504,6 +499,7 @@ class IntrinsicsAccessorMixin(ABC):
         return self.stats.get('mre')
 
     @mre.setter
+    @mutates
     def mre(self, value: Optional[float]):
         if value is not None:
             self.stats['mre'] = float(value)
@@ -528,12 +524,6 @@ class ExtrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Extrinsic parameters."""
 
     _identity = xp.eye(4)
-
-    @property
-    @abstractmethod
-    def stats(self) -> Dict[str, Any]:
-        """Dictionary of pose estimation statistics."""
-        pass
 
     # ──────────────── Main property ────────────────
     # This one is fully abstract and needs to be implemented in the concrete classes
@@ -687,6 +677,7 @@ class ExtrinsicsAccessorMixin(ABC):
         return self.stats.get('rms')
 
     @rms.setter
+    @mutates
     def rms(self, value: Optional[float]):
         if value is not None:
             self.stats['rms'] = float(value)
@@ -699,6 +690,7 @@ class ExtrinsicsAccessorMixin(ABC):
         return self.stats.get('mre')
 
     @mre.setter
+    @mutates
     def mre(self, value: Optional[float]):
         if value is not None:
             self.stats['mre'] = float(value)
@@ -718,12 +710,6 @@ class ExtrinsicsAccessorMixin(ABC):
 
 class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):
     """Mixin for full Camera objects (Model or Rig)."""
-
-    @property
-    @abstractmethod
-    def stats(self) -> Dict[str, Any]:
-        """Holistic statistics for the camera/rig."""
-        pass
 
     @property
     def rms(self) -> Optional[float]:

@@ -684,6 +684,7 @@ class MultiviewCalibrationTool:
                     # If not shared, cov_intr_stack is (C, dim, dim), use index i
                     idx = 0 if cov_intr_stack.shape[0] == 1 else i
                     cam.intrinsics.covariance = cov_intr_stack[idx]
+                    _ = cam.intrinsics.std_err  # trigger std update
 
                 # Apply Extrinsics Covariance
                 if cov_extr_stack is not None:
@@ -696,6 +697,7 @@ class MultiviewCalibrationTool:
                         try:
                             solver_idx = optim_indices.index(i)
                             cam.extrinsics.covariance = cov_extr_stack[solver_idx]
+                            _ = cam.extrinsics.std_err  # trigger std update
                         except ValueError:
                             # This camera wasn't in the optimization at all
                             cam.extrinsics.covariance = None
