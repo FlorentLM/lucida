@@ -538,6 +538,18 @@ class ExtrinsicsAccessorMixin(ABC):
     def rvec_c2w(self) -> xp.ndarray:
         return rotation_vector(self.R_c2w)
 
+    @property
+    def x(self) -> Union[float, xp.ndarray]:
+        return self.center[0]
+
+    @property
+    def y(self) -> Union[float, xp.ndarray]:
+        return self.center[1]
+
+    @property
+    def z(self) -> Union[float, xp.ndarray]:
+        return self.center[2]
+
     # ──────────────── Methods ────────────────
 
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:

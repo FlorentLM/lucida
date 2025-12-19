@@ -331,6 +331,42 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
+    def x(self) -> float:
+        self._check_updates()
+        return self._extrinsics.x
+
+    @x.setter
+    @synchronized
+    def x(self, value: ArrayLike):
+        self._extrinsics.x = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def y(self) -> float:
+        self._check_updates()
+        return self._extrinsics.y
+
+    @y.setter
+    @synchronized
+    def y(self, value: ArrayLike):
+        self._extrinsics.y = value
+        self._check_updates()
+
+    @property
+    @synchronized
+    def z(self) -> float:
+        self._check_updates()
+        return self._extrinsics.z
+
+    @z.setter
+    @synchronized
+    def z(self, value: ArrayLike):
+        self._extrinsics.z = value
+        self._check_updates()
+
+    @property
+    @synchronized
     def intrinsics(self) -> Intrinsics:
         # Accessing the object directly might allow bypass of checks if it is modified
         # But the next time CameraModel is accessed, _check_updates will catch it.

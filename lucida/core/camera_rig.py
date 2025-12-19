@@ -652,7 +652,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns:
             vector: The average forward unit vector (3,)
             score:  A float [0, 1] representing coherence.
-                    1.0 = perfectly parallel, 0.0 = perfectly divergent.
+                    1.0 = perfectly parallel, 0.0 = vectors cancel out (divergent or facing-in).
         """
         self._ensure_synced()
 
@@ -768,12 +768,20 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def is_convergent(self) -> bool:
-        """Detects if the rig is convergent (facing in) or divergent (facing out)."""
+        """Detects if the rig is inward-facing (convergent) or outward-facing (divergent)."""
         self._ensure_synced()
         if len(self) < 2:
             return True
-        _, strength = self.directionality
-        return strength > 0.2  # > 0 means generally inward-facing
+
+        # Check if cameras face the rig's center
+        centers = self.centers
+        centroid = xp.mean(centers, axis=0)
+        to_centroid = centroid - centers
+        to_centroid /= (xp.linalg.norm(to_centroid, axis=1, keepdims=True) + 1e-8)
+
+        # Dot product of forward vector and vector-to-centroid
+        alignment = xp.sum(self.T[:, :3, 2] * to_centroid, axis=1)
+        return float(xp.mean(alignment)) > 0.1
 
     @property
     @synchronized
@@ -1429,7 +1437,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         direction = xp.asarray(direction, dtype=xp_float)
         pivot = xp.mean(self.centers, axis=0)
 
-        current_fwd, strength = self.directionality
+        current_fwd_vec, strength = self.directionality
+        if strength > 0.3:
+            # Rig has a clear collective direction
+            current_fwd = current_fwd_vec
+        else:
+            # Rig is either divergent / or symmetrical
+            current_fwd = self.anchor_camera.center - pivot
+
         desired_fwd = direction / (xp.linalg.norm(direction) + 1e-9)
 
         R_start = lookat_matrix(eye=pivot, target=pivot + current_fwd, up=up)[:3, :3]

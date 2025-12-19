@@ -284,6 +284,36 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self.R = rotation_matrix(arr.T)
 
+    @property
+    @synchronized
+    def x(self) -> float:
+        return super().x
+
+    @x.setter
+    @mutates
+    def x(self, value: float):
+        self.T_c2w[0, 3] = value
+
+    @property
+    @synchronized
+    def y(self) -> float:
+        return super().y
+
+    @y.setter
+    @mutates
+    def y(self, value: float):
+        self.T_c2w[1, 3] = value
+
+    @property
+    @synchronized
+    def z(self) -> float:
+        return super().z
+
+    @z.setter
+    @mutates
+    def z(self, value: float):
+        self.T_c2w[2, 3] = value
+
     # ──────────────── Stats ────────────────
 
     @property

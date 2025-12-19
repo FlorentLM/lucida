@@ -77,7 +77,7 @@ class ChessboardDetector:
         )
 
         if not found:
-            image_points = np.full((self._board.nb_points, 2), np.nan, dtype=np.float32)
+            image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
             return Detection(image_points=image_points, valid=False)
 
         chessboard_points = chessboard_points.astype(np.float32) / scale
@@ -124,7 +124,7 @@ class CharucoDetector(ChessboardDetector):
         max_id = (board.rows * board.cols) + 100
         self._id_lookup_map = np.full(max_id, -1, dtype=np.int32)
 
-        valid_ids = np.arange(self._board.nb_points)
+        valid_ids = np.arange(self._board.points_count)
         self._id_lookup_map[valid_ids] = valid_ids
 
     def detect(
@@ -141,7 +141,7 @@ class CharucoDetector(ChessboardDetector):
             points (np.ndarray): (N, 2) array. Unseen points are NaN
         """
 
-        image_points = np.full((self._board.nb_points, 2), np.nan, dtype=np.float32)
+        image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
 
         frame = np.asarray(frame)
 

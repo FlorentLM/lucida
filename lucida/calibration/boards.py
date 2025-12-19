@@ -109,7 +109,7 @@ class ChessBoard:
         return self._corners
 
     @property
-    def nb_points(self) -> int:
+    def points_count(self) -> int:
         return self._N
 
     @property
