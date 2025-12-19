@@ -1,7 +1,7 @@
 import logging
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, Optional, List, Union, Tuple
+from typing import Dict, Optional, List, Union, Tuple, Any
 import gc
 import numpy as np
 
@@ -611,57 +611,19 @@ class MultiviewCalibrationTool:
                     camera_centers=camera_centers
                 )
 
-                rms_per_view = metrics.get('rms_per_view')
-                # mre_per_view = metrics.get('mre_per_view')
-                for i, cam in enumerate(self.rig):
-                    # if mre_per_view:
-                    #     cam.stats['mre'] = float(xp.nanmean(mre_per_view[i]))
-
-                    if rms_per_view:
-                        val = float(xp.nanmean(rms_per_view[i]))
-                        cam.intrinsics.rms = val
-                        cam.extrinsics.rms = val
-
-                # Compute parallax statistics if available
-                parallax_stats = None
-                if 'parallax_score' in metrics:
-                    parallax = metrics['parallax_score']
-                    valid_parallax = parallax[xp.isfinite(parallax)]
-                    if len(valid_parallax) > 0:
-                        parallax_stats = {
-                            'mean': float(xp.mean(valid_parallax)),
-                            'min': float(xp.min(valid_parallax)),
-                            'max': float(xp.max(valid_parallax)),
-                            'median': float(xp.median(valid_parallax)),
-                        }
-
-                # Build calibration metrics dict for rig metadata
-                calibration_stats = {
-                    'global_rms': float(metrics['rms']),
-                    'global_rms_component': float(metrics['rms_component']),
-                    'global_mre': float(metrics['mre']),
-                    'global_std': float(metrics['std']),
-                    'parallax': parallax_stats,
-                    'observations_count': int(xp.sum(self._ba_visibility)),
-                    'frames_count': int(self._ba_points2d.shape[1]),
-                    'points_per_frame': int(self._ba_points2d.shape[2]),
-                }
+                self._apply_results_to_rig(
+                    K_stack=current_K,
+                    D_stack=current_D,
+                    T_c2w_stack=current_T_c2w,
+                    metrics=metrics,  # Pass the full metrics dict
+                    cov_intr_stack=cov_intr_final,
+                    cov_extr_stack=cov_extr_final,
+                )
 
                 # Store residuals and parallax for later diagnostics
                 self._final_residuals = metrics.get('residuals')  # (C, P, N, 2)
                 self._final_parallax = metrics.get('parallax_score')  # (P, N)
                 self._final_points3d = points3d  # (P, N, 3)
-
-                self._apply_results_to_rig(
-                    K_stack=current_K,
-                    D_stack=current_D,
-                    T_c2w_stack=current_T_c2w,
-                    cov_intr_stack=cov_intr_final,
-                    cov_extr_stack=cov_extr_final,
-                )
-
-                # Store metrics in rig metadata
-                self.rig.stats = calibration_stats
 
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'
                 self.rig.set_origin()
@@ -695,40 +657,72 @@ class MultiviewCalibrationTool:
             K_stack,
             D_stack,
             T_c2w_stack,
+            metrics: Dict[str, Any],
             cov_intr_stack=None,
-            cov_extr_stack=None,
-            rms_per_view=None
-        ):
+            cov_extr_stack=None
+    ):
         """
-        Updates the CameraRig with optimised parameters, covariances, and final RMS.
+        Updates the CameraRig with optimized parameters and uses the new
+        consolidated stats logic.
         """
         with self.rig.locked():
             # Map optimization indices (0 ... N-1) back to rig indices
             # (the BA removes the anchor camera from the optimization vector)
             optim_indices = [i for i in range(self._nb_cameras) if i != self._anchor_cam_idx]
 
+            # Update geometric parameters
             for i, cam in enumerate(self.rig):
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]
 
+                # Transfer covariances if they were computed
+
+                # Apply Intrinsics Covariance
                 if cov_intr_stack is not None:
                     # If shared, cov_intr_stack is (1, dim, dim), use index 0
                     # If not shared, cov_intr_stack is (C, dim, dim), use index i
                     idx = 0 if cov_intr_stack.shape[0] == 1 else i
                     cam.intrinsics.covariance = cov_intr_stack[idx]
 
+                # Apply Extrinsics Covariance
                 if cov_extr_stack is not None:
                     if i == self._anchor_cam_idx:
-                        # The anchor is fixed, so 0 variance
+                        # The anchor is the reference; it has zero uncertainty relative to itself
                         cam.extrinsics.covariance = None
                     else:
-                        # Find which index this camera had in the optimization vector
+                        # Map the solver's output index back to the Rig's camera index
+                        # optim_indices.index(i) finds where camera 'i' was in the solver's list
                         try:
-                            opt_idx = optim_indices.index(i)
-                            cam.extrinsics.covariance = cov_extr_stack[opt_idx]
+                            solver_idx = optim_indices.index(i)
+                            cam.extrinsics.covariance = cov_extr_stack[solver_idx]
                         except ValueError:
-                            pass
+                            # This camera wasn't in the optimization at all
+                            cam.extrinsics.covariance = None
+
+            # Per-camera metrics
+            rms_pv = metrics.get('rms_per_view', [])
+            mre_pv = metrics.get('mre_per_view', [])
+
+            per_cam_stats = []
+            for i in range(len(self.rig)):
+                # Fallback to global metrics if per-view didn't return
+                per_cam_stats.append({
+                    'rms': float(rms_pv[i]) if i < len(rms_pv) else float(metrics['rms']),
+                    'mre': float(mre_pv[i]) if i < len(mre_pv) else float(metrics['mre'])
+                })
+
+            # Commit stats to Rig (global stats go to Rig, local stats to Cameras)
+            self.rig.update_stats(
+                global_metrics=metrics,
+                per_camera_metrics=per_cam_stats
+            )
+
+            # Explicitly mark the origin/anchor so Rig property works
+            if self._anchor_cam_idx is not None:
+                anchor_name = self.rig.get_name(self._anchor_cam_idx)
+                self.rig.metadata['origin'] = f"camera:{anchor_name}"
+                self.rig.metadata['refinement_anchor'] = anchor_name
 
     def _pack_observations(self, observations: List[Observation]) -> MultiviewSample:
         """

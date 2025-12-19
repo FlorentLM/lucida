@@ -459,6 +459,92 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             metadata=self.metadata.copy()
         )
 
+    # ──────────────── Stats and metrics ────────────────
+
+    @CameraMixin.rms.setter
+    @synchronized
+    def rms(self, value: float):
+        self.intrinsics.rms = value
+        self.extrinsics.rms = value
+
+    @CameraMixin.mre.setter
+    @synchronized
+    def mre(self, value: float):
+        self.intrinsics.mre = value
+        self.extrinsics.mre = value
+
+    @property
+    @synchronized
+    def stats(self) -> Dict[str, Any]:
+        """
+        Consolidated dictionary of statistics from the encompassed classes.
+        Prioritizes extrinsics for pose-related stats, and intrinsics for hardware-related ones.
+        """
+        # Start with intrinsics (focal/distortion quality)
+        res = self.intrinsics.stats.copy()
+        # Overlay extrinsics (pose quality)
+        res.update(self.extrinsics.stats)
+        return res
+
+    @property
+    @synchronized
+    def is_set(self) -> bool:
+        """A camera is fully set if both its hardware and its pose are calibrated."""
+        return self.intrinsics.is_set and self.extrinsics.is_set
+
+    @synchronized
+    def compute_metrics(
+            self,
+            points2d: ArrayLike,
+            points3d: ArrayLike,
+            visibility_mask: Optional[ArrayLike] = None,
+            per_point: bool = False,
+            include_residuals: bool = False,
+            commit: bool = True,
+    ) -> Dict[str, Union[float, xp.ndarray]]:
+        """
+        Computes reprojection errors for this specific camera.
+
+        Args:
+            points2d: Observed 2D points (N, 2)
+            points3d: 3D points to compare to (N, 3)
+            visibility_mask: Optional mask (N,)
+            per_point: If True, include per-point Mean Reprojection Error in output
+            include_residuals: If True, include signed residuals
+            commit: If True, commit the stats to the internal stats dict
+
+        Returns:
+            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
+            and optional per-point ('mre_per_point')
+        """
+
+        self._check_updates()
+
+        points2d = xp.asarray(points2d)
+        points3d = xp.asarray(points3d)
+
+        # Project 3D points
+        points2d_reprojected = self.project(points3d)
+
+        metrics = reprojection_metrics(
+            points2d_observed=points2d,
+            points2d_reprojected=points2d_reprojected,
+            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
+            per_view_errors=False,  # Monocular
+            per_point_errors=per_point,
+            return_residuals=include_residuals
+        )
+
+        if commit:
+            # standard properties
+            self.rms = float(metrics['rms'])
+            self.mre = float(metrics['mre'])
+            # Store metadata about this specific verification
+            self.metadata['last_verification_count'] = int(
+                xp.sum(visibility_mask)) if visibility_mask is not None else len(points2d)
+
+        return metrics
+
     # ──────────────── Translation/rotation ────────────────
 
     @synchronized
@@ -686,47 +772,6 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
 
         return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
-
-    @synchronized
-    def reprojection_metrics(
-            self,
-            points2d: ArrayLike,
-            points3d: ArrayLike,
-            visibility_mask: Optional[ArrayLike] = None,
-            per_point: bool = False,
-            include_residuals: bool = False
-    ) -> Dict[str, Union[float, xp.ndarray]]:
-        """
-        Computes reprojection errors for this specific camera.
-
-        Args:
-            points2d: Observed 2D points (N, 2)
-            points3d: 3D points to compare to (N, 3)
-            visibility_mask: Optional mask (N,)
-            per_point: If True, include per-point Mean Reprojection Error in output
-            include_residuals: If True, include signed residuals
-
-        Returns:
-            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
-            and optional per-point ('mre_per_point')
-        """
-
-        self._check_updates()
-
-        points2d = xp.asarray(points2d)
-        points3d = xp.asarray(points3d)
-
-        # Project 3D points
-        points2d_reprojected = self.project(points3d)
-
-        return reprojection_metrics(
-            points2d_observed=points2d,
-            points2d_reprojected=points2d_reprojected,
-            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
-            per_view_errors=False,
-            per_point_errors=per_point,
-            return_residuals=include_residuals
-        )
 
     @synchronized
     def F_with(self, other: 'CameraModel') -> xp.ndarray:

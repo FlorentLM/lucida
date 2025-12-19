@@ -52,7 +52,7 @@ if __name__ == "__main__":
         observed_points_ba,
     )
 
-    metrics_dict = rig.reprojection_metrics(
+    metrics_dict = rig.compute_metrics(
         points2d=observed_points_ba,
         points3d=points3d,
         per_point=True,

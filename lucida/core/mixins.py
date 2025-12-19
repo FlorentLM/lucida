@@ -4,7 +4,7 @@ import threading
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Tuple, Union, cast, TypeVar, Dict, Any, Type
+from typing import Tuple, Union, cast, TypeVar, Dict, Any, Type, Optional
 import numpy as np
 import rtoml
 from lucida.geometry.backend import xp, ArrayLike, xp_float
@@ -376,6 +376,12 @@ class IOMixin(ABC):
 class IntrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Intrinsic parameters."""
 
+    @property
+    @abstractmethod
+    def stats(self) -> Dict[str, Any]:
+        """Dictionary of calibration/estimation statistics."""
+        pass
+
     # ──────────────── Main properties ────────────────
     # These are fully abstract and need to be implemented in the concrete classes
 
@@ -478,6 +484,32 @@ class IntrinsicsAccessorMixin(ABC):
     f_px = focal_px = f
     field_of_view = fov
 
+    # ──────────────── Metrics Accessors ────────────────
+
+    @property
+    def rms(self) -> Optional[float]:
+        """Root Mean Square reprojection error (pixels)."""
+        return self.stats.get('rms')
+
+    @rms.setter
+    def rms(self, value: Optional[float]):
+        if value is not None:
+            self.stats['rms'] = float(value)
+        else:
+            self.stats.pop('rms', None)
+
+    @property
+    def mre(self) -> Optional[float]:
+        """Mean Reprojection Error (pixels)."""
+        return self.stats.get('mre')
+
+    @mre.setter
+    def mre(self, value: Optional[float]):
+        if value is not None:
+            self.stats['mre'] = float(value)
+        else:
+            self.stats.pop('mre', None)
+
     # ──────────────── Validity checks ────────────────
 
     @property
@@ -496,6 +528,12 @@ class ExtrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Extrinsic parameters."""
 
     _identity = xp.eye(4)
+
+    @property
+    @abstractmethod
+    def stats(self) -> Dict[str, Any]:
+        """Dictionary of pose estimation statistics."""
+        pass
 
     # ──────────────── Main property ────────────────
     # This one is fully abstract and needs to be implemented in the concrete classes
@@ -641,6 +679,32 @@ class ExtrinsicsAccessorMixin(ABC):
     w2c = world_to_cam
     c2w = cam_to_world
 
+    # ──────────────── Metrics Accessors ────────────────
+
+    @property
+    def rms(self) -> Optional[float]:
+        """Reprojection RMS error for this pose (pixels)."""
+        return self.stats.get('rms')
+
+    @rms.setter
+    def rms(self, value: Optional[float]):
+        if value is not None:
+            self.stats['rms'] = float(value)
+        else:
+            self.stats.pop('rms', None)
+
+    @property
+    def mre(self) -> Optional[float]:
+        """Mean Reprojection Error for this pose (pixels)."""
+        return self.stats.get('mre')
+
+    @mre.setter
+    def mre(self, value: Optional[float]):
+        if value is not None:
+            self.stats['mre'] = float(value)
+        else:
+            self.stats.pop('mre', None)
+
     # ──────────────── Validity checks ────────────────
 
     @property
@@ -654,6 +718,29 @@ class ExtrinsicsAccessorMixin(ABC):
 
 class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):
     """Mixin for full Camera objects (Model or Rig)."""
+
+    @property
+    @abstractmethod
+    def stats(self) -> Dict[str, Any]:
+        """Holistic statistics for the camera/rig."""
+        pass
+
+    @property
+    def rms(self) -> Optional[float]:
+        """
+        Returns the most relevant RMS error.
+        Prioritizes the object's own stats, then extrinsics, then intrinsics.
+        """
+        return (self.stats.get('rms') or
+                self.extrinsics.rms or
+                self.intrinsics.rms)
+
+    @property
+    def mre(self) -> Optional[float]:
+        """Returns the most relevant Mean Reprojection Error."""
+        return (self.stats.get('mre') or
+                self.extrinsics.mre or
+                self.intrinsics.mre)
 
     @property
     def P(self) -> xp.ndarray:

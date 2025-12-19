@@ -141,22 +141,27 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @property
     @synchronized
     def is_valid(self) -> bool:
-        """
-        Returns True if the parameters are mathematically stable.
-        """
+        """Returns True if the parameters contain finite numbers."""
         return self._is_valid_extrinsics
 
     @property
     @synchronized
     def is_set(self) -> bool:
         """
-        Returns True if extrinsics are valid and not the default state.
-        Identity is considered 'set' if it has calibration statistics.
+        Returns True if extrinsics are valid and represent a calibrated state.
+
+        A pose is 'set' if it is non-identity, or if it is identity but has statistics
+        (deliberately placed as an anchor).
         """
+        if not self._is_valid_extrinsics:
+            return False
+
         is_identity = xp.allclose(self.T, self._identity, atol=1e-6)
         if is_identity:
-            return self._is_valid_extrinsics and len(self.stats) > 0
-        return self._is_valid_extrinsics
+            # Identity is only 'set' if it has metrics (rms, mre, etc.) or a covariance matrix
+            return len(self.stats) > 0 or self.covariance is not None
+
+        return True
 
     # ──────────────── Main properties ────────────────
 
@@ -314,18 +319,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     def z(self, value: float):
         self.T_c2w[2, 3] = value
 
-    # ──────────────── Stats ────────────────
-
-    @property
-    @synchronized
-    def rms(self) -> Optional[float]:
-        """Convenience accessor for the Euclidean RMS error (e.g. from PnP), in pixels."""
-        return self.stats.get('rms')
-
-    @rms.setter
-    @mutates
-    def rms(self, value: float):
-        self.stats['rms'] = value
+    # ──────────────── Stats and metrics ────────────────
 
     @property
     @synchronized

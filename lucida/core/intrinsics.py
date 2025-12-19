@@ -40,9 +40,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     # (size depends on the distortion model)
     covariance: Optional[xp.ndarray] = None
 
-    # RMS/MRE from calibration
     stats: Dict[str, float] = field(default_factory=dict)
-
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -215,9 +213,17 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     @synchronized
     def is_set(self) -> bool:
         """
-        Returns True if the intrinsics are valid and not the default uninitialised values.
+        Returns True if the intrinsics are valid and not the default uninitialised values
+        or has calibration data (covariance matrix, stats, etc.
         """
-        return self._is_set_intrinsics
+        if not self._is_valid_intrinsics:
+            return False
+
+        # Standard "not default" check: focal length is not 1.0
+        has_real_focal = bool(xp.all(self.fx > 1.001)) and bool(xp.all(self.fy > 1.001))
+
+        # It is 'set' if it has real values or calibration artifacts
+        return has_real_focal or len(self.stats) > 0 or self.covariance is not None
 
     # ──────────────── Main properties ────────────────
     # K, D, image_size are the "source of truth" properties needed by the Mixin
@@ -412,18 +418,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         w, h = self._image_size[0], int(value)
         self._image_size = w, h
 
-    # ──────────────── Stats ────────────────
-
-    @property
-    @synchronized
-    def rms(self) -> Optional[float]:
-        """Convenience accessor for the Euclidean RMS reprojection error, in pixels."""
-        return self.stats.get('rms')
-
-    @rms.setter
-    @mutates
-    def rms(self, value: float):
-        self.stats['rms'] = value
+    # ──────────────── Stats and metrics ────────────────
 
     @property
     @synchronized

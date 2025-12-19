@@ -669,12 +669,25 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def anchor_camera(self) -> Optional['CameraModel']:
+        """
+        Returns the camera acting as the world origin.
+        """
 
-        # Look if there is one (and only one) camera at roughly [0, 0, 0]
-        at_zero = [xp.allclose(cam.center, 0, atol=1e-3) for cam in self]
-        if sum(at_zero) == 1:
-            return self[int(np.argmax(at_zero))]
-        return None
+        # Check metadata for explicit name
+        origin_meta = self.metadata.get('origin', '')
+        if isinstance(origin_meta, str) and origin_meta.startswith('camera:'):
+            name = origin_meta.split(':', 1)[1]
+            if name in self:
+                return self[name]
+
+        # Check for a single 'set' camera at identity
+        # A camera is identity if it's at [0, 0, 0] and rotation is identity
+        candidates = []
+        for cam in self._cameras:
+            if cam.extrinsics.is_set and xp.allclose(cam.T, xp.eye(4), atol=1e-5):
+                candidates.append(cam)
+
+        return candidates[0] if len(candidates) == 1 else None
 
     @property
     @synchronized
@@ -774,6 +787,128 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns None if no volume has been set.
         """
         return self.metadata.get('working_volume')
+
+    # ──────────────── Stats and metrics ────────────────
+
+    @property
+    @synchronized
+    def stats(self) -> Dict[str, Any]:
+        """
+        Global rig statistics (triangulation error, global RMS, etc).
+        """
+        return self._stats
+
+    @stats.setter
+    @synchronized
+    def stats(self, value: Dict[str, Any]):
+        self._stats = value
+
+    @mutates
+    def update_stats(
+            self,
+            global_metrics: Dict[str, Any],
+            per_camera_metrics: Optional[Sequence[Dict[str, Any]]] = None
+    ):
+        """
+        The central method to push calibration results into the rig.
+        """
+        # Update rig-level stats (triangulation error, global RMS, etc)
+
+        # strip out large arrays to keep stats serializable
+        clean_global = {k: v for k, v in global_metrics.items()
+                        if isinstance(v, (float, int, str, dict))}
+        self.stats.update(clean_global)
+
+        if per_camera_metrics is not None:
+            if len(per_camera_metrics) != len(self):
+                raise ValueError("per_camera_metrics length mismatch.")
+
+            for i, cam_stats in enumerate(per_camera_metrics):
+
+                # Update the camera model (which updates its children)
+                cam = self._cameras[i]
+                cam.intrinsics.stats.update(cam_stats)
+                cam.extrinsics.stats.update(cam_stats)
+
+    @synchronized
+    def compute_metrics(
+            self,
+            points2d: ArrayLike,
+            points3d: Optional[ArrayLike] = None,
+            weights: Optional[ArrayLike] = None,
+            visibility_mask: Optional[ArrayLike] = None,
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            per_view: bool = False,
+            per_point: bool = False,
+            include_residuals: bool = False,
+            commit: bool = True
+    ) -> Dict[str, Union[float, xp.ndarray]]:
+        """
+        Computes reprojection metrics.
+
+        Args:
+            points2d: Observed 2D points (C, N, 2)
+            points3d: Optional 3D points (N, 3). If None, they are triangulated
+            weights: Optional weights (C, N) used for triangulation (if needed)
+            visibility_mask: Optional mask (C, N)
+            cameras: Optional, subset of cameras to use
+            per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
+            per_point: If True, include per-point metrics in output
+            include_residuals: If True, include signed residuals
+            commit: If True, commit the stats to the internal stats dict
+
+        Returns:
+            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
+            and optional per-point ('mre_per_point'), per-view ('rms_per_view', 'mre_per_view'), and residual values.
+        """
+        self._ensure_synced()
+
+        points2d = xp.asarray(points2d)
+
+        if cameras is not None:
+            subset_idx = self._resolve_subset_indices(cameras)
+            cam_centres = self.centers[subset_idx]
+        else:
+            cam_centres = self.centers
+
+        # Triangulate if no 3D points passed
+        if points3d is None:
+            points3d = self.triangulate(
+                points2d=points2d,
+                weights=weights,
+                cameras=cameras
+            )
+        points3d = xp.asarray(points3d)
+
+        # Project 3D points to all cameras
+        points2d_reprojected = self.project(points3d, cameras=cameras)
+
+        metrics = reprojection_metrics(
+            points2d_observed=points2d,
+            points2d_reprojected=points2d_reprojected,
+            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
+            per_view_errors=per_view,
+            per_point_errors=per_point,
+            return_residuals=include_residuals,
+            points3d=points3d,
+            camera_centers=cam_centres,
+            view_axis=0,  # Cameras are axis 0
+        )
+
+        if commit:
+
+            # Extract per-view RMS/MRE if available
+            p_cam = None
+            if 'rms_per_view' in metrics:
+                p_cam = []
+                rms_pv = metrics['rms_per_view']
+                mre_pv = metrics.get('mre_per_view', [metrics['mre']] * len(self))
+                for i in range(len(self)):
+                    p_cam.append({'rms': float(rms_pv[i]), 'mre': float(mre_pv[i])})
+
+            self.update_stats(metrics, per_camera_metrics=p_cam)
+
+        return metrics
 
     # ──────────────── Full rig methods ────────────────
 
@@ -984,69 +1119,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return self._F_matrix_cache[idx_a, idx_b]
 
     @synchronized
-    def reprojection_metrics(
-            self,
-            points2d: ArrayLike,
-            points3d: Optional[ArrayLike] = None,
-            weights: Optional[ArrayLike] = None,
-            visibility_mask: Optional[ArrayLike] = None,
-            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            per_view: bool = False,
-            per_point: bool = False,
-            include_residuals: bool = False
-    ) -> Dict[str, Union[float, xp.ndarray]]:
-        """
-        Computes reprojection metrics.
-
-        Args:
-            points2d: Observed 2D points (C, N, 2)
-            points3d: Optional 3D points (N, 3). If None, they are triangulated
-            weights: Optional weights (C, N) used for triangulation (if needed)
-            visibility_mask: Optional mask (C, N)
-            cameras: Optional, subset of cameras to use
-            per_view: If True, include per-view Euclidean RMS Error, and per-view Mean Reprojection Error in output
-            per_point: If True, include per-point metrics in output
-            include_residuals: If True, include signed residuals
-
-        Returns:
-            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
-            and optional per-point ('mre_per_point'), per-view ('rms_per_view', 'mre_per_view'), and residual values.
-        """
-        self._ensure_synced()
-
-        points2d = xp.asarray(points2d)
-
-        if cameras is not None:
-            subset_idx = self._resolve_subset_indices(cameras)
-            cam_centres = self.centers[subset_idx]
-        else:
-            cam_centres = self.centers
-
-        # Triangulate if no 3D points passed
-        if points3d is None:
-            points3d = self.triangulate(
-                points2d=points2d,
-                weights=weights,
-                cameras=cameras
-            )
-        points3d = xp.asarray(points3d)
-
-        # Project 3D points to all cameras
-        points2d_reprojected = self.project(points3d, cameras=cameras)
-
-        return reprojection_metrics(
-            points2d_observed=points2d,
-            points2d_reprojected=points2d_reprojected,
-            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
-            per_view_errors=per_view,
-            per_point_errors=per_point,
-            return_residuals=include_residuals,
-            points3d=points3d,
-            camera_centers=cam_centres,
-            view_axis=0,  # Cameras are axis 0
-        )
-
-    @synchronized
     def intersect_rays(
             self,
             points2d: ArrayLike,
@@ -1169,7 +1241,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             p3d = xp.asarray(points3d) if points3d is not None else self.triangulate(points2d, weights=weights)
 
             if error_threshold is not None and points2d is not None:
-                metrics = self.reprojection_metrics(points2d, p3d, per_point=True)
+                metrics = self.compute_metrics(points2d, p3d, per_point=True)
                 mask = (metrics['mre_per_point'] <= error_threshold) & xp.all(xp.isfinite(p3d), axis=-1)
                 cloud = p3d[mask]
             else:
