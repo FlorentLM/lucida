@@ -611,25 +611,10 @@ class MultiviewCalibrationTool:
                     camera_centers=camera_centers
                 )
 
-                # Extract per-view metrics
-                rms_per_view = metrics['rms_per_view']
                 mre_per_view = metrics.get('mre_per_view')
-
-                # Build per-camera RMS dict for metadata
-                def _safe_mean(arr, idx):
-                    """Extract mean for camera idx, handling both 1D and 2D arrays."""
-                    if arr.ndim > 1:
-                        return float(xp.nanmean(arr[idx]))
-                    return float(arr[idx])
-
-                rms_per_camera = {
-                    self.rig[i].name: _safe_mean(rms_per_view, i)
-                    for i in range(self._nb_cameras)
-                }
-                mre_per_camera = {
-                    self.rig[i].name: _safe_mean(mre_per_view, i)
-                    for i in range(self._nb_cameras)
-                } if mre_per_view is not None else None
+                if mre_per_view:
+                    for i, cam in enumerate(self.rig):
+                        cam.stats['mre'] = float(xp.nanmean(mre_per_view[i]))
 
                 # Compute parallax statistics if available
                 parallax_stats = None
@@ -650,8 +635,6 @@ class MultiviewCalibrationTool:
                     'global_rms_component': float(metrics['rms_component']),
                     'global_mre': float(metrics['mre']),
                     'global_std': float(metrics['std']),
-                    'rms_per_camera': rms_per_camera,
-                    'mre_per_camera': mre_per_camera,
                     'parallax': parallax_stats,
                     'observations_count': int(xp.sum(self._ba_visibility)),
                     'frames_count': int(self._ba_points2d.shape[1]),
