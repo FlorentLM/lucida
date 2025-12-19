@@ -1155,7 +1155,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 cloud = self.convergence_point[None, :]
             else:
                 # A ring/shell of points at working depth
-                cloud = self.centers + (self.anchor_camera.T[:, :3, 2] * self.depths[:, None])
+                # (each camera center + its own forward vector * its own working depth)
+                cloud = self.centers + (self.T[:, :3, 2] * self.depths[:, None])
 
         # Stats-based bounds (IQR or percentile)
         return compute_bounds(
