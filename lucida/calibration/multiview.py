@@ -13,7 +13,8 @@ from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import covariance_from_std
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment
 from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor, Detection
-from lucida.geometry import (project_to_cameras, reprojection_metrics, quaternion_average, average_qtposes,
+from lucida.geometry import (project_to_cameras, project_object_to_cameras, triangulate,
+                             reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points)
@@ -151,6 +152,9 @@ class MultiviewCalibrationTool:
         # Same thing but for post-BA (for debug, diagnostics, whatever)
         self._final_points2d: Optional[xp.ndarray] = None
         self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
+        self._final_residuals: Optional[xp.ndarray] = None  # (C, P, N, 2)
+        self._final_parallax: Optional[xp.ndarray] = None  # (P, N)
+        self._final_points3d: Optional[xp.ndarray] = None  # (P, N, 3)
 
         # Results state
         self._is_refined = False
@@ -564,17 +568,100 @@ class MultiviewCalibrationTool:
                     cov_intr_final = results.get('covariance_intrinsics')
                     cov_extr_final = results.get('covariance_extrinsics')
 
-                # Calculate final residuals for all optimised parameters
-                reproj_object = self.rig.project_object(self._object_points, current_obj_poses)
+                # Get the world-to-camera transforms from the optimised c2w poses
+                current_T_w2c = invert_transform(current_T_c2w)
 
-                # TODO: should probably return *all* the metrics from that and store them in the rig's metadata
+                # Camera centers in world coordinates (for parallax computation)
+                camera_centers = current_T_c2w[:, :3, 3]  # (C, 3)
+
+                # Project object points through optimised poses into optimised cameras
+                reproj_object = project_object_to_cameras(
+                    object_points3d=self._object_points,
+                    T_w2c=current_T_w2c,
+                    T_o2w=current_obj_poses,
+                    K=current_K,
+                    D=current_D,
+                    distortion_model=self.rig.distortion_model
+                )
+
+                # Triangulate 3D points from observed 2D points
+                # Reshape observed points from (C, P, N, 2) to (C, P*N, 2) for triangulation
+                C, P, N, _ = self._ba_points2d.shape
+                pts2d_flat = self._ba_points2d.reshape(C, P * N, 2)
+
+                points3d_flat = triangulate(
+                    points2d=pts2d_flat,
+                    T_w2c=current_T_w2c,
+                    K=current_K,
+                    D=current_D,
+                    distortion_model=self.rig.distortion_model
+                )
+                points3d = points3d_flat.reshape(P, N, 3)  # (P, N, 3)
+
+                # Compute comprehensive metrics with residuals and parallax
                 metrics = reprojection_metrics(
                     points2d_observed=self._ba_points2d,
                     points2d_reprojected=reproj_object,
                     visibility_mask=self._ba_visibility,
                     per_view_errors=True,
-                    view_axis=0
+                    per_point_errors=True,
+                    return_residuals=True,
+                    view_axis=0,
+                    points3d=points3d,
+                    camera_centers=camera_centers
                 )
+
+                # Extract per-view metrics
+                rms_per_view = metrics['rms_per_view']
+                mre_per_view = metrics.get('mre_per_view')
+
+                # Build per-camera RMS dict for metadata
+                def _safe_mean(arr, idx):
+                    """Extract mean for camera idx, handling both 1D and 2D arrays."""
+                    if arr.ndim > 1:
+                        return float(xp.nanmean(arr[idx]))
+                    return float(arr[idx])
+
+                rms_per_camera = {
+                    self.rig[i].name: _safe_mean(rms_per_view, i)
+                    for i in range(self._nb_cameras)
+                }
+                mre_per_camera = {
+                    self.rig[i].name: _safe_mean(mre_per_view, i)
+                    for i in range(self._nb_cameras)
+                } if mre_per_view is not None else None
+
+                # Compute parallax statistics if available
+                parallax_stats = None
+                if 'parallax_score' in metrics:
+                    parallax = metrics['parallax_score']
+                    valid_parallax = parallax[xp.isfinite(parallax)]
+                    if len(valid_parallax) > 0:
+                        parallax_stats = {
+                            'mean': float(xp.mean(valid_parallax)),
+                            'min': float(xp.min(valid_parallax)),
+                            'max': float(xp.max(valid_parallax)),
+                            'median': float(xp.median(valid_parallax)),
+                        }
+
+                # Build calibration metrics dict for rig metadata
+                calibration_metrics = {
+                    'global_rms': float(metrics['rms']),
+                    'global_rms_component': float(metrics['rms_component']),
+                    'global_mre': float(metrics['mre']),
+                    'global_std': float(metrics['std']),
+                    'rms_per_camera': rms_per_camera,
+                    'mre_per_camera': mre_per_camera,
+                    'parallax': parallax_stats,
+                    'observations_count': int(xp.sum(self._ba_visibility)),
+                    'frames_count': int(self._ba_points2d.shape[1]),
+                    'points_per_frame': int(self._ba_points2d.shape[2]),
+                }
+
+                # Store residuals and parallax for later diagnostics
+                self._final_residuals = metrics.get('residuals')  # (C, P, N, 2)
+                self._final_parallax = metrics.get('parallax_score')  # (P, N)
+                self._final_points3d = points3d  # (P, N, 3)
 
                 self._apply_results_to_rig(
                     K_stack=current_K,
@@ -582,8 +669,11 @@ class MultiviewCalibrationTool:
                     T_c2w_stack=current_T_c2w,
                     cov_intr_stack=cov_intr_final,
                     cov_extr_stack=cov_extr_final,
-                    rms_per_view=metrics['rms_per_view']
+                    rms_per_view=rms_per_view
                 )
+
+                # Store metrics in rig metadata
+                self.rig.metadata['calibration_metrics'] = calibration_metrics
 
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'
                 self.rig.set_origin()
@@ -1101,3 +1191,32 @@ class MultiviewCalibrationTool:
             return self._final_points2d
         else:
             return self._ba_points2d
+
+    @property
+    def triangulated_points(self) -> Optional[xp.ndarray]:
+        """
+        Returns the triangulated 3D points from the final refinement.
+        Shape: (P, N, 3) where P is number of frames and N is points per frame.
+        Only available after successful refinement.
+        """
+        return self._final_points3d
+
+    @property
+    def residuals(self) -> Optional[xp.ndarray]:
+        """
+        Returns the reprojection residuals (observed - reprojected) from final refinement.
+        Shape: (C, P, N, 2) where C is cameras, P is frames, N is points.
+        Invalid observations are NaN.
+        Only available after successful refinement.
+        """
+        return self._final_residuals
+
+    @property
+    def parallax_scores(self) -> Optional[xp.ndarray]:
+        """
+        Returns per-point parallax scores from the final refinement.
+        Shape: (P, N) where P is frames and N is points.
+        Values range from 0.0 (poor parallax) to 1.0 (excellent parallax).
+        Only available after successful refinement.
+        """
+        return self._final_parallax
