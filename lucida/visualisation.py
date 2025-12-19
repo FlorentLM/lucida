@@ -12,12 +12,14 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
 from lucida.core.commons import coordinate_systems, dist_coeffs_names
-from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
+from lucida.geometry.backend import xp, ArrayLike, xp_float
+from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax, lookat_matrix
 
 
 CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2', '#073b4c', '#ee6c4d']
 
+
+# ──────────────── Some helpers ────────────────
 
 def truncate_colormap(
         colormap: 'LinearSegmentedColormap',
@@ -65,7 +67,61 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     return ax
 
 
-# ──────────────── 3D plots for the geometry ────────────────
+def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> xp.ndarray:
+    """
+    Computes a 4x4 rotation matrix to align the rig's primary axis with a specific plot orientation.
+    """
+
+    anchor = rig.anchor_camera
+    rig_dir = anchor.T[2, :3] if anchor else rig.directionality[0]
+
+    T_align_z = lookat_matrix(eye=xp.zeros(3), target=rig_dir, up=xp.array([0., -1., 0.]))
+
+    if mode == 'forward':
+        # Align rig direction with plot forward (inside the screen)
+        return T_align_z
+
+    elif mode == 'down':
+        # Align rig direction with downwards (facing the floor)
+        R_z_to_y = xp.array([
+            [1, 0, 0, 0],
+            [0, 0, 1, 0],
+            [0, -1, 0, 0],
+            [0, 0, 0, 1]
+        ], dtype=xp_float)
+        return R_z_to_y @ T_align_z
+
+    elif mode == 'left':
+        # Align rig direction with plot left
+        R_z_to_x = xp.array([
+            [0, 0, -1, 0],
+            [0, 1, 0, 0],
+            [1, 0, 0, 0],
+            [0, 0, 0, 1]
+        ], dtype=xp_float)
+        return R_z_to_x @ T_align_z
+
+    elif mode == 'right':
+        # Align rig direction with plot right
+        R_z_to_pos_x = xp.array([
+            [0, 0, 1, 0],
+            [0, 1, 0, 0],
+            [-1, 0, 0, 0],
+            [0, 0, 0, 1]
+        ], dtype=xp_float)
+        return R_z_to_pos_x @ T_align_z
+
+    elif mode == 'up':
+        # Align rig direction with up (facing ceiling)
+        R_z_to_neg_y = xp.array([
+            [-1, 0, 0, 0],
+            [0, 0, -1, 0],
+            [0, -1, 0, 0],
+            [0, 0, 0, 1]
+        ], dtype=xp_float)
+        return R_z_to_neg_y @ T_align_z
+
+    return xp.eye(4, dtype=xp_float)
 
 
 def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float = 1.0):
@@ -97,6 +153,9 @@ def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float =
         for j in range(len(x)):
             [x[i, j], y[i, j], z[i, j]] = np.dot([x[i, j], y[i, j], z[i, j]] * radii, vecs.T) + center
     return x, y, z
+
+
+# ──────────────── 3D plots for the geometry ────────────────
 
 
 def draw_covariance(
@@ -531,28 +590,41 @@ def draw_calibration_scene(
         object_pose: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
         title: Optional[str] = None,
+        rig_orientation: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
     Draws the entire calibration scene.
 
     Args:
-        rig: The CameraRig object.
-        points3d: Triangulated points (N, 3).
-        points2d: Observed points (C, N, 2).
-        visibility_mask: Mask of valid observations (C, N).
-        trust_volume: Dictionary defining the volume of trust.
-        point_errors: Per-camera per-point errors (C, N) for colouring.
-        worst_point_idx: Index of the worst point to highlight.
-        object_points: Local coordinates of calibration board points (N, 3).
-        object_pose: Transform T_o2w (4, 4) of the calibration board.
-        frustum_scale: Scale of camera frustums in the plot.
-        ax: Existing Axes3D object.
+        rig: The CameraRig object
+        points3d: Triangulated points (N, 3)
+        points2d: Observed points (C, N, 2)
+        visibility_mask: Mask of valid observations (C, N)
+        trust_volume: Dictionary defining the volume of trust
+        point_errors: Per-camera per-point errors (C, N) for colouring
+        worst_point_idx: Index of the worst point to highlight
+        object_points: Local coordinates of calibration board points (N, 3)
+        object_pose: Transform T_o2w (4, 4) of the calibration board
+        frustum_scale: Scale of camera frustums in the plot
+        title: A title to add to the plot
+        rig_orientation: Optional, how the rig is facing in real life
+        view_transform: Optional transform to override the plot's view orientation
+        ax: Existing Axes3D object
     """
 
     ax = _init_plot(ax)
 
-    T_view = xp.asarray(coordinate_systems['matplotlib'])
+    T_mpl = coordinate_systems.get('matplotlib', xp.eye(4))
+
+    if rig_orientation is not None:
+        leveling = _rig_alignment_matrix(rig, mode=rig_orientation)
+        T_view = T_mpl @ leveling
+    elif view_transform is not None:
+        T_view = xp.asarray(view_transform)
+    else:
+        T_view = T_mpl
 
     # Draw elements
     center_point = rig.convergence_point

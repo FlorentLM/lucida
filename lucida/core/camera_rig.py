@@ -754,12 +754,17 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def cameras(self) -> Tuple['CameraModel', ...]:
         return tuple(self._cameras)
 
-    # Just a smol alias for convenience
     @property
     @synchronized
     def centers(self):
         self._ensure_synced()
         return self.center
+
+    @property
+    @synchronized
+    def centroid(self):
+        self._ensure_synced()
+        return xp.mean(self.centers, axis=0)
 
     @property
     @synchronized
@@ -787,22 +792,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
-    def anchor_camera(self) -> 'CameraModel':
-        """
-        Finds the 'primary' camera of the rig.
-        Checks metadata first, then falls back to finding the camera at Identity.
-        """
-        # Check metadata
-        if 'refinement_anchor' in self.metadata:
-            return self[self.metadata['refinement_anchor']]
+    def anchor_camera(self) -> Optional['CameraModel']:
 
-        # Heuristic: Look if there is one (and only one) camera at [0, 0, 0]
-        at_zero = [xp.allclose(cam.center, 0, atol=1e-5) for cam in self]
+        # Look if there is one (and only one) camera at roughly [0, 0, 0]
+        at_zero = [xp.allclose(cam.center, 0, atol=1e-3) for cam in self]
         if sum(at_zero) == 1:
             return self[int(np.argmax(at_zero))]
 
-        # Fallback to first camera
-        return self[0]
+        return None
 
     # ──────────────── Full rig methods ────────────────
 

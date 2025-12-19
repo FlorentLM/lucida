@@ -117,6 +117,7 @@ if __name__ == "__main__":
     vis_mask_frame = visibility[:, frame_idx, :]
     per_obs_error_frame = per_obs_error[:,frame_idx, :]
 
+
     # 3D scene plot for one frame
     viz.draw_calibration_scene(
         rig=rig,
@@ -127,6 +128,7 @@ if __name__ == "__main__":
         point_errors=per_obs_error_frame,
         worst_point_idx=worst_point_idx,
         frustum_scale=0.5,
+        rig_orientation='right',
         title=f"3D Scene (Frame {frame_idx})"
     )
     plt.show()
