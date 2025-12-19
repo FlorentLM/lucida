@@ -9,7 +9,7 @@ import numpy as np
 import rtoml
 from lucida.geometry.backend import xp, ArrayLike, xp_float
 from lucida.geometry import invert_transform, rotation_vector, transform_points
-from lucida.core.commons import CoordinateSystem, coordinate_systems, ExtrinsicsConvention
+from lucida.core.commons import CoordinateSystem, coordinate_systems, ExtrinsicsConvention, dist_coeffs_names
 
 
 class Versioned:
@@ -99,7 +99,7 @@ class IOMixin(ABC):
         """Deserialize dictionary to object."""
         pass
 
-    def save(self, path: Union[Path, str], precision: int = 6):
+    def save(self, path: Union[Path, str], precision: int = 6, skip_comments: bool = False):
         """
         Saves the object to a TOML file.
 
@@ -119,7 +119,7 @@ class IOMixin(ABC):
         data['metadata']['last_modified'] = datetime.datetime.now().isoformat()
 
         clean_data = self._sanitize_for_toml(data, precision, special_precisions)
-        toml_str = self._dump_formatted_toml(clean_data)
+        toml_str = self._dump_formatted_toml(clean_data, skip_comments)
 
         Path(path).write_text(toml_str, encoding="utf-8")
 
@@ -195,11 +195,10 @@ class IOMixin(ABC):
         raise ValueError(f"Could not parse {cls.__name__} from {path}")
 
     @staticmethod
-    def _dump_formatted_toml(data: dict) -> str:
+    def _dump_formatted_toml(data: dict, skip_comments: bool = False) -> str:
         """
         Dumps dict to TOML and pretty-prints matrices (2D arrays).
         """
-
         raw_toml = rtoml.dumps(data)
         lines = []
 
@@ -207,14 +206,6 @@ class IOMixin(ABC):
         current_dist_model = data.get('distortion_model', 'standard')
         if 'intrinsics' in data:
             current_dist_model = data['intrinsics'].get('distortion_model', 'standard')
-
-        dist_coeff_names = {
-            'simple': '# [k1, k2, p1, p2]',
-            'standard': '# [k1, k2, p1, p2, k3]',
-            'rational': '# [k1, k2, p1, p2, k3, k4, k5, k6]',
-            'fisheye': '# [k1, k2, k3, k4] (Kannala-Brandt)',
-            'thinprism': '# [k1, k2, p1, p2, k3... s1, s2, s3, s4]'
-        }
 
         for line in raw_toml.splitlines():
             # Detect 2D arrays: key = [[...]]
@@ -258,10 +249,11 @@ class IOMixin(ABC):
 
                     # Comments
                     row_comments = []
-                    if clean_key == 'K':
-                        row_comments = [" # [fx,  s, cx]", " # [ 0, fy, cy]", " # [ 0,  0,  1]"]
-                    elif clean_key == 'T':
-                        row_comments = [" # w2c", "", "", ""]
+                    if not skip_comments:
+                        if clean_key == 'K':
+                            row_comments = [" # [fx,  s, cx]", " # [ 0, fy, cy]", " # [ 0,  0,  1]"]
+                        elif clean_key == 'T':
+                            row_comments = [" # w2c", "", "", ""]
 
                     final_parts = []
                     for i, row_str in enumerate(formatted_rows):
@@ -270,7 +262,7 @@ class IOMixin(ABC):
                         suffix = "]" if is_last else ","
 
                         # Add Comment
-                        comment = ""
+                        comment = ''
                         if row_comments and i < len(row_comments):
                             comment = row_comments[i]
 
@@ -288,38 +280,50 @@ class IOMixin(ABC):
                     lines.append(line)
                     continue
 
-            # Vector comments
-            key = line.split(" = ")[0].strip() if " = " in line else ""
+            if not skip_comments:
+                # Vector comments
+                key = line.split(" = ")[0].strip() if " = " in line else ""
 
-            if key == 'distortion_model':
-                val = line.split(" = ")[1].strip().strip("'").strip('"')
-                current_dist_model = val
+                if key == 'distortion_model':
+                    val = line.split(" = ")[1].strip().strip("'").strip('"')
+                    current_dist_model = val
 
-            if key in ('D', 'dist_coeffs'):
-                comment = dist_coeff_names.get(current_dist_model, "")
-                if comment:
-                    lines.append(f"{line} {comment}")
+                if key in ('D', 'dist_coeffs'):
+                    coeffs_names = dist_coeffs_names(current_dist_model)
+                    if coeffs_names:
+                        comment = f"# {', '.join(coeffs_names)}"
+                        if current_dist_model == 'fisheye':
+                            comment += ' (Kannala-Brandt model)'
+                        if len(coeffs_names) > 8:
+                            comment = comment.replace('k4, k5, k6', 'k4-k6')
+                        if len(coeffs_names) > 12:
+                            comment = comment.replace('s1, s2, s3, s4', 's1-s6')
+                        lines.append(f"{line} {comment}")
+                        continue
+
+                if key == 'image_size':
+                    lines.append(f"{line} # [width, height]")
                     continue
 
-            if key == 'image_size':
-                lines.append(f"{line} # [width, height]")
-                continue
+                if key == 'sensor_size':
+                    lines.append(f"{line} # in mm")
+                    continue
 
-            if key == 'sensor_size':
-                lines.append(f"{line} # in mm")
-                continue
+                if key == 'pixel_pitch':
+                    lines.append(f"{line} # in μm")
+                    continue
 
-            if key == 'pixel_pitch':
-                lines.append(f"{line} # in μm")
-                continue
+                if key in ('rvec', 'tvec'):
+                    lines.append(f"{line} # w2c")
+                    continue
 
-            if key in ('rvec', 'tvec'):
-                lines.append(f"{line} # w2c")
-                continue
+                if key == 'center':
+                    lines.append(f"{line} # c2w")
+                    continue
 
-            if key == 'center':
-                lines.append(f"{line} # c2w")
-                continue
+                if key == 'refinement_anchor':
+                    lines.append(f"{line} # camera that was used as world origin during bundle adjustment")
+                    continue
 
             lines.append(line)
 
