@@ -447,13 +447,32 @@ class IntrinsicsAccessorMixin(ABC):
         h = self.height
         fov_x = xp.degrees(2 * xp.arctan(0.5 * w / self.fx))
         fov_y = xp.degrees(2 * xp.arctan(0.5 * h / self.fy))
-
-        # If it's a scalar (single camera), return tuple
         if isinstance(w, (int, float, xp.integer, xp.floating)):
             return float(fov_x), float(fov_y)
-
-        # If it's a stack, return shape (N, 2)
         return xp.stack([fov_x, fov_y], axis=-1)
+
+    @property
+    def image_aspect_ratio(self) -> Union[float, xp.ndarray]:
+        """Image aspect ratio (width / height)."""
+        return self.width / self.height
+
+    @property
+    def pixel_aspect_ratio(self) -> Union[float, xp.ndarray]:
+        """Pixel aspect ratio (fx / fy). Square pixels == 1.0."""
+        return self.fx / self.fy
+
+    @property
+    def principal_point_offset(self) -> Union[float, xp.ndarray]:
+        """
+        Distance in pixels from the image centre to the principal point.
+        """
+        w, h = self.width, self.height
+        cx_off = self.cx - w / 2.0
+        cy_off = self.cy - h / 2.0
+        offset = xp.sqrt(cx_off ** 2 + cy_off ** 2)
+        if offset.ndim == 0:
+            return float(offset)
+        return xp.asarray(offset)
 
     @property
     def image_corners(self) -> xp.ndarray:

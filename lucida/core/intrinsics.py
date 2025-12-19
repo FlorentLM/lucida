@@ -423,28 +423,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         w, h = self._image_size[0], int(value)
         self._image_size = w, h
 
-    @property
-    @synchronized
-    def aspect_ratio(self) -> float:
-        return self.width / self.height
-
-    @property
-    @synchronized
-    def pixel_ratio(self) -> float:
-        return self.fx / self.fy
-
-    @property
-    @synchronized
-    def central_offset(self) -> float:
-        w, h = self.image_size
-        return float(xp.linalg.norm(xp.asarray([self.cx - w/2, self.cy - h/2])))
-
-    @property
-    @synchronized
-    def fov(self) -> Tuple[float, float]:
-        fov = xp.degrees(2 * xp.arctan(0.5 * xp.asarray(self.image_size) / self.f))
-        return float(fov[0]), float(fov[1])
-
     # ──────────────── Stats and metrics ────────────────
 
     @property
