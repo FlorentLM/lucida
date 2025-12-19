@@ -724,14 +724,14 @@ def draw_calibration_scene(
 # ──────────────── Visualise intrinsics ────────────────
 
 def plot_intrinsics(
-    intrinsics_or_camera: Union['Intrinsics', 'CameraModel'],
-    image_path: Optional[Union[str, Path]] = None,
-    grid_steps: int = 25,
-    arrow_scale: Optional[float] = None,
-    alpha: float = 0.5,
-    vmin: Optional[float] = 0.0,
-    vmax: Optional[float] = 0.65,
-    figsize: tuple = (12, 9)
+        intrinsics_or_camera: Union['Intrinsics', 'CameraModel'],
+        image_path: Optional[Union[str, Path]] = None,
+        grid_steps: int = 25,
+        arrow_scale: Optional[float] = None,
+        alpha: float = 0.5,
+        vmin: Optional[float] = 0.0,
+        vmax: Optional[float] = 0.65,
+        figsize: tuple = (12, 9)
     ):
     """
     Visualises the camera intrinsics distortion.
