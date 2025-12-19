@@ -423,6 +423,15 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             'z': (float(mins[2]), float(maxs[2]))
         }
 
+    def _volume_padding(self, bounds: Dict[str, Tuple[float, float]], padding: float) -> Dict[str, Tuple[float, float]]:
+        if padding <= 0:
+            return bounds
+        res = {}
+        for axis, (low, high) in bounds.items():
+            span = max(high - low, 1e-6)
+            res[axis] = (low - span * padding, high + span * padding)
+        return res
+
     # ──────────────── Main accessors ────────────────
 
     @synchronized
@@ -1199,14 +1208,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         centers = self.centers
         mins, maxs = xp.min(centers, axis=0), xp.max(centers, axis=0)
 
-        if padding > 0:
-            span = xp.maximum(maxs - mins, 1e-6)
-            mins -= span * padding
-            maxs += span * padding
+        bounds = {'x': (float(mins[0]), float(maxs[0])),
+                  'y': (float(mins[1]), float(maxs[1])),
+                  'z': (float(mins[2]), float(maxs[2]))}
 
-        return {'x': (float(mins[0]), float(maxs[0])),
-                'y': (float(mins[1]), float(maxs[1])),
-                'z': (float(mins[2]), float(maxs[2]))}
+        return self._apply_padding(bounds, padding)
 
     @synchronized
     def subject_bounds(self, points3d: Optional[ArrayLike] = None, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
@@ -1243,14 +1249,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             cloud = self.centers + (self.T[:, :3, 2] * self.depths[:, None])
 
         mins, maxs = xp.min(cloud, axis=0), xp.max(cloud, axis=0)
-        if padding > 0:
-            span = xp.maximum(maxs - mins, 1e-6)
-            mins -= span * padding
-            maxs += span * padding
+        bounds = {'x': (float(mins[0]), float(maxs[0])),
+                  'y': (float(mins[1]), float(maxs[1])),
+                  'z': (float(mins[2]), float(maxs[2]))}
 
-        return {'x': (float(mins[0]), float(maxs[0])),
-                'y': (float(mins[1]), float(maxs[1])),
-                'z': (float(mins[2]), float(maxs[2]))}
+        return self._apply_padding(bounds, padding)
 
     @synchronized
     def scene_bounds(
@@ -1276,13 +1279,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         rb = self.rig_bounds(padding=padding_rig)
         sb = self.subject_bounds(points3d=points3d, padding=padding_subject)
 
-        res = {}
+        union_bounds = {}
         for axis in ['x', 'y', 'z']:
             low = min(rb[axis][0], sb[axis][0])
             high = max(rb[axis][1], sb[axis][1])
-            res[axis] = (low, high)
+            union_bounds[axis] = (low, high)
 
-        return res
+        return self._apply_padding(union_bounds, padding_scene)
 
     # ──────────────── Translation/rotation ────────────────
 
