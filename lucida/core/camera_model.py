@@ -48,7 +48,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     ):
         self.name = name if name else 'unnamed' # avoids None and empty  name
 
-        self._intrinsics = intrinsics
+        self._intrinsics = intrinsics if intrinsics is not None else Intrinsics()
         self._extrinsics = extrinsics if extrinsics is not None else Extrinsics()
 
         self.metadata = metadata if metadata is not None else {}

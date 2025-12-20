@@ -180,48 +180,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         elif isinstance(cam, CameraModel):
             return id(cam) in self._iti.keys()
 
-    @classmethod
-    def from_circular_layout(
-            cls,
-            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]] = 0,
-            radius: float = 5.0,
-            focal_point: ArrayLike = (0.0, 0.0, 0.0),
-            intrinsics: Optional[Intrinsics] = None,
-            up: ArrayLike = (0, -1, 0),
-            metadata: Optional[Dict[str, Any]] = None,
-    ) -> 'CameraRig':
-        """
-        Creates a rig and arranges its cameras in a circle facing a focal point.
-        """
-        rig = cls(cameras=cameras, metadata=metadata)
-
-        C = len(rig)
-        if C == 0:
-            return rig
-
-        target = xp.asarray(focal_point, dtype=xp_float)
-
-        # Arrange cameras in a circle
-        for i, cam in enumerate(rig):
-            # Calculate angle (0 to 2pi)
-            angle = 2.0 * np.pi * i / C
-
-            # Calculate position on XZ plane relative to focal point
-            pos = xp.array([
-                target[0] + radius * np.cos(angle),
-                target[1],
-                target[2] + radius * np.sin(angle)
-            ], dtype=xp_float)
-
-            cam.tvec_c2w = pos
-            cam.look_at(target, up=up)
-
-            if intrinsics is not None:
-                cam.intrinsics = intrinsics.copy()
-
-        rig._ensure_synced()
-        return rig
-
     # ──────────────── Internal helpers ────────────────
 
     def _ensure_unique_name(self, cam: 'CameraModel', existing_names: set, default_idx: int):

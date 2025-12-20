@@ -43,103 +43,103 @@ if __name__ == "__main__":
             title=f"Calibration Setup: {folder_path.name}"
         )
         plt.show()
-        sys.exit(0)
-
-    print("Debug points found.")
-    observed_points_ba = np.load(pts_path)['arr_0']
-    visibility = np.isfinite(observed_points_ba).all(axis=-1)
-
-    points3d = rig.triangulate(
-        observed_points_ba,
-    )
-
-    metrics_dict = rig.compute_metrics(
-        points2d=observed_points_ba,
-        points3d=points3d,
-        per_point=True,
-        per_view=True,
-        include_residuals=True
-    )
-
-    per_point_mean_err = metrics_dict['mre_per_point'] # (N,)
-    residuals = metrics_dict['residuals']
-    per_obs_error = np.linalg.norm(residuals, axis=-1)
-    parallax = metrics_dict.get('parallax_score', None)
-
-    print(utils.format_intrinsics_report(rig))
-    print(utils.format_extrinsics_report(rig))
-    print(utils.format_full_rig_errors(rig, per_obs_error))
-    print(f"Global MRE: {metrics_dict['mre']:.4f} px")
-    print(f"Global STD: {metrics_dict['std']:.4f} px")
-
-
-    if np.all(np.isnan(per_point_mean_err)):
-        worst_indices = None
-        worst_point_idx = None
     else:
-        worst_indices = np.unravel_index(np.nanargmax(per_point_mean_err), per_point_mean_err.shape)
-        worst_point_idx = int(worst_indices[1])
-        print(f"Worst 3D point: frame {worst_indices[0]}, point {worst_point_idx} (Error: {per_point_mean_err[worst_indices]:.4f} px)")
 
-    # Select frame
-    if FRAME is None:
-        if METHOD == 'worst_point' and worst_indices is not None:
-            frame_idx = int(worst_indices[0])
-            print(f'Selected frame {frame_idx} because it contains the worst point.')
-        elif METHOD == 'worst_frame':
-            frame_idx = int(np.argmin(np.nansum(metrics_dict['mre_per_view'], axis=0)))
-            print(f'Selected frame {frame_idx} because it is the worst one.')
-        else:
-            # Auto-select frame with most detections across all cameras
-            detections_per_frame = np.sum(visibility, axis=(0, 2))
-            frame_idx = np.argmax(detections_per_frame)
-            print(f'Selected frame {frame_idx} because it contains most observations.')
-    else:
-        frame_idx = FRAME
+        print("Debug points found.")
+        observed_points_ba = np.load(pts_path)['arr_0']
+        visibility = np.isfinite(observed_points_ba).all(axis=-1)
 
-    points3d_frame = points3d[frame_idx, :, :]
-    points2d_frame = observed_points_ba[:, frame_idx, :, :]
-    vis_mask_frame = visibility[:, frame_idx, :]
-    per_obs_error_frame = per_obs_error[:,frame_idx, :]
-
-
-    # 3D scene plot for one frame
-    viz.draw_calibration_scene(
-        rig=rig,
-        points3d=points3d_frame,
-        points2d=points2d_frame,
-        visibility_mask=vis_mask_frame,
-        point_errors=per_obs_error_frame,
-        worst_point_idx=worst_point_idx,
-        frustum_scale=0.5,
-        rig_orientation='down',
-        title=f"3D Scene (Frame {frame_idx})"
-    )
-    plt.show()
-
-    # Correlation dashboard
-    viz.plot_metric_correlations(metrics_dict)
-
-    # Spatial analysis of parallax
-    if parallax is not None:
-        viz.plot_spatial_metric(
-            points3d=points3d,
-            metric_values=parallax,
-            metric_name='Parallax score (higher is better)',
-            cmap='RdYlGn',
-            vmin=0.0,
-            vmax=1.0
+        points3d = rig.triangulate(
+            observed_points_ba,
         )
 
-    # Spatial analysis of error
-    viz.plot_spatial_metric(
-        points3d=points3d,
-        metric_values=per_point_mean_err,  # mean error per point (1D) because we are plotting 1 dot per 3D point
-        metric_name='Reprojection error (px)',
-        cmap='turbo',
-        vmax=5.0  # clip extreme outliers for better contrast
-    )
+        metrics_dict = rig.compute_metrics(
+            points2d=observed_points_ba,
+            points3d=points3d,
+            per_point=True,
+            per_view=True,
+            include_residuals=True
+        )
 
-    for cam in rig:
-        viz.plot_parameter_correlations(cam)
-        viz.plot_intrinsics(cam)
+        per_point_mean_err = metrics_dict['mre_per_point'] # (N,)
+        residuals = metrics_dict['residuals']
+        per_obs_error = np.linalg.norm(residuals, axis=-1)
+        parallax = metrics_dict.get('parallax_score', None)
+
+        print(utils.format_intrinsics_report(rig))
+        print(utils.format_extrinsics_report(rig))
+        print(utils.format_full_rig_errors(rig, per_obs_error))
+        print(f"Global MRE: {metrics_dict['mre']:.4f} px")
+        print(f"Global STD: {metrics_dict['std']:.4f} px")
+
+
+        if np.all(np.isnan(per_point_mean_err)):
+            worst_indices = None
+            worst_point_idx = None
+        else:
+            worst_indices = np.unravel_index(np.nanargmax(per_point_mean_err), per_point_mean_err.shape)
+            worst_point_idx = int(worst_indices[1])
+            print(f"Worst 3D point: frame {worst_indices[0]}, point {worst_point_idx} (Error: {per_point_mean_err[worst_indices]:.4f} px)")
+
+        # Select frame
+        if FRAME is None:
+            if METHOD == 'worst_point' and worst_indices is not None:
+                frame_idx = int(worst_indices[0])
+                print(f'Selected frame {frame_idx} because it contains the worst point.')
+            elif METHOD == 'worst_frame':
+                frame_idx = int(np.argmin(np.nansum(metrics_dict['mre_per_view'], axis=0)))
+                print(f'Selected frame {frame_idx} because it is the worst one.')
+            else:
+                # Auto-select frame with most detections across all cameras
+                detections_per_frame = np.sum(visibility, axis=(0, 2))
+                frame_idx = np.argmax(detections_per_frame)
+                print(f'Selected frame {frame_idx} because it contains most observations.')
+        else:
+            frame_idx = FRAME
+
+        points3d_frame = points3d[frame_idx, :, :]
+        points2d_frame = observed_points_ba[:, frame_idx, :, :]
+        vis_mask_frame = visibility[:, frame_idx, :]
+        per_obs_error_frame = per_obs_error[:,frame_idx, :]
+
+
+        # 3D scene plot for one frame
+        viz.draw_calibration_scene(
+            rig=rig,
+            points3d=points3d_frame,
+            points2d=points2d_frame,
+            visibility_mask=vis_mask_frame,
+            point_errors=per_obs_error_frame,
+            worst_point_idx=worst_point_idx,
+            frustum_scale=0.5,
+            rig_orientation='down',
+            title=f"3D Scene (Frame {frame_idx})"
+        )
+        plt.show()
+
+        # Correlation dashboard
+        viz.plot_metric_correlations(metrics_dict)
+
+        # Spatial analysis of parallax
+        if parallax is not None:
+            viz.plot_spatial_metric(
+                points3d=points3d,
+                metric_values=parallax,
+                metric_name='Parallax score (higher is better)',
+                cmap='RdYlGn',
+                vmin=0.0,
+                vmax=1.0
+            )
+
+        # Spatial analysis of error
+        viz.plot_spatial_metric(
+            points3d=points3d,
+            metric_values=per_point_mean_err,  # mean error per point (1D) because we are plotting 1 dot per 3D point
+            metric_name='Reprojection error (px)',
+            cmap='turbo',
+            vmax=5.0  # clip extreme outliers for better contrast
+        )
+
+    # for cam in rig:
+    #     viz.plot_parameter_correlations(cam)
+    #     viz.plot_intrinsics(cam)
