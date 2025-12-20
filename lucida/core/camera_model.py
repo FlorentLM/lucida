@@ -40,13 +40,13 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     def __init__(
             self,
-            intrinsics: Intrinsics,
+            intrinsics: Optional[Intrinsics] = None,
             extrinsics: Optional[Extrinsics] = None,
             name: Optional[str] = 'unnamed',
             metadata: Optional[Dict[str, Any]] = None,
             stats: Optional[Dict[str, Any]] = None
     ):
-        self.name = name
+        self.name = name if name else 'unnamed' # avoids None and empty  name
 
         self._intrinsics = intrinsics
         self._extrinsics = extrinsics if extrinsics is not None else Extrinsics()

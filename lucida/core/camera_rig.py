@@ -23,9 +23,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     Automatically synchronizes internal stacked arrays when cameras are modified.
 
     Attributes:
-        cameras: One or more CameraModel objects.
+        cameras: One or more CameraModel objects, one or more names to initialise default cameras,
+            or a number of cameras to initialise (names will be 'camera_#').
         metadata: Optional dictionary for extra info. Exemple: rig name, etc.
-
     """
 
     _cameras: Tuple['CameraModel', ...] = field(init=False, repr=False)
@@ -50,17 +50,30 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     def __init__(
             self,
-            cameras: Union['CameraModel', Sequence['CameraModel']],
+            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]] = 0,
             metadata: Optional[Dict[str, Any]] = None,
             stats: Optional[Dict[str, Any]] = None
     ):
         self.metadata = metadata if metadata is not None else {}
         self.stats = stats if stats is not None else {}
 
-        if isinstance(cameras, CameraModel):
+        if isinstance(cameras, int):
+            input_cams = [CameraModel(name=f"camera_{i}") for i in range(cameras)]
+        elif isinstance(cameras, str):
+            input_cams = [CameraModel(name=cameras)]
+        elif isinstance(cameras, CameraModel):
             input_cams = [cameras]
+        elif isinstance(cameras, Sequence):
+            input_cams = []
+            for c in cameras:
+                if isinstance(c, CameraModel):
+                    input_cams.append(c)
+                elif isinstance(c, str):
+                    input_cams.append(CameraModel(name=str(c)))
+                else:
+                    raise TypeError(f'Unknown argument type: {c}')
         else:
-            input_cams = list(cameras)
+            raise TypeError(f'Unknown argument type: {cameras}')
 
         final_cams = []
         seen_ids = set()
@@ -166,6 +179,48 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return cam in self._nti.keys()
         elif isinstance(cam, CameraModel):
             return id(cam) in self._iti.keys()
+
+    @classmethod
+    def from_circular_layout(
+            cls,
+            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]] = 0,
+            radius: float = 5.0,
+            focal_point: ArrayLike = (0.0, 0.0, 0.0),
+            intrinsics: Optional[Intrinsics] = None,
+            up: ArrayLike = (0, -1, 0),
+            metadata: Optional[Dict[str, Any]] = None,
+    ) -> 'CameraRig':
+        """
+        Creates a rig and arranges its cameras in a circle facing a focal point.
+        """
+        rig = cls(cameras=cameras, metadata=metadata)
+
+        C = len(rig)
+        if C == 0:
+            return rig
+
+        target = xp.asarray(focal_point, dtype=xp_float)
+
+        # Arrange cameras in a circle
+        for i, cam in enumerate(rig):
+            # Calculate angle (0 to 2pi)
+            angle = 2.0 * np.pi * i / C
+
+            # Calculate position on XZ plane relative to focal point
+            pos = xp.array([
+                target[0] + radius * np.cos(angle),
+                target[1],
+                target[2] + radius * np.sin(angle)
+            ], dtype=xp_float)
+
+            cam.tvec_c2w = pos
+            cam.look_at(target, up=up)
+
+            if intrinsics is not None:
+                cam.intrinsics = intrinsics.copy()
+
+        rig._ensure_synced()
+        return rig
 
     # ──────────────── Internal helpers ────────────────
 

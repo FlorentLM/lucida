@@ -376,6 +376,8 @@ class IOMixin(ABC):
 class IntrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Intrinsic parameters."""
 
+    _default_K = xp.eye(3, dtype=xp_float)
+
     # ──────────────── Main properties ────────────────
     # These are fully abstract and need to be implemented in the concrete classes
 

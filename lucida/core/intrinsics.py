@@ -44,7 +44,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     def __init__(
             self,
-            K: ArrayLike,   # TODO: make a default for this so Intrinsics() can be called empty
+            K: Optional[ArrayLike] = None,
             D: Optional[ArrayLike] = None,
             image_size: Optional[ArrayLike] = None,
             distortion_model: 'DistortionModel' = 'standard',
@@ -55,7 +55,13 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         self.distortion_model = distortion_model
         self.K = K
         self.D = D
-        self.image_size = image_size if image_size is not None else self._estimate_image_size()
+
+        if image_size is not None:
+            self.image_size = image_size
+        elif K is not None:
+            self.image_size = self._estimate_image_size()
+        else:
+            self.image_size = (1920, 1080)  # dunno if that's the best default but there has to be one
 
         self.covariance = xp.asarray(covariance) if covariance is not None else None
 
@@ -242,7 +248,9 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @K.setter
     @mutates
-    def K(self, value: ArrayLike):
+    def K(self, value: Optional[ArrayLike]):
+        if value is None:
+            value = self._default_K.copy()
         arr = xp.asarray(value, dtype=xp_float)
         if arr.shape != (3, 3):
             if arr.size == 9:
@@ -259,7 +267,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @D.setter
     @mutates
-    def D(self, value: ArrayLike):
+    def D(self, value: Optional[ArrayLike]):
         self._D = self._conform_dist_coeffs(self._model, value)
         self._D_version += 1
 
