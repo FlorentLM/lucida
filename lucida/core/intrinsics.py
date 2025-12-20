@@ -39,7 +39,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     # (size depends on the distortion model)
     covariance: Optional[xp.ndarray] = None
 
-    stats: Dict[str, float] = field(default_factory=dict)
+    stats: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -66,17 +66,19 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @synchronized
     def __repr__(self) -> str:
-        d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
-        skew_str = f", s={self.skew:.2f}" if abs(self.skew) > 1e-9 else ""
-        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+        if not self.is_set:
+            return f"<{self.__class__.__name__} (status=default)>"
 
+        d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
+        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+        rms_str = f", rms={self.rms:.3f}" if self.rms else ""
         return (
-            f"<{self.__class__.__name__} ("
-            f"fx={self.fx:.1f}, fy={self.fy:.1f}{skew_str}, "
-            f"cx={self.cx:.1f}, cy={self.cy:.1f}, "
-            f"dist={d_str} ({self.distortion_model}), "
-            f"res={self.width}x{self.height}"
-            f"{meta_str})>"
+            f"<{self.__class__.__name__} (status=set, "
+            f"res={self.width}x{self.height}, "
+            f"fx={self.fx:.1f}, fy={self.fy:.1f}, "
+            f"c=({self.cx:.1f}, {self.cy:.1f}), "
+            f"dist={d_str} ({self.distortion_model})"
+            f"{rms_str}{meta_str})>"
         )
 
     @classmethod

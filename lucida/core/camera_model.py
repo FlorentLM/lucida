@@ -36,13 +36,15 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     name: str = 'unnamed'
     metadata: Dict[str, Any] = field(default_factory=dict)
+    _stats: Dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __init__(
             self,
             intrinsics: Intrinsics,
             extrinsics: Optional[Extrinsics] = None,
             name: Optional[str] = 'unnamed',
-            metadata: Optional[Dict[str, Any]] = None
+            metadata: Optional[Dict[str, Any]] = None,
+            stats: Optional[Dict[str, Any]] = None
     ):
         self.name = name
 
@@ -50,21 +52,40 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._extrinsics = extrinsics if extrinsics is not None else Extrinsics()
 
         self.metadata = metadata if metadata is not None else {}
+        self._stats = stats if stats is not None else {}
 
         self._touch()
 
     @synchronized
     def __repr__(self) -> str:
-        pos = self.center.flatten()
-        rvec = self.rvec.flatten()
+
+        if self.intrinsics.is_set:
+            intrinsics_status = (
+                f"focal={self.intrinsics.f:.2f} px,"
+                f" central point=({self.intrinsics.cx:.1f}, {self.intrinsics.cy:.1f})"
+            )
+        else:
+            intrinsics_status = "intrinsics=default"
+
+        if self.extrinsics.is_set:
+            pos = self.center.flatten()
+            rvec = self.rvec.flatten()
+            extrinsics_status = (
+                f"pos=[{pos[0]:.2f}, {pos[1]:.2f},"
+                f" {pos[2]:.2f}], rot=[{rvec[0]:.3f},"
+                f" {rvec[1]:.3f}, {rvec[2]:.2f}]"
+            )
+        else:
+            extrinsics_status = "extrinsics=default"
+
+        rms_str = f", rms={self.rms:.3f}" if self.rms else ""
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
         return (
-            f"<{self.__class__.__name__} (name='{self.name}',"
-            f" focal={self.intrinsics.f:.2f} px,"
-            f" central point=({self.intrinsics.cx:.1f}, {self.intrinsics.cy:.1f}),"
-            f" pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}],"
-            f" rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
-            f"{meta_str})>"
+            f"<{self.__class__.__name__}"
+            f" (name='{self.name}',"
+            f" {intrinsics_status},"
+            f" {extrinsics_status}"
+            f"{rms_str}{meta_str})>"
         )
 
     @synchronized
@@ -131,6 +152,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def is_set(self) -> bool:
+        """A camera is fully set if both its hardware and its pose are calibrated."""
         return self.intrinsics.is_set and self.extrinsics.is_set
 
     # ──────────────── Main properties ────────────────
@@ -461,38 +483,83 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     # ──────────────── Stats and metrics ────────────────
 
-    @CameraMixin.rms.setter
-    @mutates
-    def rms(self, value: float):
-        self.intrinsics.rms = value
-        self.extrinsics.rms = value
-
-    @CameraMixin.mre.setter
-    @mutates
-    def mre(self, value: float):
-        self.intrinsics.mre = value
-        self.extrinsics.mre = value
-
     @property
     @synchronized
     def stats(self) -> Dict[str, Any]:
         """
-        Consolidated statistics.
-        - rms, mre (from latest measurement)
-        - std_intr (hardware uncertainty)
-        - std_pose (spatial uncertainty)
+        Consolidated view: merges intrinsics, pose, and model-level stats.
+        Model-level stats (local residuals) take precedence.
         """
         # Start with Intrinsics (focal, distortion, std_intr)
         res = self.intrinsics.stats.copy()
-        # Update with Extrinsics
+        # Update with Extrinsics (pose-specific metrics)
         res.update(self.extrinsics.stats)
+        # Update with model-level metrics (e.g. from compute_metrics)
+        res.update(self._stats)
         return res
 
     @property
     @synchronized
-    def is_set(self) -> bool:
-        """A camera is fully set if both its hardware and its pose are calibrated."""
-        return self.intrinsics.is_set and self.extrinsics.is_set
+    def rms(self) -> Optional[float]:
+        """
+        Hierarchical getter:
+        1. Local stats
+        2. Extrinsics
+        3. Intrinsics
+        """
+        return (self._stats.get('rms') or
+                self.extrinsics.rms or
+                self.intrinsics.rms)
+
+    @rms.setter
+    @mutates
+    def rms(self, value: Optional[float]):
+        if value is not None:
+            val = float(value)
+            self._stats['rms'] = val
+            self.extrinsics.rms = val
+            self.intrinsics.rms = val
+        else:
+            self._stats.pop('rms', None)
+            self.extrinsics.rms = None
+            self.intrinsics.rms = None
+
+    @property
+    @synchronized
+    def mre(self) -> Optional[float]:
+        """
+        Hierarchical getter:
+        1. Local stats
+        2. Extrinsics
+        3. Intrinsics
+        """
+        return (self._stats.get('mre') or
+                self.extrinsics.mre or
+                self.intrinsics.mre)
+
+    @mre.setter
+    @mutates
+    def mre(self, value: Optional[float]):
+        if value is not None:
+            val = float(value)
+            self._stats['mre'] = val
+            self.extrinsics.mre = val
+            self.intrinsics.mre = val
+        else:
+            self._stats.pop('mre', None)
+            self.extrinsics.mre = None
+            self.intrinsics.mre = None
+
+    @synchronized
+    def update_stats(self, metrics: Dict[str, Any]):
+        """Pushes a dictionary of metrics into the model's stats."""
+        for k, v in metrics.items():
+            if k == 'rms':
+                self.rms = v
+            elif k == 'mre':
+                self.mre = v
+            else:
+                self.stats[k] = v
 
     @synchronized
     def compute_metrics(
@@ -805,6 +872,9 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             'name': self.name,
         }
 
+        if self._stats:
+            data['stats'] = self._stats # saves only model-level stats to avoid duplication
+
         if self.metadata:
             data['metadata'] = self.metadata
 
@@ -816,7 +886,8 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             intrinsics=Intrinsics.from_dict(data['intrinsics']),
             extrinsics=Extrinsics.from_dict(data['extrinsics']),
             name=data.get('name', 'unnamed'),
-            metadata=data.get('metadata', {})
+            metadata=data.get('metadata', {}),
+            stats=data.get('stats', {})
         )
 
     @synchronized

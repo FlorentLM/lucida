@@ -33,8 +33,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     covariance: Optional[xp.ndarray] = None
 
     # Stats on how this pose was computed (e.g. PnP reprojection error)
-    stats: Dict[str, float] = field(default_factory=dict)
-
+    stats: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(
@@ -94,14 +93,19 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     @synchronized
     def __repr__(self) -> str:
+        if not self.is_set:
+            return f"<{self.__class__.__name__} (status=default)>"
+
         pos = self.center.flatten()
         rvec = self.rvec.flatten()
+        rms_str = f", rms={self.rms:.3f}" if self.rms else ""
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+
         return (
-            f"<{self.__class__.__name__} ("
+            f"<{self.__class__.__name__} (status=set, "
             f"pos=[{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}], "
-            f"rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.2f}]"
-            f"{meta_str})>"
+            f"rot=[{rvec[0]:.3f}, {rvec[1]:.3f}, {rvec[2]:.3f}]"
+            f"{rms_str}{meta_str})>"
         )
 
     @synchronized

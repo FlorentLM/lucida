@@ -200,37 +200,43 @@ def match_strings(targets: Sequence[str], candidates: Sequence[str]) -> Dict[str
 
 
 def format_intrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
-    """Returns a formatted string describing the intrinsics of a list of cameras."""
-    width = 45
+    width = 60
     title = 'Intrinsics report'
     dashes = '─' * ((width - len(title) - 2) // 2)
     lines = [f"\n{dashes} {title} {dashes}"]
     for cam in cameras:
-        fx, fy = cam.K[0, 0], cam.K[1, 1]
-        cx, cy = cam.K[0, 2], cam.K[1, 2]
-        d_str = ", ".join([f"{x:.4f}" for x in cam.D.flatten()])
+        intr = cam.intrinsics
+        if not intr.is_set:
+            lines.append(f"[{cam.name}] UNSET")
+            continue
+
         lines.append(f"[{cam.name}]")
-        lines.append(f"  Focal:      fx={fx:.2f}, fy={fy:.2f}")
-        lines.append(f"  Center:     cx={cx:.1f}, cy={cy:.1f}")
-        lines.append(f"  Distortion: [{d_str}] ({cam.distortion_model})")
+        lines.append(f"  Res: {intr.width}x{intr.height} | f: {intr.f:.2f}px | PP: ({intr.cx:.1f}, {intr.cy:.1f})")
+        lines.append(f"  Model: {intr.distortion_model} | D: {intr.D.flatten().tolist()}")
+        if intr.rms:
+            lines.append(f"  Quality: RMS={intr.rms:.4f}px, MRE={intr.mre or 0.0:.4f}px")
     lines.append('─' * width)
     return "\n".join(lines)
 
 
 def format_extrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
-    """Returns a formatted string describing the extrinsics of a list of cameras."""
-    width = 45
-    title = 'Extrinsics report (world-to-camera)'
+    width = 60
+    title = 'Extrinsics report (w2c)'
     dashes = '─' * ((width - len(title) - 2) // 2)
     lines = [f"\n{dashes} {title} {dashes}"]
     for cam in cameras:
+        ext = cam.extrinsics
+        if not ext.is_set:
+            lines.append(f"[{cam.name}] UNSET/IDENTITY")
+            continue
+
         pos = cam.center.flatten()
         rvec = cam.rvec.flatten()
         lines.append(f"[{cam.name}]")
-        lines.append(f"  Position: [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}]")
-        lines.append(f"  Rotation: [{rvec[0]:.4f}, {rvec[1]:.4f}, {rvec[2]:.4f}]")
-        if cam.extrinsics.rms:
-            lines.append(f"  PnP RMSE: {cam.extrinsics.rms:.4f} px")
+        lines.append(f"  Pos: [{pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}]")
+        lines.append(f"  Rot: [{rvec[0]:.4f}, {rvec[1]:.4f}, {rvec[2]:.4f}]")
+        if ext.rms:
+            lines.append(f"  PnP RMS: {ext.rms:.4f} px")
     lines.append('─' * width)
     return "\n".join(lines)
 
@@ -241,6 +247,24 @@ def format_error_report(errors: Dict[str, float], title: str = "RMSE Report") ->
         err_str = f"{err:.4f}" if np.isfinite(err) else "Incomplete"
         lines.append(f"  {name:<15} : {err_str} px")
     lines.append("────────────────" + "─" * len(title))
+    return "\n".join(lines)
+
+
+def format_full_rig_errors(rig: 'CameraRig', per_obs_error: np.ndarray) -> str:
+    """
+    New helper specifically for the debug script.
+    Computes Mean/Max per camera from the residual norms.
+    """
+    lines = ["\n─── Detailed Reprojection Errors ───"]
+    for i, cam in enumerate(rig):
+        cam_errs = per_obs_error[i, :]
+        valid_errs = cam_errs[np.isfinite(cam_errs)]
+        if len(valid_errs) > 0:
+            stats = f"Mean={np.mean(valid_errs):.4f} px, Max={np.max(valid_errs):.4f} px"
+        else:
+            stats = "No valid observations"
+        lines.append(f"  {cam.name:<15}: {stats}")
+    lines.append("────────────────────────────────────")
     return "\n".join(lines)
 
 

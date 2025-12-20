@@ -89,7 +89,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @synchronized
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__} (cameras={len(self)})>"
+        anchor = self.anchor_camera
+        anchor_str = f", anchor='{anchor.name}'" if anchor else ""
+        rms_str = f", global_rms={self.rms:.3f}" if self.rms else ""
+        meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
+        return f"<{self.__class__.__name__} (cams={len(self)}{anchor_str}{rms_str}{meta_str})>"
 
     @synchronized
     def __len__(self) -> int:
@@ -792,16 +796,59 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
-    def stats(self) -> Dict[str, Any]:
+    def rms(self) -> Optional[float]:
         """
-        Global rig statistics (triangulation error, global RMS, etc).
+        Hierarchy:
+        1. Global Rig RMS (Triangulation/BA error)
+        2. Mean RMS of all individual cameras
         """
-        return self._stats
+        # Try global first
+        global_rms = self.stats.get('rms')
+        if global_rms is not None:
+            return float(global_rms)
 
-    @stats.setter
+        # Fallback: mean of all cameras
+        if not self._cameras:
+            return None
+
+        cam_errors = [c.rms for c in self._cameras if c.rms is not None]
+        return float(np.mean(cam_errors)) if cam_errors else None
+
+    @rms.setter
+    @mutates
+    def rms(self, value: Optional[float]):
+        if value is not None:
+            self.stats['rms'] = float(value)
+        else:
+            self.stats.pop('rms', None)
+
+    @property
     @synchronized
-    def stats(self, value: Dict[str, Any]):
-        self._stats = value
+    def mre(self) -> Optional[float]:
+        """
+        Hierarchy:
+        1. Global Rig MRE (Triangulation/BA error)
+        2. MRE of all individual cameras
+        """
+        # Try global first
+        global_mre = self.stats.get('mre')
+        if global_mre is not None:
+            return float(global_mre)
+
+        # Fallback: mean of all cameras
+        if not self._cameras:
+            return None
+
+        mre_per_cam = [c.mre for c in self._cameras if c.mre is not None]
+        return float(np.mean(mre_per_cam)) if mre_per_cam else None
+
+    @mre.setter
+    @mutates
+    def mre(self, value: Optional[float]):
+        if value is not None:
+            self.stats['mre'] = float(value)
+        else:
+            self.stats.pop('mre', None)
 
     @mutates
     def update_stats(
@@ -809,9 +856,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             global_metrics: Dict[str, Any],
             per_camera_metrics: Optional[Sequence[Dict[str, Any]]] = None
     ):
-        """
-        The central method to push calibration results into the rig.
-        """
+        """The central method to push calibration results into the rig."""
         # Update rig-level stats (triangulation error, global RMS, etc)
 
         # strip out large arrays to keep stats serializable
@@ -824,11 +869,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 raise ValueError("per_camera_metrics length mismatch.")
 
             for i, cam_stats in enumerate(per_camera_metrics):
-
-                # Update the camera model (which updates its children)
-                cam = self._cameras[i]
-                cam.intrinsics.stats.update(cam_stats)
-                cam.extrinsics.stats.update(cam_stats)
+                self._cameras[i].update_stats(cam_stats)
 
     @synchronized
     def compute_metrics(

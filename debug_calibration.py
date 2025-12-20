@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 
 from lucida import CameraRig
 from lucida import visualisation as viz
+from lucida import utils
 
 ##
 
@@ -61,26 +62,13 @@ if __name__ == "__main__":
     )
 
     per_point_mean_err = metrics_dict['mre_per_point'] # (N,)
-    residuals = metrics_dict['residuals']  # (C, N, 2)
-    per_obs_error = np.linalg.norm(residuals, axis=-1)  # (C, N)
-
+    residuals = metrics_dict['residuals']
+    per_obs_error = np.linalg.norm(residuals, axis=-1)
     parallax = metrics_dict.get('parallax_score', None)
 
-    # Print stats
-    print(f"Reprojection errors:")
-    for i, cam in enumerate(rig):
-        cam_errs = per_obs_error[i, :]
-
-        # Filter out invalid points (residuals for invalid points are 0.0, but mask handles it)
-        valid_errs = cam_errs[np.isfinite(cam_errs)]
-
-        if len(valid_errs) > 0:
-            stats = f"Mean={np.mean(valid_errs):.4f} px, Max={np.max(valid_errs):.4f} px"
-        else:
-            stats = "No detections"
-
-        print(f"  {cam.name:<15}: {stats}")
-
+    print(utils.format_intrinsics_report(rig))
+    print(utils.format_extrinsics_report(rig))
+    print(utils.format_full_rig_errors(rig, per_obs_error))
     print(f"Global MRE: {metrics_dict['mre']:.4f} px")
     print(f"Global STD: {metrics_dict['std']:.4f} px")
 

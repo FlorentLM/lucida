@@ -733,19 +733,49 @@ class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):
     @property
     def rms(self) -> Optional[float]:
         """
-        Returns the most relevant RMS error.
-        Prioritizes the object's own stats, then extrinsics, then intrinsics.
+        Hierarchical lookup:
+        1. Object's own local stats
+        2. Extrinsics/Intrinsics (if it's a Model)
+        3. Average of cameras (if it's a Rig)
         """
-        return (self.stats.get('rms') or
-                self.extrinsics.rms or
-                self.intrinsics.rms)
+        # Local check
+        val = self.stats.get('rms')
+        if val is not None:
+            return float(val)
+
+        # Model fallback
+        extr = getattr(self, 'extrinsics', None)
+        if extr is not None and extr.rms is not None:
+            return extr.rms
+
+        # Rig fallback (specialized in CameraRig class)
+        intr = getattr(self, 'intrinsics', None)
+        if intr is not None and intr.rms is not None:
+            return intr.rms
+
+        return None
 
     @property
     def mre(self) -> Optional[float]:
-        """Returns the most relevant Mean Reprojection Error."""
-        return (self.stats.get('mre') or
-                self.extrinsics.mre or
-                self.intrinsics.mre)
+        """
+        Hierarchical lookup:
+        1. Object's own local stats
+        2. Extrinsics/Intrinsics (if it's a Model)
+        3. Average of cameras (if it's a Rig)
+        """
+        val = self.stats.get('mre')
+        if val is not None:
+            return float(val)
+
+        extr = getattr(self, 'extrinsics', None)
+        if extr is not None and extr.mre is not None:
+            return extr.mre
+
+        intr = getattr(self, 'intrinsics', None)
+        if intr is not None and intr.mre is not None:
+            return intr.mre
+
+        return None
 
     @property
     def P(self) -> xp.ndarray:
