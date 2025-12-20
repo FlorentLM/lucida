@@ -268,6 +268,18 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         C[2] = value
         self._set_center(C)
 
+    # ──────────────── Simple aliases for the mixin internals ────────────────
+
+    @synchronized
+    def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+        """Returns the vector from the pose to the target (3,)."""
+        return self._vector_to(target=target, normalize=normalize)
+
+    @synchronized
+    def distance_to(self, target: ArrayLike) -> xp.ndarray:
+        """Returns the vector from the pose to the target (3,)."""
+        return self._distance_to(target=target)
+
     # ──────────────── Stats and metrics ────────────────
 
     @property

@@ -595,6 +595,18 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             name=name
         )
 
+    # ──────────────── Simple aliases for the mixin internals ────────────────
+
+    @synchronized
+    def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+        """Returns the vector from the camera's center to the target (3,)."""
+        return self._vector_to(target=target, normalize=normalize)
+
+    @synchronized
+    def distance_to(self, target: ArrayLike) -> xp.ndarray:
+        """Returns the vector from the camera's center to the target (3,)."""
+        return self._distance_to(target=target)
+
     # ──────────────── Methods ────────────────
 
     @synchronized
@@ -734,6 +746,15 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             K_pair=(self.K, other.K),
             T_w2c_pair=(self.extrinsics.T_w2c, other.extrinsics.T_w2c)
         )
+
+    @synchronized
+    def frustum_points(self, depth: Union[float, ArrayLike]) -> xp.ndarray:
+        """
+        Returns the 5 frustum points (top-left, top-right, bottom-left, bottom-right, apex) in world coordinates.
+        """
+        depth = xp.asarray(depth)
+
+        return self.unproject(self.image_corners[:4], depth)
 
     # ──────────────── (De)serialisation and copy ────────────────
 

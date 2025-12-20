@@ -50,11 +50,13 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     limits = np.array([ax.get_xlim3d(), ax.get_ylim3d(), ax.get_zlim3d()])
     origin = np.mean(limits, axis=1)
     radius = 0.5 * np.max(np.abs(limits[:, 1] - limits[:, 0]))
+
     ax.set_xlim3d([origin[0] - radius, origin[0] + radius])
     ax.set_ylim3d([origin[1] - radius, origin[1] + radius])
     ax.set_zlim3d([origin[2] - radius, origin[2] + radius])
 
     ax.grid(False)
+    ax.set_box_aspect((1, 1, 1))
 
     legend = ax.get_legend()
     if legend:

@@ -841,12 +841,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
-    def centers(self):
-        self._ensure_synced()
-        return self.center
-
-    @property
-    @synchronized
     def centroid(self):
         self._ensure_synced()
         return xp.mean(self.centers, axis=0)
@@ -856,18 +850,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def is_convergent(self) -> bool:
         """Detects if the rig is inward-facing (convergent) or outward-facing (divergent)."""
         self._ensure_synced()
-        if len(self) < 2:
+
+        if len(self) <= 1:
             return True
 
-        # Check if cameras face the rig's center
-        centers = self.centers
-        centroid = xp.mean(centers, axis=0)
-        to_centroid = centroid - centers
-        to_centroid /= (xp.linalg.norm(to_centroid, axis=1, keepdims=True) + 1e-8)
+        # Vector from each camera to intersection point
+        to_focal = self.vectors_to(self.convergence_point, normalize=True)
+        alignment = xp.sum(self.forwards * to_focal, axis=1)
 
-        # Dot product of forward vector and vector-to-centroid
-        alignment = xp.sum(self.T[:, :3, 2] * to_centroid, axis=1)
-        return float(xp.mean(alignment)) > 0.1
+        # If focal point is behind cameras or the intersection is garbage, it's not convergent
+        return float(xp.mean(alignment)) > 0.5
 
     @property
     @synchronized
@@ -910,12 +902,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if self._conv_point_cache is not None:
             return self._conv_point_cache
 
-        # Optical axes are the Z axes of the camera coordinate systems.
-        # In world coordinates, this is the 3rd column of R_c2w (or 3rd row of R_w2c).
-        optical_axes = self.T[:, 2, :3]
-        centers = self.centers
-
-        self._conv_point_cache = intersect_rays(centers, optical_axes)
+        self._conv_point_cache = intersect_rays(self.centers, self.forwards)
         return self._conv_point_cache
 
     focal_point = convergence_point
@@ -935,17 +922,15 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if len(self) == 0:
             return xp.array([0., 0., 1.]), 0.0
 
-        # Average of all Z-axes
-        avg_fwd = xp.mean(self.T[:, :3, 2], axis=0)
-        strength = float(xp.linalg.norm(avg_fwd))
+        # Average of all cameras' forward vectors
+        avg_forward = self.forward
+        strength = float(xp.linalg.norm(avg_forward))
 
         if strength < 0.1:
             # Rig is highly divergent: fallback to first camera's direction
             return self.anchor_camera.T[:3, 2], 0.0
 
-        return avg_fwd / strength, strength
-
-    # TODO: The two methods below might also be good for CameraModel?
+        return avg_forward / strength, strength
 
     @property
     @synchronized
@@ -996,6 +981,57 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns None if no volume has been set.
         """
         return self.metadata.get('working_volume')
+
+    # ──────────────── Plural accessors for clarity ────────────────
+
+    @property
+    def centers(self) -> xp.ndarray:
+        """Returns the stack of camera centers (C, 3)."""
+        return self.T_c2w[..., :3, 3]
+
+    positions = centres = centers
+
+    @property
+    def forwards(self) -> xp.ndarray:
+        """Returns the stack of forward vectors (C, 3)."""
+        return self.T[..., 2, :3]
+
+    @property
+    def ups(self) -> xp.ndarray:
+        return -self.T[..., 1, :3]
+
+    @property
+    def rights(self) -> xp.ndarray:
+        return self.T[..., 0, :3]
+
+    def vectors_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+        """Returns unit vectors from each camera toward a target (C, 3)."""
+        self._ensure_synced()
+        return self._vector_to(target=target, source_override=self.centers, normalize=normalize)
+
+    def distances_to(self, target: ArrayLike) -> xp.ndarray:
+        """Returns the Euclidean distance from each camera to a target (C,)."""
+        self._ensure_synced()
+        return self._distance_to(target=target, source_override=self.centers)
+
+    # ──────────────── Repurposing / disabling singular versions ────────────────
+
+    pos = position = centre = center = centroid
+
+    @property
+    def forward(self) -> xp.ndarray:
+        """The collective direction of the rig (3,)."""
+        return xp.mean(self.forwards, axis=0)
+
+    def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+        """Returns the vector from the rig's centroid to the target (3,)."""
+        self._ensure_synced()
+        return self._vector_to(target=target, source_override=self.centroid, normalize=normalize)
+
+    def distance_to(self, target: ArrayLike) -> float:
+        """Returns the Euclidean distance from the rig's centroid to a target."""
+        self._ensure_synced()
+        return self._distance_to(target=target, source_override=self.centroid)
 
     # ──────────────── Stats and metrics ────────────────
 

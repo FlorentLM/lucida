@@ -755,6 +755,33 @@ class ExtrinsicsAccessorMixin(ABC):
     def _set_z(self, value):
         raise AttributeError("z is read-only on this object")
 
+    @synced_property
+    def forward(self) -> xp.ndarray:
+        """The camera's forward optical axis (+Z) in world coordinates."""
+        return self.T[..., 2, :3]
+
+    @not_settable
+    def _set_forward(self, value):
+        raise AttributeError("forward is read-only on this object")
+
+    @synced_property
+    def right(self) -> xp.ndarray:
+        """The camera's right axis (+X) in world coordinates."""
+        return self.T[..., 0, :3]
+
+    @not_settable
+    def _set_right(self, value):
+        raise AttributeError("right is read-only on this object")
+
+    @synced_property
+    def up(self) -> xp.ndarray:
+        """The camera's up axis (negative local Y) in world coordinates."""
+        return -self.T[..., 1, :3]
+
+    @not_settable
+    def _set_up(self, value):
+        raise AttributeError("up is read-only on this object")
+
     # ──────────────── Methods ────────────────
 
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
@@ -850,6 +877,44 @@ class ExtrinsicsAccessorMixin(ABC):
     @property
     def _is_set_extrinsics(self) -> bool:
         return self._is_valid_extrinsics and not bool(xp.allclose(self.T, self._identity, atol=1e-6))
+
+    # ──────────────── Useful methods ────────────────
+
+    def _vector_to(
+            self,
+            target: ArrayLike,
+            source_override: Optional[ArrayLike] = None,
+            normalize: bool = False
+        ) -> xp.ndarray:
+        """
+        Computes the vector(s) from the camera center(s) to a target point.
+
+        Args:
+            target: 3D point (3,) or stack of points
+            normalize: If True, returns unit vectors
+        """
+        self._before_read()
+
+        source = xp.asarray(source_override) if source_override is not None else self.center
+        vec = xp.asarray(target) - source
+
+        if normalize:
+            norm = xp.linalg.norm(vec, axis=-1, keepdims=True)
+            return vec / (norm + 1e-9)
+        return vec
+
+    def _distance_to(self, target: ArrayLike, source_override: Optional[ArrayLike] = None) -> Union[float, xp.ndarray]:
+        """Computes Euclidean distance from the camera(s) to a target point."""
+
+        self._before_read()
+
+        vec = self._vector_to(target=target, source_override=source_override, normalize=False)
+        dist = xp.linalg.norm(vec, axis=-1)
+
+        # Cast to float if it's a scalar
+        if dist.ndim == 0:
+            return float(dist)
+        return dist
 
 
 class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):
