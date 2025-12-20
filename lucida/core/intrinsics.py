@@ -1,9 +1,9 @@
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
-from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
 import numpy as np
 
+from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
 from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.geometry import undistort, distort, normalize_pixel_coordinates
@@ -25,6 +25,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         stats: Optional dictionary of pose intrinsics estimation stats
         metadata: Optional dictionary for extra info. Exemple: sensor name, sensor size, lens model,
                   calibration object used, calibration date, calibration method
+        stats: Optional dict containing calibration stats
     """
 
     _K: xp.ndarray = field(init=False, repr=False)
@@ -81,8 +82,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         return (
             f"<{self.__class__.__name__} (status=set, "
             f"res={self.width}x{self.height}, "
-            f"fx={self.fx:.1f}, fy={self.fy:.1f}, "
-            f"c=({self.cx:.1f}, {self.cy:.1f}), "
+            f"fx={float(self.fx):.1f}, fy={float(self.fy):.1f}, "
+            f"c=({float(self.cx):.1f}, {float(self.cy):.1f}), "
             f"dist={d_str} ({self.distortion_model})"
             f"{rms_str}{meta_str})>"
         )
@@ -168,7 +169,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             stats = {}
 
         # Metadata injection
-
         if pixel_pitch is not None:
             metadata.setdefault('pixel_pitch', float(pixel_pitch))
 
@@ -187,18 +187,17 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             stats=stats
         )
 
+    # ────────────────  Helper methods ────────────────
+
     def _estimate_image_size(self) -> Tuple[int, int]:
-        """
-        Estimates image size based on principal point (cx, cy).
-        """
+        """Estimates image size from principal point."""
         principal_point = np.asarray(self.c)
 
         rounded = np.round(principal_point).astype(int) * 2
         rounded[rounded % 2 != 0] += 1
-
-        h, w = int(rounded[0]), int(rounded[1])
-        warnings.warn(f'Image dimensions were not passed. Automatically determined from (cx, cy): {h, w}.')
-        return h, w
+        w, h = int(rounded[0]), int(rounded[1])
+        warnings.warn(f'Image dimensions not passed. Estimated from (cx, cy): {w, h}.')
+        return w, h
 
     @staticmethod
     def _conform_dist_coeffs(model: 'DistortionModel', D: Optional[ArrayLike] = None) -> xp.ndarray:
@@ -208,10 +207,10 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         req_len = len(dist_coeffs_names(model))
 
         if arr.size < req_len:
-            pad_width = req_len - arr.size
-            return xp.pad(arr, (0, pad_width), mode='constant')
-        else:
-            return xp.asarray(arr[:req_len])
+            return xp.pad(arr, (0, req_len - arr.size), mode='constant')
+        return xp.asarray(arr[:req_len])
+
+    # ────────────────  Validity and state ────────────────
 
     @property
     @synchronized
@@ -238,8 +237,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         # It is 'set' if it has real values or calibration artifacts
         return has_real_focal or len(self.stats) > 0 or self.covariance is not None
 
-    # ──────────────── Main properties ────────────────
-    # K, D, image_size are the "source of truth" properties needed by the Mixin
+    # ──────────────── Abstract property implementations (required by mixin) ────────────────
 
     @property
     @synchronized
@@ -282,8 +280,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         arr = np.array(value, dtype=np.int32).flatten()
         if arr.size < 2:
             raise ValueError("Image size must be at least (width, height)")
-        w, h = int(arr[0]), int(arr[1])
-        self._image_size = w, h
+        self._image_size = int(arr[0]), int(arr[1])
 
     @property
     @synchronized
@@ -309,129 +306,80 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
                 # Invalidate the covariance: previous stats no longer apply to new parameter set
                 self.covariance = None
 
-    # ──────────────── Derived properties ────────────────
+    # ──────────────── Setter implementations ────────────────
 
-    @property
-    @synchronized
-    def fx(self) -> float:
-        return float(super().fx)
-
-    @fx.setter
     @mutates
-    def fx(self, value: float):
-        set_at(self.K, (0, 0), value)
+    def _set_fx(self, value: float):
+        """Set fx."""
+        self._K = set_at(self._K, (0, 0), float(value))
         self._K_version += 1
 
-    @property
-    @synchronized
-    def fy(self) -> float:
-        return float(super().fy)
-
-    @fy.setter
     @mutates
-    def fy(self, value: float):
-        set_at(self.K, (1, 1), value)
+    def _set_fy(self, value: float):
+        """Set fy."""
+        self._K = set_at(self._K, (1, 1), float(value))
         self._K_version += 1
 
-    @property
-    @synchronized
-    def f(self) -> float:
-        return float(super().f)
-
-    @f.setter
     @mutates
-    def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
+    def _set_f(self, value: Union[float, int, Sequence[float], ArrayLike]):
         """
-        Sets the focal length.
-        If only one value is passed, the aspect ratio is kept by scaling fx and fy.
-        If two values are passed, fx and fy are overwritten directly.
+        Set focal length.
+        Single value: scales fx/fy maintaining aspect ratio.
+        Two values: sets fx, fy directly.
         """
         val = np.array(value, dtype=np.float64).flatten()
 
         if val.size == 1:
             # scales existing fx/fy
-            current_f = self.f
+            current_f = float(self.f)
             scale = float(val[0]) / current_f
-            new_fx = self.fx * scale
-            new_fy = self.fy * scale
+            new_fx = float(self.fx) * scale
+            new_fy = float(self.fy) * scale
         elif val.size == 2:
             # overwrites fx/fy
             new_fx = float(val[0])
             new_fy = float(val[1])
         else:
-            raise ValueError(f"Focal length must be a single value or (fx, fy), got {val.size} elements.")
+            raise ValueError(f"Focal length must be 1 or 2 values, got {val.size}")
         self._K = set_at(self._K, (0, 0), new_fx)
         self._K = set_at(self._K, (1, 1), new_fy)
         self._K_version += 1
 
-    @property
-    @synchronized
-    def skew(self) -> float:
-        return float(super().skew)
-
-    @skew.setter
     @mutates
-    def skew(self, value: float):
-        set_at(self.K, (0, 1), value)
+    def _set_skew(self, value: float):
+        """Set skew."""
+        self._K = set_at(self._K, (0, 1), float(value))
         self._K_version += 1
 
-    @property
-    @synchronized
-    def c(self) -> xp.ndarray:
-        return super().c
-
-    @c.setter
     @mutates
-    def c(self, value: Sequence[float]):
+    def _set_cx(self, value: float):
+        """Set cx."""
+        self._K = set_at(self._K, (0, 2), float(value))
+        self._K_version += 1
+
+    @mutates
+    def _set_cy(self, value: float):
+        """Set cy."""
+        self._K = set_at(self._K, (1, 2), float(value))
+        self._K_version += 1
+
+    @mutates
+    def _set_c(self, value: Sequence[float]):
+        """Set principal point (cx, cy)."""
         if len(value) != 2:
-            raise ValueError("Central point must be (cx, cy)")
-        self.cx = value[0]
-        self.cy = value[1]
-        self._K_version += 1
+            raise ValueError("Principal point must be (cx, cy)")
+        self._set_cx(value[0])
+        self._set_cy(value[1])
 
-    @property
-    @synchronized
-    def cx(self) -> float:
-        return super().cx
-
-    @cx.setter
     @mutates
-    def cx(self, value: float):
-        set_at(self.K, (0, 2), value)
-        self._K_version += 1
+    def _set_width(self, value: int):
+        """Set image width."""
+        self._image_size = (int(value), self._image_size[1])
 
-    @property
-    @synchronized
-    def cy(self) -> float:
-        return super().cy
-
-    @cy.setter
     @mutates
-    def cy(self, value: float):
-        set_at(self.K, (1, 2), value)
-        self._K_version += 1
-
-    @property
-    @synchronized
-    def width(self) -> int:
-        return super().width
-
-    @width.setter
-    @mutates
-    def width(self, value):
-        w, h = int(value), self._image_size[1]
-        self._image_size = w, h
-
-    @property
-    @synchronized
-    def height(self) -> int:
-        return super().height
-
-    @height.setter
-    @mutates
-    def height(self, value):
-        w, h = self._image_size[0], int(value)
-        self._image_size = w, h
+    def _set_height(self, value: int):
+        """Set image height."""
+        self._image_size = (self._image_size[0], int(value))
 
     # ──────────────── Stats and metrics ────────────────
 
@@ -459,11 +407,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @synchronized
     def rescale(self, scale_factor: float) -> 'Intrinsics':
-        """
-        Returns a new Intrinsics object scaled by the given factor.
-        Useful for example when working with downsampled images.
-        """
-
+        """Returns a new Intrinsics scaled by the given factor."""
         if scale_factor == 1.0:
             return self.copy()
 
@@ -477,7 +421,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
         return Intrinsics(
             K=new_K,
-            D=xp.copy(self.D),  # distortion doesn't change
+            D=xp.copy(self.D),
             image_size=(new_w, new_h),
             distortion_model=self.distortion_model,
             metadata=self.metadata.copy()
@@ -519,16 +463,16 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @synchronized
     def distort(self, points2d: ArrayLike) -> xp.ndarray:
-        """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
+        """Applies lens distortion to undistorted 2D pixel coordinates."""
 
         points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self._K)
 
-        points_undistorted = distort(
+        points_distorted = distort(
             points2d_normalised=points2d_norm,
             D=self._D,
             distortion_model=self._model
         )
-        return points_undistorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
+        return points_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
 
     # ──────────────── (De)serialisation and copy ────────────────
 

@@ -20,12 +20,13 @@ from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_r
 class CameraRig(Versioned, IOMixin, CameraMixin):
     """
     A collection of CameraModel objects.
-    Automatically synchronizes internal stacked arrays when cameras are modified.
+    Automatically synchronises internal stacked arrays when cameras are modified.
 
     Attributes:
         cameras: One or more CameraModel objects, one or more names to initialise default cameras,
             or a number of cameras to initialise (names will be 'camera_#').
         metadata: Optional dictionary for extra info. Exemple: rig name, etc.
+        stats: Optional dictionary for stats.
     """
 
     _cameras: Tuple['CameraModel', ...] = field(init=False, repr=False)
@@ -560,18 +561,32 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @property
     @synchronized
     def K(self) -> xp.ndarray:
+        """Returns stacked K matrices: shape (N, 3, 3)"""
         self._ensure_synced()
         return self._K_stack
 
     @property
     @synchronized
     def T(self) -> xp.ndarray:
+        """Returns stacked T matrices: shape (N, 4, 4)"""
         self._ensure_synced()
         return self._T_stack
+
+    @T.setter
+    @synchronized
+    def T(self, value: ArrayLike):
+        """Set all camera transforms at once. Shape must be (N, 4, 4)."""
+        arr = xp.asarray(value, dtype=xp_float)
+        if arr.shape != (len(self), 4, 4):
+            raise ValueError(f"Expected shape ({len(self)}, 4, 4), got {arr.shape}")
+        for i, cam in enumerate(self._cameras):
+            cam.T = arr[i]
+        self._ensure_synced()
 
     @property
     @synchronized
     def D(self) -> xp.ndarray:
+        """Returns stacked D vectors: shape (N, M)"""
         self._ensure_synced()
         return self._D_stack
 
@@ -579,7 +594,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @synchronized
     def image_size(self) -> xp.ndarray:
         """Returns the image resolutions of all cameras as an (N, 2) array."""
-        return xp.array([c.image_size for c in self._cameras], dtype=xp.int32)
+        return xp.array([c.image_size for c in self._cameras], dtype=xp.uint32)
 
     @property
     @synchronized

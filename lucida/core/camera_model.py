@@ -56,6 +56,9 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
         self._touch()
 
+    def _before_read(self):
+        self._check_updates()
+
     @synchronized
     def __repr__(self) -> str:
 
@@ -131,6 +134,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
         if K_changed or T_changed:
             self._P = projection_matrix(self._intrinsics.K, self._extrinsics.T)
+            # self._P = self._intrinsics.K @ self._extrinsics.T[..., :3, :]
 
         if K_changed:
             self._last_K_ver = self._intrinsics._K_version
@@ -155,7 +159,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         """A camera is fully set if both its hardware and its pose are calibrated."""
         return self.intrinsics.is_set and self.extrinsics.is_set
 
-    # ──────────────── Main properties ────────────────
+    # ──────────────── Abstract property implementations (required by mixins) ────────────────
 
     @property
     @synchronized
@@ -183,6 +187,18 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     @property
     @synchronized
+    def image_size(self) -> Tuple[int, int]:
+        self._check_updates()
+        return self._intrinsics.image_size
+
+    @image_size.setter
+    @synchronized
+    def image_size(self, value: ArrayLike):
+        self._intrinsics.image_size = value
+        self._check_updates()
+
+    @property
+    @synchronized
     def T(self) -> xp.ndarray:
         self._check_updates()
         return self._extrinsics.T
@@ -193,205 +209,110 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._extrinsics.T = value
         self._check_updates()
 
-    # ──────────────── Derived properties ────────────────
+    # ──────────────── Setter delegations for intrinsics properties ────────────────
 
-    @property
     @synchronized
-    def f(self) -> float:
-        self._check_updates()
-        return self._intrinsics.f
-
-    @f.setter
-    @synchronized
-    def f(self, value: Union[float, int, Sequence[float], ArrayLike]):
-        self._intrinsics.f = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def fx(self) -> float:
-        self._check_updates()
-        return self._intrinsics.fx
-
-    @fx.setter
-    @synchronized
-    def fx(self, value: float):
+    def _set_fx(self, value):
         self._intrinsics.fx = value
         self._check_updates()
 
-    @property
     @synchronized
-    def fy(self) -> float:
-        self._check_updates()
-        return self._intrinsics.fy
-
-    @fy.setter
-    @synchronized
-    def fy(self, value: float):
+    def _set_fy(self, value):
         self._intrinsics.fy = value
         self._check_updates()
 
-    @property
     @synchronized
-    def skew(self) -> float:
+    def _set_f(self, value):
+        self._intrinsics.f = value
         self._check_updates()
-        return self._intrinsics.skew
 
-    @skew.setter
     @synchronized
-    def skew(self, value: float):
+    def _set_skew(self, value):
         self._intrinsics.skew = value
         self._check_updates()
 
-    @property
     @synchronized
-    def cx(self) -> float:
-        self._check_updates()
-        return self._intrinsics.cx
-
-    @cx.setter
-    @synchronized
-    def cx(self, value: float):
+    def _set_cx(self, value):
         self._intrinsics.cx = value
         self._check_updates()
 
-    @property
     @synchronized
-    def cy(self) -> float:
-        self._check_updates()
-        return self._intrinsics.cy
-
-    @cy.setter
-    @synchronized
-    def cy(self, value: float):
+    def _set_cy(self, value):
         self._intrinsics.cy = value
         self._check_updates()
 
-    @property
     @synchronized
-    def c(self) -> xp.ndarray:
-        self._check_updates()
-        return self._intrinsics.c
-
-    @c.setter
-    @synchronized
-    def c(self, value: Sequence[float]):
+    def _set_c(self, value):
         self._intrinsics.c = value
         self._check_updates()
 
-    @property
     @synchronized
-    def T_c2w(self) -> xp.ndarray:
-        self._check_updates()
-        return self._extrinsics.T_c2w
-
-    @T_c2w.setter
-    @synchronized
-    def T_c2w(self, value: ArrayLike):
-        self._extrinsics.T_c2w = value
+    def _set_width(self, value):
+        self._intrinsics.width = value
         self._check_updates()
 
-    @property
     @synchronized
-    def R(self) -> xp.ndarray:
+    def _set_height(self, value):
+        self._intrinsics.height = value
         self._check_updates()
-        return self._extrinsics.R
 
-    @R.setter
+    # ──────────────── Setter delegations for extrinsics properties ────────────────
+
     @synchronized
-    def R(self, value: ArrayLike):
+    def _set_R(self, value):
         self._extrinsics.R = value
         self._check_updates()
 
-    @property
     @synchronized
-    def tvec(self) -> xp.ndarray:
-        self._check_updates()
-        return self._extrinsics.tvec
-
-    @tvec.setter
-    @synchronized
-    def tvec(self, value: ArrayLike):
+    def _set_tvec(self, value):
         self._extrinsics.tvec = value
         self._check_updates()
 
-    @property
     @synchronized
-    def tvec_c2w(self) -> xp.ndarray:
-        self._check_updates()
-        return self._extrinsics.tvec_c2w
-
-    @tvec_c2w.setter
-    @synchronized
-    def tvec_c2w(self, value: ArrayLike):
-        self._extrinsics.tvec_c2w = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def rvec(self) -> xp.ndarray:
-        self._check_updates()
-        return self._extrinsics.rvec
-
-    @rvec.setter
-    @synchronized
-    def rvec(self, value: ArrayLike):
+    def _set_rvec(self, value):
         self._extrinsics.rvec = value
         self._check_updates()
 
-    @property
     @synchronized
-    def rvec_c2w(self) -> xp.ndarray:
+    def _set_T_c2w(self, value):
+        self._extrinsics.T_c2w = value
         self._check_updates()
-        return self._extrinsics.rvec_c2w
 
-    @rvec_c2w.setter
     @synchronized
-    def rvec_c2w(self, value: ArrayLike):
+    def _set_R_c2w(self, value):
+        self._extrinsics.R_c2w = value
+        self._check_updates()
+
+    @synchronized
+    def _set_center(self, value):
+        self._extrinsics.center = value
+        self._check_updates()
+
+    @synchronized
+    def _set_rvec_c2w(self, value):
         self._extrinsics.rvec_c2w = value
         self._check_updates()
 
-    @property
     @synchronized
-    def x(self) -> float:
-        self._check_updates()
-        return self._extrinsics.x
-
-    @x.setter
-    @synchronized
-    def x(self, value: ArrayLike):
+    def _set_x(self, value):
         self._extrinsics.x = value
         self._check_updates()
 
-    @property
     @synchronized
-    def y(self) -> float:
-        self._check_updates()
-        return self._extrinsics.y
-
-    @y.setter
-    @synchronized
-    def y(self, value: ArrayLike):
+    def _set_y(self, value):
         self._extrinsics.y = value
         self._check_updates()
 
-    @property
     @synchronized
-    def z(self) -> float:
-        self._check_updates()
-        return self._extrinsics.z
-
-    @z.setter
-    @synchronized
-    def z(self, value: ArrayLike):
+    def _set_z(self, value):
         self._extrinsics.z = value
         self._check_updates()
+
+    # ──────────────── Internal object accessors ────────────────
 
     @property
     @synchronized
     def intrinsics(self) -> Intrinsics:
-        # Accessing the object directly might allow bypass of checks if it is modified
-        # But the next time CameraModel is accessed, _check_updates will catch it.
         return self._intrinsics
 
     @intrinsics.setter
@@ -411,77 +332,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._extrinsics = value
         self._check_updates()
 
-    @property
-    @synchronized
-    def image_size(self) -> Tuple[int, int]:
-        self._check_updates()
-        return self._intrinsics.image_size
-
-    @image_size.setter
-    @synchronized
-    def image_size(self, value: ArrayLike):
-        self._intrinsics.image_size = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def width(self) -> int:
-        self._check_updates()
-        return self._intrinsics.width
-
-    @width.setter
-    @synchronized
-    def width(self, value: int):
-        self._intrinsics.width = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def height(self) -> int:
-        self._check_updates()
-        return self._intrinsics.height
-
-    @height.setter
-    @synchronized
-    def height(self, value: int):
-        self._intrinsics.height = value
-        self._check_updates()
-
-    @property
-    @synchronized
-    def distortion_model(self) -> 'DistortionModel':
-        self._check_updates()
-        return self._intrinsics.distortion_model
-
-    @distortion_model.setter
-    @synchronized
-    def distortion_model(self, value: str):
-        self._intrinsics.distortion_model = value
-        self._check_updates()
-
-    # ──────────────── Intrinsics changes ────────────────
-
-    @synchronized
-    def rescale(self, scale_factor: float) -> 'CameraModel':
-        """Returns a new CameraModel with scaled resolution."""
-        return CameraModel(
-            intrinsics=self.intrinsics.rescale(scale_factor),
-            extrinsics=self.extrinsics.copy(),
-            name=self.name,
-            metadata=self.metadata.copy()
-        )
-
-    @synchronized
-    def resize(self, new_size: Tuple[int, int]) -> 'CameraModel':
-        """Returns a new CameraModel with specific resolution."""
-        return CameraModel(
-            intrinsics=self.intrinsics.resize(new_size),
-            extrinsics=self.extrinsics.copy(),
-            name=self.name,
-            metadata=self.metadata.copy()
-        )
-
-    # ──────────────── Stats and metrics ────────────────
+    # ──────────────── Stats (special hierarchical handling) ────────────────
 
     @property
     @synchronized
@@ -613,6 +464,28 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
                 xp.sum(visibility_mask)) if visibility_mask is not None else len(points2d)
 
         return metrics
+
+    # ──────────────── Intrinsics changes ────────────────
+
+    @synchronized
+    def rescale(self, scale_factor: float) -> 'CameraModel':
+        """Returns a new CameraModel with scaled resolution."""
+        return CameraModel(
+            intrinsics=self.intrinsics.rescale(scale_factor),
+            extrinsics=self.extrinsics.copy(),
+            name=self.name,
+            metadata=self.metadata.copy()
+        )
+
+    @synchronized
+    def resize(self, new_size: Tuple[int, int]) -> 'CameraModel':
+        """Returns a new CameraModel with specific resolution."""
+        return CameraModel(
+            intrinsics=self.intrinsics.resize(new_size),
+            extrinsics=self.extrinsics.copy(),
+            name=self.name,
+            metadata=self.metadata.copy()
+        )
 
     # ──────────────── Translation/rotation ────────────────
 

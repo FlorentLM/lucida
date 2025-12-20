@@ -139,6 +139,8 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         return NotImplemented
 
+    # ────────────────  Validity and state ────────────────
+
     @property
     @synchronized
     def is_valid(self) -> bool:
@@ -164,7 +166,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         return True
 
-    # ──────────────── Main properties ────────────────
+    # ──────────────── Main property (abstract in mixin) ────────────────
 
     @property
     @synchronized
@@ -180,17 +182,11 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T = arr
 
-    # ──────────────── Derived properties (world-to-camera) ────────────────
+    # ──────────────── Setters for all other properties ────────────────
 
-    @property
-    @synchronized
-    def R(self) -> xp.ndarray:
-        """3x3 Rotation matrix (world -> camera)."""
-        return super().R
-
-    @R.setter
     @mutates
-    def R(self, value: ArrayLike):
+    def _set_R(self, value: ArrayLike):
+        """Set 3x3 Rotation matrix (world -> camera)."""
         arr = xp.array(value, dtype=xp_float)
         if arr.shape != (3, 3):
             if arr.size == 9:
@@ -199,126 +195,78 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
                 raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
         self._T = set_at(self._T, (slice(3), slice(3)), arr)
 
-    @property
-    @synchronized
-    def tvec(self) -> xp.ndarray:
-        """Translation vector (world -> camera)."""
-        return super().tvec
-
-    @tvec.setter
     @mutates
-    def tvec(self, value: ArrayLike):
+    def _set_tvec(self, value: ArrayLike):
+        """Set translation vector (world -> camera)."""
         arr = xp.array(value, dtype=xp_float).flatten()
         if arr.size != 3:
             raise ValueError(f"Translation vector must have 3 elements, got {arr.size}")
         self._T = set_at(self._T, (slice(3), 3), arr)
 
-    @property
-    @synchronized
-    def rvec(self) -> xp.ndarray:
-        """Rotation vector (world -> camera)."""
-        return super().rvec
-
-    @rvec.setter
     @mutates
-    def rvec(self, value: ArrayLike):
+    def _set_rvec(self, value: ArrayLike):
+        """Set rotation vector (world -> camera)."""
         arr = xp.array(value, dtype=xp_float).flatten()
         if arr.size != 3:
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
-        self.R = rotation_matrix(arr)
+        self._set_R(rotation_matrix(arr))
 
-    # ──────────────── Derived properties (camera-to-world) ────────────────
-
-    @property
-    @synchronized
-    def T_c2w(self) -> xp.ndarray:
-        """4x4 Transformation matrix (camera -> world)."""
-        return super().T_c2w
-
-    @T_c2w.setter
     @mutates
-    def T_c2w(self, value: ArrayLike):
+    def _set_T_c2w(self, value: ArrayLike):
+        """Set 4x4 Transformation matrix (camera -> world)."""
         arr = xp.array(value, dtype=xp_float)
         if arr.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T = invert_transform(arr)
 
-    @property
-    @synchronized
-    def R_c2w(self) -> xp.ndarray:
-        """3x3 Rotation matrix (camera -> world)."""
-        return super().R_c2w
-
-    @R_c2w.setter
     @mutates
-    def R_c2w(self, value: ArrayLike):
+    def _set_R_c2w(self, value: ArrayLike):
+        """Set 3x3 Rotation matrix (camera -> world)."""
         arr = xp.asarray(value, dtype=xp_float)
         if arr.shape != (3, 3):
             if arr.size == 9:
                 arr = arr.reshape(3, 3)
             else:
                 raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
-        self.R = arr.T
+        self._set_R(arr.T)  # R_w2c = R_c2w.T
 
-    @property
-    @synchronized
-    def tvec_c2w(self) -> xp.ndarray:
-        """
-        Translation vector (camera -> world).
-        This represents the XYZ position of the camera center.
-        """
-        return super().tvec_c2w
-
-    @tvec_c2w.setter
     @mutates
-    def tvec_c2w(self, value: ArrayLike):
+    def _set_center(self, value: ArrayLike):
+        """Set center/position/tvec_c2w."""
         C = xp.asarray(value, dtype=xp_float).flatten()
         if C.size != 3:
             raise ValueError(f"Camera center must have 3 elements, got {C.size}")
-        self.tvec = -self.R @ C
+        # center = -R.T @ tvec, so tvec = -R @ center
+        self._set_tvec(-self.R @ C)
 
-    @property
-    @synchronized
-    def rvec_c2w(self) -> xp.ndarray:
-        return super().rvec_c2w
-
-    @rvec_c2w.setter
     @mutates
-    def rvec_c2w(self, value: ArrayLike):
+    def _set_rvec_c2w(self, value: ArrayLike):
+        """Set rotation vector (camera -> world)."""
         arr = xp.array(value, dtype=xp_float).flatten()
         if arr.size != 3:
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
-        self.R = rotation_matrix(arr.T)
+        self._set_R(rotation_matrix(arr).T)
 
-    @property
-    @synchronized
-    def x(self) -> float:
-        return float(super().x)
-
-    @x.setter
     @mutates
-    def x(self, value: float):
-        self.T_c2w[0, 3] = value
+    def _set_x(self, value: float):
+        """Set x coordinate of camera position."""
+        C = self.center.copy()
+        C[0] = value
+        self._set_center(C)
 
-    @property
-    @synchronized
-    def y(self) -> float:
-        return float(super().y)
-
-    @y.setter
     @mutates
-    def y(self, value: float):
-        self.T_c2w[1, 3] = value
+    def _set_y(self, value: float):
+        """Set y coordinate of camera position."""
+        C = self.center.copy()
+        C[1] = value
+        self._set_center(C)
 
-    @property
-    @synchronized
-    def z(self) -> float:
-        return float(super().z)
-
-    @z.setter
     @mutates
-    def z(self, value: float):
-        self.T_c2w[2, 3] = value
+    def _set_z(self, value: float):
+        """Set coordinate of camera position."""
+        C = self.center.copy()
+        C[2] = value
+        self._set_center(C)
 
     # ──────────────── Stats and metrics ────────────────
 
