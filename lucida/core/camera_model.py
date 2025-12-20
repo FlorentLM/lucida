@@ -1,15 +1,14 @@
 from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, Tuple, Union, Sequence
+from typing import Dict, Any, Optional, Tuple, Union
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.core.commons import CoordinateSystem, DistortionModel, ExtrinsicsConvention, systems_axes_desc
+from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
                              projection_matrix, triangulate_from_projections, fundamental_matrix,
                              reprojection_metrics)
-
 
 @dataclass
 class CameraModel(Versioned, IOMixin, CameraMixin):
@@ -123,28 +122,21 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     def _check_updates(self) -> Tuple[bool, bool, bool]:
         """
-        Checks if child objects have changed.
-
-        Returns:
-            (K_changed, D_changed, T_changed)
+        Internal maintenance: Checks if child objects have changed since the
+        last time this model was synced.
         """
         K_changed = self._intrinsics._K_version != self._last_K_ver
         D_changed = self._intrinsics._D_version != self._last_D_ver
         T_changed = self._extrinsics._version != self._last_T_ver
 
+        # Update local projection cache (D doesn't affect P)
         if K_changed or T_changed:
             self._P = projection_matrix(self._intrinsics.K, self._extrinsics.T)
             # self._P = self._intrinsics.K @ self._extrinsics.T[..., :3, :]
 
-        if K_changed:
-            self._last_K_ver = self._intrinsics._K_version
-        if D_changed:
-            self._last_D_ver = self._intrinsics._D_version
-        if T_changed:
-            self._last_T_ver = self._extrinsics._version
-
-        if K_changed or D_changed or T_changed:
-            self._touch()
+        self._last_K_ver = self._intrinsics._K_version
+        self._last_D_ver = self._intrinsics._D_version
+        self._last_T_ver = self._extrinsics._version
 
         return K_changed, D_changed, T_changed
 
@@ -168,7 +160,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._intrinsics.K
 
     @K.setter
-    @synchronized
+    @mutates
     def K(self, value: ArrayLike):
         self._intrinsics.K = value
         self._check_updates()
@@ -180,7 +172,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._intrinsics.D
 
     @D.setter
-    @synchronized
+    @mutates
     def D(self, value: ArrayLike):
         self._intrinsics.D = value
         self._check_updates()
@@ -192,7 +184,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._intrinsics.image_size
 
     @image_size.setter
-    @synchronized
+    @mutates
     def image_size(self, value: ArrayLike):
         self._intrinsics.image_size = value
         self._check_updates()
@@ -204,7 +196,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._extrinsics.T
 
     @T.setter
-    @synchronized
+    @mutates
     def T(self, value: ArrayLike):
         self._extrinsics.T = value
         self._check_updates()
@@ -358,6 +350,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         2. Extrinsics
         3. Intrinsics
         """
+        self._check_updates()
         return (self._stats.get('rms') or
                 self.extrinsics.rms or
                 self.intrinsics.rms)
@@ -384,6 +377,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         2. Extrinsics
         3. Intrinsics
         """
+        self._check_updates()
         return (self._stats.get('mre') or
                 self.extrinsics.mre or
                 self.intrinsics.mre)
@@ -401,7 +395,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             self.extrinsics.mre = None
             self.intrinsics.mre = None
 
-    @synchronized
+    @mutates
     def update_stats(self, metrics: Dict[str, Any]):
         """Pushes a dictionary of metrics into the model's stats."""
         for k, v in metrics.items():
@@ -412,7 +406,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             else:
                 self.stats[k] = v
 
-    @synchronized
+    @mutates
     def compute_metrics(
             self,
             points2d: ArrayLike,

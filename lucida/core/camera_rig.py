@@ -750,7 +750,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return self._T_stack
 
     @T.setter
-    @synchronized
+    @mutates
     def T(self, value: ArrayLike):
         """Set all camera transforms at once. Shape must be (N, 4, 4)."""
         arr = xp.asarray(value, dtype=xp_float)
@@ -1112,7 +1112,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             for i, cam_stats in enumerate(per_camera_metrics):
                 self._cameras[i].update_stats(cam_stats)
 
-    @synchronized
+    @mutates
     def compute_metrics(
             self,
             points2d: ArrayLike,
