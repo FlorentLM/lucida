@@ -383,34 +383,55 @@ class AliasProperty:
         setattr(obj, self.target_name, value)
 
 
-def synced_property(getter_func):
+class synced_property:
+    """
+    Descriptor for synchronised property access with lazy sync support.
+    - Calls _before_read() before getting (for lazy sync in composite classes)
+    - Acquires lock during read
+    - Delegates setting to _set_<n>() method (enables subclass override)
+    """
 
-    prop_name = getter_func.__name__
-    setter_name = f'_set_{prop_name}'
+    __slots__ = ('getter', 'setter_name', 'prop_name', '_setter_cache')
+
+    def __init__(self, getter_func):
+        self.getter = getter_func
+        self.prop_name = getter_func.__name__
+        self.setter_name = f'_set_{self.prop_name}'
+        self._setter_cache = {}  # {class: setter_method or None}
+
+    def __set_name__(self, owner, name):
+        self.prop_name = name
+        self.setter_name = f'_set_{name}'
 
     @property
-    @functools.wraps(getter_func)
-    def prop(self):
-        # call sync hook if it exists
-        # TODO: This might be slow?
-        before_read = getattr(self, '_before_read', None)
-        if before_read is not None:
-            before_read()
+    def __doc__(self):
+        return self.getter.__doc__
 
-        with self.lock:
-            return getter_func(self)
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        obj._before_read()
+        with obj.lock:
+            return self.getter(obj)
 
-    @prop.setter
-    def prop(self, value):
-        setter = getattr(self, setter_name, None)
-        if setter is None or getattr(setter, '_not_settable', False):
+    def _get_setter(self, obj):
+        """Cache setter lookup per class to avoid repeated getattr."""
+        cls = type(obj)
+        if cls not in self._setter_cache:
+            setter = getattr(cls, self.setter_name, None)
+            if setter is not None and getattr(setter, '_not_settable', False):
+                setter = None
+            self._setter_cache[cls] = setter
+        return self._setter_cache[cls]
+
+    def __set__(self, obj, value):
+        setter = self._get_setter(obj)
+        if setter is None:
             raise AttributeError(
-                f"'{type(self).__name__}' property '{prop_name}' is read-only. "
-                f"Override '{setter_name}' to enable setting."
+                f"'{type(obj).__name__}' property '{self.prop_name}' is read-only. "
+                f"Override '{self.setter_name}' to enable setting."
             )
-        setter(value)
-
-    return prop
+        setter(obj, value)
 
 
 class IntrinsicsAccessorMixin(ABC):
