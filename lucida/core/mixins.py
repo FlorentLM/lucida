@@ -410,8 +410,8 @@ class synced_property:
     def __get__(self, obj, objtype=None):
         if obj is None:
             return self
-        obj._before_read()
         with obj.lock:
+            obj._before_read()
             return self.getter(obj)
 
     def _get_setter(self, obj):

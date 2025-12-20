@@ -4,7 +4,7 @@ import warnings
 from collections import Counter
 import numpy as np
 
-from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin
+from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin, synced_property
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
 from lucida.core.camera_model import CameraModel
 from lucida.core.extrinsics import Extrinsics
@@ -379,6 +379,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if cam.name != candidate:
             cam.name = candidate
 
+    @synchronized
     def _ensure_synced(self):
         """
         Checks versions of all cameras and updates stack slices if needed.
@@ -661,6 +662,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """
         Adds a camera and updates stacks without full rebuild. Renames the camera objects in place.
         """
+        self._ensure_synced()
 
         # Prevent adding the exact same object twice
         if id(camera) in self._iti:
@@ -702,6 +704,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @mutates
     def remove_camera(self, key: Union[int, str]):
         """Removes a camera."""
+        self._ensure_synced()
 
         idx = self._resolve_idx(key)
 
@@ -735,46 +738,27 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     # ──────────────── Main properties ────────────────
 
-    @property
-    @synchronized
+    @synced_property
     def K(self) -> xp.ndarray:
         """Returns stacked K matrices: shape (N, 3, 3)"""
-        self._ensure_synced()
         return self._K_stack
 
-    @property
-    @synchronized
+    @synced_property
     def T(self) -> xp.ndarray:
         """Returns stacked T matrices: shape (N, 4, 4)"""
-        self._ensure_synced()
         return self._T_stack
 
-    @T.setter
-    @mutates
-    def T(self, value: ArrayLike):
-        """Set all camera transforms at once. Shape must be (N, 4, 4)."""
-        arr = xp.asarray(value, dtype=xp_float)
-        if arr.shape != (len(self), 4, 4):
-            raise ValueError(f"Expected shape ({len(self)}, 4, 4), got {arr.shape}")
-        for i, cam in enumerate(self._cameras):
-            cam.T = arr[i]
-        self._ensure_synced()
-
-    @property
-    @synchronized
+    @synced_property
     def D(self) -> xp.ndarray:
         """Returns stacked D vectors: shape (N, M)"""
-        self._ensure_synced()
         return self._D_stack
 
-    @property
-    @synchronized
+    @synced_property
     def image_size(self) -> xp.ndarray:
         """Returns the image resolutions of all cameras as an (N, 2) array."""
         return xp.array([c.image_size for c in self._cameras], dtype=xp.uint32)
 
-    @property
-    @synchronized
+    @synced_property
     def distortion_model(self) -> str:
         """
         Returns the distortion model of the cameras in the rig.
@@ -796,9 +780,18 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             )
         return model
 
-    @distortion_model.setter
     @mutates
-    def distortion_model(self, model: str):
+    def _set_T(self, value: ArrayLike):
+        """Set all camera transforms at once. Shape must be (N, 4, 4)."""
+        arr = xp.asarray(value, dtype=xp_float)
+        if arr.shape != (len(self), 4, 4):
+            raise ValueError(f"Expected shape ({len(self)}, 4, 4), got {arr.shape}")
+        for i, cam in enumerate(self._cameras):
+            cam.T = arr[i]
+        self._ensure_synced()
+
+    @mutates
+    def _set_distortion_model(self, model: str):
         """Batch updates the distortion model for all cameras in the rig."""
         for cam in self._cameras:
             cam.intrinsics.distortion_model = model
@@ -808,14 +801,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     # ──────────────── Derived properties ────────────────
 
-    @property
-    @synchronized
+    @synced_property
     def F(self) -> Optional[xp.ndarray]:
         """
         Returns cached tensor of Fundamental matrices (N, N, 3, 3),
         or computes it on demand if cache disabled.
         """
-        self._ensure_synced()
 
         if self._enable_F_cache:
             return self._F_matrix_cache
@@ -829,27 +820,21 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     # ──────────────── Rig exclusive properties ────────────────
 
-    @property
-    @synchronized
+    @synced_property
     def names(self) -> Tuple[str, ...]:
         return tuple(c.name for c in self)
 
-    @property
-    @synchronized
+    @synced_property
     def cameras(self) -> Tuple['CameraModel', ...]:
         return tuple(self._cameras)
 
-    @property
-    @synchronized
+    @synced_property
     def centroid(self):
-        self._ensure_synced()
         return xp.mean(self.centers, axis=0)
 
-    @property
-    @synchronized
+    @synced_property
     def is_convergent(self) -> bool:
         """Detects if the rig is inward-facing (convergent) or outward-facing (divergent)."""
-        self._ensure_synced()
 
         if len(self) <= 1:
             return True
@@ -861,14 +846,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # If focal point is behind cameras or the intersection is garbage, it's not convergent
         return float(xp.mean(alignment)) > 0.5
 
-    @property
-    @synchronized
+    @synced_property
     def origin_type(self) -> str:
         """Returns the description of the world origin (e.g. 'convergence', 'camera:0')."""
         return self.metadata.get('origin', 'unknown')
 
-    @property
-    @synchronized
+    @synced_property
     def anchor_camera(self) -> Optional['CameraModel']:
         """
         Returns the camera acting as the world origin.
@@ -890,8 +873,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return candidates[0] if len(candidates) == 1 else None
 
-    @property
-    @synchronized
+    @synced_property
     def convergence_point(self) -> xp.ndarray:
         """
         The 3D point in world space where the optical axes of the cameras best intersect.
@@ -907,7 +889,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     focal_point = convergence_point
 
-    @property
+    @synced_property
     def directionality(self) -> Tuple[xp.ndarray, float]:
         """
         Computes the collective alignment of the rig's cameras.
@@ -932,10 +914,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return avg_forward / strength, strength
 
-    @property
-    @synchronized
+    @synced_property
     def depths(self) -> xp.ndarray:
-        self._ensure_synced()
 
         if self.is_convergent:
             # Use the distance to the actual intersection point
@@ -951,7 +931,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # 1 mm as the very minimum
         return xp.maximum(dists, 1e-3)
 
-    @synchronized
+    @synced_property
     def frustum_points(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
         """
         Returns the 5 frustum points (top-left, top-right, bottom-left, bottom-right, apex) in world coordinates.
@@ -960,7 +940,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns:
              frustums: (C, 5, 3)
         """
-        self._ensure_synced()
 
         if depth is None:
             depth = self.depths
@@ -973,8 +952,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None])
         return xp.concatenate((frustum_bases, self.centers[:, None, :]), axis=1)
 
-    @property
-    @synchronized
+    @synced_property
     def working_volume(self) -> Optional[Dict[str, Tuple[float, float]]]:
         """
         Returns the bounding box of the calibrated working volume.
@@ -984,59 +962,58 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     # ──────────────── Plural accessors for clarity ────────────────
 
-    @property
+    @synced_property
     def centers(self) -> xp.ndarray:
         """Returns the stack of camera centers (C, 3)."""
         return self.T_c2w[..., :3, 3]
 
     positions = centres = centers
 
-    @property
+    @synced_property
     def forwards(self) -> xp.ndarray:
         """Returns the stack of forward vectors (C, 3)."""
         return self.T[..., 2, :3]
 
-    @property
+    @synced_property
     def ups(self) -> xp.ndarray:
         return -self.T[..., 1, :3]
 
-    @property
+    @synced_property
     def rights(self) -> xp.ndarray:
         return self.T[..., 0, :3]
 
+    @synchronized
     def vectors_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
         """Returns unit vectors from each camera toward a target (C, 3)."""
-        self._ensure_synced()
         return self._vector_to(target=target, source_override=self.centers, normalize=normalize)
 
+    @synchronized
     def distances_to(self, target: ArrayLike) -> xp.ndarray:
         """Returns the Euclidean distance from each camera to a target (C,)."""
-        self._ensure_synced()
         return self._distance_to(target=target, source_override=self.centers)
 
     # ──────────────── Repurposing / disabling singular versions ────────────────
 
     pos = position = centre = center = centroid
 
-    @property
+    @synced_property
     def forward(self) -> xp.ndarray:
         """The collective direction of the rig (3,)."""
         return xp.mean(self.forwards, axis=0)
 
+    @synced_property
     def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
         """Returns the vector from the rig's centroid to the target (3,)."""
-        self._ensure_synced()
         return self._vector_to(target=target, source_override=self.centroid, normalize=normalize)
 
+    @synced_property
     def distance_to(self, target: ArrayLike) -> float:
         """Returns the Euclidean distance from the rig's centroid to a target."""
-        self._ensure_synced()
         return self._distance_to(target=target, source_override=self.centroid)
 
     # ──────────────── Stats and metrics ────────────────
 
-    @property
-    @synchronized
+    @synced_property
     def rms(self) -> Optional[float]:
         """
         Hierarchy:
@@ -1055,16 +1032,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         cam_errors = [c.rms for c in self._cameras if c.rms is not None]
         return float(np.mean(cam_errors)) if cam_errors else None
 
-    @rms.setter
     @mutates
-    def rms(self, value: Optional[float]):
+    def _set_rms(self, value: Optional[float]):
         if value is not None:
             self.stats['rms'] = float(value)
         else:
             self.stats.pop('rms', None)
 
-    @property
-    @synchronized
+    @synced_property
     def mre(self) -> Optional[float]:
         """
         Hierarchy:
@@ -1083,9 +1058,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         mre_per_cam = [c.mre for c in self._cameras if c.mre is not None]
         return float(np.mean(mre_per_cam)) if mre_per_cam else None
 
-    @mre.setter
     @mutates
-    def mre(self, value: Optional[float]):
+    def _set_mre(self, value: Optional[float]):
         if value is not None:
             self.stats['mre'] = float(value)
         else:
@@ -1212,6 +1186,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         models = {c.intrinsics.distortion_model for c in self._cameras}
         if len(models) > 1:
             raise ValueError(f"Cannot uniformize intrinsics: Cameras have mixed distortion models: {models}.")
+
+        self._ensure_synced()
 
         all_K = self._K_stack
         all_D = self._D_stack
@@ -1448,7 +1424,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns:
             points2d: Projected 2D points (C, P, N, 2)
         """
-
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
@@ -1517,6 +1492,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             percentile: Percentile to clip (used for 'percentile' method).
             iqr_factor: Multiplier for IQR (used for 'iqr' method).
         """
+        self._ensure_synced()
         cloud = None
 
         if points2d is not None or points3d is not None:
@@ -1561,7 +1537,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
-        self._ensure_synced()
         centers = self.centers
         mins, maxs = xp.min(centers, axis=0), xp.max(centers, axis=0)
 
@@ -1632,6 +1607,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
+        self._ensure_synced()
 
         rb = self.rig_bounds(padding=padding_rig)
         sb = self.subject_bounds(points3d=points3d, padding=padding_subject)
@@ -1658,6 +1634,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             local: If True, applies translation in the rig's local coordinate system
                    (based on average orientation). Only valid if relative=True.
         """
+        self._ensure_synced()
+
         v = xp.asarray(translation, dtype=xp_float).flatten()
 
         if not relative:
@@ -1684,6 +1662,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                      or a 3-element rotation vector (axis-angle)
             pivot: Optional pivot point. Defaults to the Rig's convergence point.
         """
+        self._ensure_synced()
+
         if pivot is None:
             pivot = self.convergence_point
 
@@ -1704,6 +1684,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Args:
             matrix: 4x4 Homogeneous transformation matrix (XP array)
         """
+        self._ensure_synced()
+
         M = xp.asarray(matrix, dtype=xp_float)
 
         # Vectorized update of the internal stack
@@ -1815,6 +1797,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return_transform: If True, returns the 4x4 matrix 'T_old2new' that maps points from the old
                 coordinate system to the new one.
         """
+        self._ensure_synced()
 
         # Case A: Scene center
         if target is None:
@@ -1872,7 +1855,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             direction: The world-space vector the rig should face (3,)
             up: The world-space "up" vector to resolve rig roll (3,)
         """
-
         self._ensure_synced()
 
         direction = xp.asarray(direction, dtype=xp_float)
@@ -1993,6 +1975,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     @synchronized
     def to_dict(self) -> dict:
+        self._ensure_synced()
+
         data = {'cameras': [cam.to_dict() for cam in self._cameras]}
 
         if self.metadata:
@@ -2019,5 +2003,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @synchronized
     def copy(self) -> 'CameraRig':
         """Returns a deep copy of the camera rig."""
+        self._ensure_synced()
         new_cams = [cam.copy() for cam in self._cameras]
         return CameraRig(new_cams, metadata=self.metadata.copy(), stats=self.stats.copy())
