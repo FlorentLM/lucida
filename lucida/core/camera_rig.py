@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import cast, Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator
+from typing import cast, Tuple, Dict, List, Any, Union, Sequence, Optional, Iterator, Literal
 import warnings
 from collections import Counter
 import numpy as np
@@ -34,7 +34,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _iti: Dict[int, int] = field(init=False, repr=False)
 
     # Version tracking for lazy sync
-    _camera_versions: List[Tuple[int, int, int]] = field(init=False, repr=False)  # (K_ver, D_ver, T_ver)
+    _camera_versions: List[Tuple[int, int, int, int, int]] = field(init=False, repr=False)  # (intrinsics_id, K_ver, D_ver, extrinsics_id, T_ver)
 
     _K_stack: xp.ndarray = field(init=False, repr=False)
     _T_stack: xp.ndarray = field(init=False, repr=False)
@@ -100,6 +100,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._initialise_cache()
         self._touch()
+
+    def _before_read(self):
+        self._ensure_synced()
 
     @synchronized
     def __repr__(self) -> str:
@@ -181,6 +184,171 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         elif isinstance(cam, CameraModel):
             return id(cam) in self._iti.keys()
 
+    # ──────────────── Factory methods ────────────────
+
+    @classmethod
+    def from_circular_layout(
+            cls,
+            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]] = 0,
+            radius: float = 5.0,
+            center: Optional[ArrayLike] = None,
+            target: ArrayLike = (0.0, 0.0, 0.0),
+            plane: Literal['XY', 'XZ', 'YZ', 'xy', 'xz', 'yz'] = 'xy',
+            intrinsics: Optional[Intrinsics] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+    ) -> 'CameraRig':
+        """
+        Arranges cameras in a uniform circular distribution.
+        """
+
+        rig = cls(cameras=cameras, metadata=metadata)
+        C = len(rig)
+        if C == 0:
+            return rig
+
+        target_arr = xp.asarray(target, dtype=xp_float)
+        center_arr = xp.asarray(center, dtype=xp_float) if center is not None else target_arr
+        plane = plane.lower()
+
+        if plane == 'xz':
+            up = (0, 1, 0)
+        elif plane == 'xy':
+            up = (0, 0, 1)
+        elif plane == 'yz':
+            up = (1, 0, 0)
+        else:
+            raise ValueError(f"Invalid plane: {plane}")
+
+        for i, cam in enumerate(rig):
+            angle = 2.0 * np.pi * i / C
+            cos_a = radius * np.cos(angle)
+            sin_a = radius * np.sin(angle)
+
+            if plane == 'xz':
+                pos = xp.array([center_arr[0] + cos_a, center_arr[1], center_arr[2] + sin_a], dtype=xp_float)
+            elif plane == 'xy':
+                pos = xp.array([center_arr[0] + cos_a, center_arr[1] + sin_a, center_arr[2]], dtype=xp_float)
+            elif plane == 'yz':
+                pos = xp.array([center_arr[0], center_arr[1] + cos_a, center_arr[2] + sin_a], dtype=xp_float)
+
+            cam.tvec_c2w = pos
+            cam.look_at(target_arr, up=up)
+            if intrinsics:
+                cam.intrinsics = intrinsics.copy()
+
+        rig._ensure_synced()
+        return rig
+
+    @classmethod
+    def from_grid_layout(
+            cls,
+            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]],
+            rows: int,
+            cols: int,
+            spacing: Union[float, Tuple[float, float]] = 1.0,
+            center: Optional[ArrayLike] = None,
+            target: Optional[ArrayLike] = None,
+            plane: Literal['XY', 'XZ', 'YZ', 'xy', 'xz', 'yz'] = 'xy',
+            intrinsics: Optional[Intrinsics] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+    ) -> 'CameraRig':
+        """
+        Arranges cameras in a grid distribution.
+        """
+        rig = cls(cameras=cameras, metadata=metadata)
+        C = len(rig)
+
+        if C == 0:
+            return rig
+        elif C < (rows * cols):
+            warnings.warn(f"Grid {rows}x{cols} is larger than camera count.")
+
+        center_arr = xp.asarray(center if center is not None else [0, 0, 0], dtype=xp_float)
+        plane = plane.lower()
+
+        if plane == 'xz':
+            up = (0, 0, 1)
+        elif plane == 'xy':
+            up = (0, 1, 0)
+        elif plane == 'yz':
+            up = (0, 1, 0)
+
+        dx = spacing if isinstance(spacing, (int, float)) else spacing[0]
+        dy = spacing if isinstance(spacing, (int, float)) else spacing[1]
+        offset_w, offset_h = (cols - 1) * dx / 2.0, (rows - 1) * dy / 2.0
+
+        for r in range(rows):
+            for c in range(cols):
+                idx = r * cols + c
+                if idx >= len(rig):
+                    break
+                u, v = c * dx - offset_w, -(r * dy - offset_h)
+
+                if plane == 'xy':
+                    pos = center_arr + xp.array([u, v, 0], dtype=xp_float)
+                elif plane == 'xz':
+                    pos = center_arr + xp.array([u, 0, v], dtype=xp_float)
+                elif plane == 'yz':
+                    pos = center_arr + xp.array([0, u, v], dtype=xp_float)
+
+                rig[idx].tvec_c2w = pos
+                if target is not None:
+                    rig[idx].look_at(xp.asarray(target), up=up)
+                else:
+                    rig[idx].rotate(xp.eye(3))
+
+                if intrinsics:
+                    rig[idx].intrinsics = intrinsics.copy()
+
+        rig._ensure_synced()
+        return rig
+
+    @classmethod
+    def from_sphere_layout(
+            cls,
+            cameras: Union[int, str, 'CameraModel', Sequence[Union['CameraModel', str]]],
+            radius: float = 5.0,
+            target: ArrayLike = (0.0, 0.0, 0.0),
+            hemisphere: bool = False,
+            up: ArrayLike = (0, -1, 0),
+            intrinsics: Optional[Intrinsics] = None,
+            metadata: Optional[Dict[str, Any]] = None,
+    ) -> 'CameraRig':
+        """
+        Arranges cameras in a uniform spherical (or hemispherical) distribution.
+        """
+        rig = cls(cameras=cameras, metadata=metadata)
+        C = len(rig)
+        if C == 0:
+            return rig
+
+        target = xp.asarray(target, dtype=xp_float)
+
+        phi = np.pi * (3. - np.sqrt(5.))  # golden angle in radians
+
+        for c in range(C):
+            # if hemisphere, scale z distribution
+            if hemisphere:
+                y = 1.0 - (c / float(C - 1))  # 1.0 down to 0.0
+            else:
+                y = 1.0 - (c / float(C - 1)) * 2  # 1.0 down to -1.0
+
+            radius_at_y = np.sqrt(1 - y * y)
+            theta = phi * c
+
+            x = np.cos(theta) * radius_at_y
+            z = np.sin(theta) * radius_at_y
+
+            pos = xp.array([x, y, z], dtype=xp_float) * radius + target
+
+            rig[c].position = pos
+            rig[c].look_at(target, up=up)
+            if intrinsics:
+                rig[c].intrinsics = intrinsics.copy()
+
+        rig._ensure_synced()
+        return rig
+
     # ──────────────── Internal helpers ────────────────
 
     def _ensure_unique_name(self, cam: 'CameraModel', existing_names: set, default_idx: int):
@@ -217,19 +385,25 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Note: Caller must hold self._lock.
         """
         for i, cam in enumerate(self._cameras):
-            K_ver = cam.intrinsics._K_version
-            D_ver = cam.intrinsics._D_version
-            T_ver = cam.extrinsics._version
+            intr = cam.intrinsics
+            extr = cam.extrinsics
 
-            old_K_ver, old_D_ver, old_T_ver = self._camera_versions[i]
+            K_ver = intr._K_version
+            D_ver = intr._D_version
+            T_ver = extr._version
 
-            K_changed = K_ver != old_K_ver
-            D_changed = D_ver != old_D_ver
-            T_changed = T_ver != old_T_ver
+            old_intr_id, old_K_ver, old_D_ver, old_extr_id, old_T_ver = self._camera_versions[i]
+
+            intr_replaced = id(intr) != old_intr_id
+            extr_replaced = id(extr) != old_extr_id
+
+            K_changed = intr_replaced or K_ver != old_K_ver
+            D_changed = intr_replaced or D_ver != old_D_ver
+            T_changed = extr_replaced or T_ver != old_T_ver
 
             if K_changed or D_changed or T_changed:
                 self._update_camera_index(i, K_changed, D_changed, T_changed)
-                self._camera_versions[i] = (K_ver, D_ver, T_ver)
+                self._camera_versions[i] = (id(cam.intrinsics), K_ver, D_ver, id(cam.extrinsics), T_ver)
 
     def _update_camera_index(self, idx: int, K_changed: bool, D_changed: bool, T_changed: bool):
         """
@@ -278,8 +452,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             raise ValueError("Duplicate camera instances detected.")
 
         self._camera_versions = [
-            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
-            for c in self._cameras
+            (id(c.intrinsics), c.intrinsics._K_version, c.intrinsics._D_version,
+             id(c.extrinsics), c.extrinsics._version)
+          for c in self._cameras
         ]
 
         if not self._cameras:
@@ -295,7 +470,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Re-capture versions after stack property access (which might trigger updates)
         self._camera_versions = [
-            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
+            (id(c.intrinsics), c.intrinsics._K_version, c.intrinsics._D_version,
+             id(c.extrinsics), c.extrinsics._version)
             for c in self._cameras
         ]
 
@@ -501,7 +677,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._iti[id(camera)] = new_idx
 
         self._camera_versions.append(
-            (camera.intrinsics._K_version, camera.intrinsics._D_version, camera.extrinsics._version)
+            (id(camera.intrinsics), camera.intrinsics._K_version, camera.intrinsics._D_version,
+             id(camera.extrinsics), camera.extrinsics._version)
         )
 
         self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
