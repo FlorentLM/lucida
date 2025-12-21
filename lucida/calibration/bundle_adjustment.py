@@ -177,8 +177,12 @@ def _jax_residual_weights(points2d, visibility_mask, K, gamma=2.0):
     cx = K[:, 0, 2][:, None, None]
     cy = K[:, 1, 2][:, None, None]
 
+    # Replace nans with 0 before computing radial weights
+    # (nans points will be masked out by visibility_mask anyway)
+    points2d_safe = jnp.nan_to_num(points2d, nan=0.0)
+
     # Radial weighting
-    dist_sq = jnp.square(points2d[..., 0] - cx) + jnp.square(points2d[..., 1] - cy)
+    dist_sq = jnp.square(points2d_safe[..., 0] - cx) + jnp.square(points2d_safe[..., 1] - cy)
     dist = jnp.sqrt(dist_sq)
     max_dist = jnp.sqrt(jnp.square(cx) + jnp.square(cy)) + 1e-8
     radial_weight = 1.0 / (1.0 + (dist / max_dist) ** gamma)
