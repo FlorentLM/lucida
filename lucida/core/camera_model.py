@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, Tuple, Union
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates, synced_property
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc
+from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc, DistortionModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
@@ -163,6 +163,10 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._intrinsics.D
 
     @synced_property
+    def distortion_model(self) -> DistortionModel:
+        return self._intrinsics.distortion_model
+
+    @synced_property
     def image_size(self) -> Tuple[int, int]:
         return self._intrinsics.image_size
 
@@ -185,6 +189,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     @mutates
     def _set_T(self, value):
         self._extrinsics.T = value
+        self._check_updates()
+
+    @mutates
+    def _set_distortion_model(self, value):
+        self._intrinsics.distortion_model = value
         self._check_updates()
 
     @mutates
