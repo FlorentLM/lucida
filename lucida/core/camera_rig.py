@@ -931,7 +931,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # 1 mm as the very minimum
         return xp.maximum(dists, 1e-3)
 
-    @synced_property
+    @synchronized
     def frustum_points(self, depth: Optional[Union[float, ArrayLike]] = None) -> xp.ndarray:
         """
         Returns the 5 frustum points (top-left, top-right, bottom-left, bottom-right, apex) in world coordinates.
