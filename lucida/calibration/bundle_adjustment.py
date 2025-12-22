@@ -26,7 +26,6 @@ if not USE_JAX:
         raise ImportError(f'Bundle Adjustment requires JAX to be installed.')
     print(f'[INFO] Lucida math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
 
-
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Pure JAX geometry kernel
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -205,6 +204,7 @@ def _jax_residual_weights(points2d, visibility_mask, K, gamma=2.0):
     weights = visibility_mask.astype(jnp.float32) * radial_weight * view_weight_factor
     return weights
 
+
 jax_residual_weights = jit(_jax_residual_weights)
 
 
@@ -344,7 +344,7 @@ def _get_parameter_spec(
         nb_points_to_optim, origin_cam_idx, distortion_model,
         fix_intrinsics, fix_extrinsics, fix_object_points,
         fix_object_poses, fix_aspect_ratio, shared_intrinsics
-    ):
+):
     """Pure NumPy. Defines the structure of the optimization vector X."""
 
     spec = {'config': locals()}
@@ -1281,13 +1281,14 @@ def run_bundle_adjustment(
     def status_formatter(match):
         rms, mre = match.groups()
         return f"| Component RMS: {rms} px | MRE: {mre} px"
+
     title = f'Stage: {stage}' if stage else 'Bundle Adjustment'
     with alive_bar(title=title, length=20, force_tty=True, stats=False, monitor=False, spinner=None) as bar:
         with CallbackOutputStream(bar,
                 pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
                 refresh_rate=10,    # update text every 10 evals
                 formatter=status_formatter
-        ):
+            ):
 
             # Optimize
             res = least_squares(
@@ -1309,7 +1310,7 @@ def run_bundle_adjustment(
     # Unpack (NumPy)
     K_opt, D_opt, cam_rvecs_opt, cam_tvecs_opt, obj_points_opt, obj_rvecs_opt, obj_tvecs_opt = _unpack_params_jax(
         spec,
-        jnp.array(res.x),   # unpacking assumes x is a JAX array so we cast res.x just one time, it's fine
+        jnp.array(res.x),  # unpacking assumes x is a JAX array so we cast res.x just one time, it's fine
         fixed_params
     )
 
@@ -1317,12 +1318,29 @@ def run_bundle_adjustment(
     cam_poses_opt = compose_transform_matrix(cam_rvecs_opt, cam_tvecs_opt)
     obj_poses_opt = compose_transform_matrix(obj_rvecs_opt, obj_tvecs_opt) if obj_rvecs_opt is not None else None
 
+    # Final RMS from residuals
+    n_reproj_residuals = 2 * C * P * N
+    reproj_residuals = res.fun[:n_reproj_residuals].reshape(C, P, N, 2)
+    residual_norms_sq = np.sum(reproj_residuals ** 2, axis=-1)  # (C, P, N)
+    valid_mask = residual_norms_sq > 0
+    n_valid = np.sum(valid_mask)
+
+    if n_valid > 0:
+        rms = float(np.sqrt(np.sum(residual_norms_sq) / (2.0 * n_valid)))
+        mre = float(np.sum(np.sqrt(residual_norms_sq[valid_mask])) / n_valid)
+    else:
+        rms = np.inf
+        mre = np.inf
+
     results = {
         'K_opt': np.asarray(K_opt),
         'D_opt': np.asarray(D_opt),
         'camera_poses_opt': np.asarray(cam_poses_opt),
         'object_poses_opt': np.asarray(obj_poses_opt),
-        'object_points_opt': np.asarray(obj_points_opt)
+        'object_points_opt': np.asarray(obj_points_opt),
+        'rms': rms,
+        'mre': mre,
+        'nb_obs': int(n_valid)
     }
 
     # Estimate posterior covariance
