@@ -691,6 +691,14 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @synced_property
     def T_c2w(self) -> xp.ndarray:
+        """
+        Returns camera-to-world transform matrix.
+        Uses internal cache if available, otherwise computes inverse.
+        """
+        if hasattr(self, '_T_c2w'):
+            return self._T_c2w
+        if hasattr(self, '_T_c2w_stack'):
+            return self._T_c2w_stack
         return invert_transform(self.T)
 
     @not_settable

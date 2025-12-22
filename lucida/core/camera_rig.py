@@ -40,6 +40,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _T_stack: xp.ndarray = field(init=False, repr=False)
     _D_stack: xp.ndarray = field(init=False, repr=False)
 
+    _T_c2w_stack: xp.ndarray = field(init=False, repr=False)
+
     # Geometry Cache
     _enable_F_cache: bool = True
     _F_matrix_cache: Optional[xp.ndarray] = field(init=False, repr=False)
@@ -418,6 +420,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         if T_changed:
             self._T_stack = set_at(self._T_stack, (idx, slice(None), slice(None)), camera.T)
+            self._T_c2w_stack = set_at(self._T_c2w_stack, (idx, slice(None), slice(None)), camera.T_c2w)
             # Invalidate geometry cache
             self._conv_point_cache = None
             self._depths_cache = None
@@ -467,6 +470,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # Accessing c.K/c.T triggers lazy updates in CameraModel, possibly bumping their versions
         self._K_stack = xp.stack([c.K for c in self._cameras], axis=0)
         self._T_stack = xp.stack([c.T for c in self._cameras], axis=0)
+        self._T_c2w_stack = xp.stack([c.T_c2w for c in self._cameras], axis=0)
+
         self._build_distortion_stack()
 
         # Re-capture versions after stack property access (which might trigger updates)
@@ -747,6 +752,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def T(self) -> xp.ndarray:
         """Returns stacked T matrices: shape (N, 4, 4)"""
         return self._T_stack
+
+    @synced_property
+    def T_c2w(self) -> xp.ndarray:
+        """Returns stacked c2w matrices (N, 4, 4)."""
+        return self._T_c2w_stack
 
     @synced_property
     def D(self) -> xp.ndarray:

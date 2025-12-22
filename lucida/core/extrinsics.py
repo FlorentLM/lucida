@@ -12,7 +12,8 @@ from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, 
 class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     """
     Extrinsic camera parameters.
-    Always stores the world-to-camera (w2c) transformation T internally.
+    Always stores the world-to-camera (w2c) transformation T internally as a reference.
+    Also caches the c2w version
 
     Attributes:
         T: 4x4 Homogeneous Transformation matrix (world-to-camera)
@@ -28,6 +29,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     """
 
     _T: xp.ndarray = field(init=False, repr=False)
+    _T_c2w: xp.ndarray = field(init=False, repr=False)
 
     # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz]
     covariance: Optional[xp.ndarray] = None
@@ -85,10 +87,11 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         # Handle convention
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
+            self._T_c2w = T_mat
             self._T = invert_transform(T_mat)
         else:
             self._T = T_mat
-
+            self._T_c2w = invert_transform(T_mat)
         self._touch()
 
     @synchronized
@@ -181,6 +184,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         if arr.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T = arr
+        self._T_c2w = invert_transform(arr)
 
     # ──────────────── Setters for all other properties ────────────────
 
@@ -217,6 +221,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         arr = xp.array(value, dtype=xp_float)
         if arr.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
+        self._T_c2w = arr
         self._T = invert_transform(arr)
 
     @mutates
@@ -392,7 +397,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     @synchronized
     def inverse(self) -> 'Extrinsics':
-        return Extrinsics(T=invert_transform(self._T), convention='w2c', metadata=self.metadata.copy())
+        return Extrinsics(T=self._T_c2w, convention='w2c', metadata=self.metadata.copy())
 
     @synchronized
     def to_coordinate_system(self, target: CoordinateSystem) -> 'Extrinsics':
