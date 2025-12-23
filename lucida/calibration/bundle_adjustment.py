@@ -1096,8 +1096,9 @@ def run_bundle_adjustment(
         radial_penalty: float = 2.0,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
-        tolerance: float = 1e-8,
+        tolerance: float = 1e-6,
         max_nfev: int = 500,
+        f_scale: float = 2.5,
         stage: Optional[Any] = None,
 ) -> Tuple[bool, Dict]:
     """
@@ -1219,18 +1220,20 @@ def run_bundle_adjustment(
             # Get world -> camera transform for the origin camera
             T_w2c_origin = invert_transform(cameras_poses[origin_cam_idx])
 
-            # Project a subset of points into this camera's frame
-            pts_sub = object_points[:min(100, len(object_points))]
-            pts_cam = transform_points(pts_sub, T_w2c_origin)
+            # with object poses, points have to be transformed to world
+            if object_poses is not None:
+                T_o2w_0 = object_poses[0]
+                pts_world = transform_points(object_points[:50], T_o2w_0)
+                pts_cam = transform_points(pts_world, T_w2c_origin)
+            else:
+                # Scaffolding mode: points are already in world
+                pts_cam = transform_points(object_points[:50], T_w2c_origin)
 
-            # Compute median Z
             median_z = float(np.median(pts_cam[:, 2]))
-
-            if median_z > 1e-6:
-                near_plane = median_z * 1e-3  # 0.1% of scene scale
+            if median_z > 0.1:  # Ensure looking at a board in front
+                near_plane = median_z * 0.05  # Barrier at 5% of distance
         except Exception:
-            # use default if anything fails
-            pass
+            near_plane = 1e-3
 
     fixed_params = {
         'K': jnp.array(K),
@@ -1299,7 +1302,7 @@ def run_bundle_adjustment(
                 x_scale=scales,
                 method='trf',
                 loss='cauchy',
-                f_scale=2.5,
+                f_scale=f_scale,
                 ftol=tolerance,
                 xtol=tolerance,
                 gtol=tolerance,
@@ -1332,6 +1335,19 @@ def run_bundle_adjustment(
         rms = np.inf
         mre = np.inf
 
+    # Per-view (per-pose) RMS
+    valid_per_view = valid_mask.sum(axis=(0, 2))
+    sum_sq_per_view = residual_norms_sq.sum(axis=(0, 2))
+    # TODO: this divide needs to be safe
+    rms_per_view = np.sqrt(sum_sq_per_view / (2.0 * np.maximum(valid_per_view, 1)))
+    rms_per_view = np.where(valid_per_view > 0, rms_per_view, np.inf)
+
+    # Per-camera RMS
+    valid_per_cam = valid_mask.sum(axis=(1, 2))
+    sum_sq_per_cam = residual_norms_sq.sum(axis=(1, 2))
+    rms_per_camera = np.sqrt(sum_sq_per_cam / (2.0 * np.maximum(valid_per_cam, 1)))
+    rms_per_camera = np.where(valid_per_cam > 0, rms_per_camera, np.inf)
+
     results = {
         'K_opt': np.asarray(K_opt),
         'D_opt': np.asarray(D_opt),
@@ -1340,7 +1356,11 @@ def run_bundle_adjustment(
         'object_points_opt': np.asarray(obj_points_opt),
         'rms': rms,
         'mre': mre,
-        'nb_obs': int(n_valid)
+        'nb_obs': int(n_valid),
+        'rms_per_view': rms_per_view,
+        'rms_per_camera': rms_per_camera,
+        'status': res.status,
+        'message': res.message
     }
 
     # Estimate posterior covariance
