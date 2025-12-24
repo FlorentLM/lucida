@@ -1,4 +1,6 @@
 import warnings
+from contextlib import ExitStack
+
 import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import lil_matrix, csr_matrix
@@ -752,27 +754,28 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
     # (points_weights already contains the visibility mask from inputs)
     all_residuals.append(depth_penalty.ravel())
 
-    # ──────────────────────────────────────────────────────────────────────────────
-    # DEBUG: Print RMS Errors
-    # ──────────────────────────────────────────────────────────────────────────────
-    # Mask and count
-    mask = w_reproj > 0
-    N = jnp.maximum(jnp.sum(mask), 1.0)
+    if not cfg.get('silent', False):
+        # ──────────────────────────────────────────────────────────────────────────────
+        # DEBUG: Print RMS Errors
+        # ──────────────────────────────────────────────────────────────────────────────
+        # Mask and count
+        mask = w_reproj > 0
+        N = jnp.maximum(jnp.sum(mask), 1.0)
 
-    # Squared Euclidean distance per point
-    # (zero out invalid points immediately so they don't affect sums)
-    sq_dist_per_point = jnp.sum(jnp.square(diff), axis=-1) * mask
+        # Squared Euclidean distance per point
+        # (zero out invalid points immediately so they don't affect sums)
+        sq_dist_per_point = jnp.sum(jnp.square(diff), axis=-1) * mask
 
-    # Component RMS: sqrt( Sum(dx^2 + dy^2) / 2N )
-    total_sse = jnp.sum(sq_dist_per_point)
-    comp_rms = jnp.sqrt(total_sse / (2.0 * N))
+        # Component RMS: sqrt( Sum(dx^2 + dy^2) / 2N )
+        total_sse = jnp.sum(sq_dist_per_point)
+        comp_rms = jnp.sqrt(total_sse / (2.0 * N))
 
-    # MRE: Sum( sqrt(dx^2 + dy^2) ) / N
-    # Note: sqrt(0) is 0, so invalid points add nothing to the sum
-    mre = jnp.sum(jnp.sqrt(sq_dist_per_point)) / N
+        # MRE: Sum( sqrt(dx^2 + dy^2) ) / N
+        # Note: sqrt(0) is 0, so invalid points add nothing to the sum
+        mre = jnp.sum(jnp.sqrt(sq_dist_per_point)) / N
 
-    jax.debug.print("Component RMS: {x:.3f} px, MRE: {y:.3f} px", x=comp_rms, y=mre)
-    # ──────────────────────────────────────────────────────────────────────────────
+        jax.debug.print("Component RMS: {x:.3f} px, MRE: {y:.3f} px", x=comp_rms, y=mre)
+        # ──────────────────────────────────────────────────────────────────────────────
 
     # Priors with covariance matrices
     if prior_info is not None:
@@ -1099,7 +1102,8 @@ def run_bundle_adjustment(
         tolerance: float = 1e-6,
         max_nfev: int = 500,
         f_scale: float = 2.5,
-        stage: Optional[Any] = None,
+        title: Optional[Any] = None,
+        silent: bool = False
 ) -> Tuple[bool, Dict]:
     """
     Run bundle adjustment with optional covariance-based priors.
@@ -1126,7 +1130,9 @@ def run_bundle_adjustment(
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
         tolerance: Convergence tolerance
         max_nfev: Maximum function evaluations
-        stage: Optional BA run number or label, for progress report only
+        f_scale: Value of soft margin between inlier and outlier residuals. Default is 2.5.
+        title: Optional BA name or label, for progress report only
+        silent: Whether to silence the progress report completely or not
 
     Returns:
         (success, results_dict) where results_dict contains:
@@ -1176,6 +1182,7 @@ def run_bundle_adjustment(
         fix_aspect_ratio=fix_aspect_ratio,
         shared_intrinsics=shared_intrinsics
     )
+    spec['config']['silent'] = silent # just to pass down the flag to the cost function
 
     x0 = _pack_params_numpy(
         spec=spec,
@@ -1285,30 +1292,39 @@ def run_bundle_adjustment(
         rms, mre = match.groups()
         return f"| Component RMS: {rms} px | MRE: {mre} px"
 
-    title = f'Stage: {stage}' if stage else 'Bundle Adjustment'
-    with alive_bar(title=title, length=20, force_tty=True, stats=False, monitor=False, spinner=None) as bar:
-        with CallbackOutputStream(bar,
-                pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
-                refresh_rate=10,    # update text every 10 evals
-                formatter=status_formatter
-            ):
+    ls_verbose = 0 if silent else 2
+    title_str = f'Stage: {title}' if title else 'Bundle Adjustment'
 
-            # Optimize
-            res = least_squares(
-                fun_wrapped, np.asarray(x0),
-                jac=jac_wrapped,
-                jac_sparsity=S,
-                bounds=(np.asarray(lb), np.asarray(ub)),
-                x_scale=scales,
-                method='trf',
-                loss='cauchy',
-                f_scale=f_scale,
-                ftol=tolerance,
-                xtol=tolerance,
-                gtol=tolerance,
-                max_nfev=max_nfev,
-                verbose=2
+    with ExitStack() as stack:
+        if not silent:
+            bar = stack.enter_context(
+                alive_bar(title=title_str, length=20, force_tty=True, stats=False, monitor=False, spinner=None)
             )
+            stack.enter_context(
+                CallbackOutputStream(
+                    bar,
+                    pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
+                    refresh_rate=5,  # update text every 5 evals
+                    formatter=status_formatter
+                )
+            )
+
+        # Optimize
+        res = least_squares(
+            fun_wrapped, np.asarray(x0),
+            jac=jac_wrapped,
+            jac_sparsity=S,
+            bounds=(np.asarray(lb), np.asarray(ub)),
+            x_scale=scales,
+            method='trf',
+            loss='cauchy',
+            f_scale=f_scale,
+            ftol=tolerance,
+            xtol=tolerance,
+            gtol=tolerance,
+            max_nfev=max_nfev,
+            verbose=ls_verbose
+        )
 
     # Unpack (NumPy)
     K_opt, D_opt, cam_rvecs_opt, cam_tvecs_opt, obj_points_opt, obj_rvecs_opt, obj_tvecs_opt = _unpack_params_jax(

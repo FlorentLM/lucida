@@ -555,7 +555,7 @@ class MultiviewCalibrationTool:
                         covariance_intrinsics=cov_intr,
                         covariance_extrinsics=cov_extr,
                         radial_penalty=config.radial_penalty,
-                        stage=s + 1
+                        title=s + 1
                     )
 
                     if not success:

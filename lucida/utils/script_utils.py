@@ -1,12 +1,13 @@
 import logging
 import numpy as np
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple, Union, Sequence, Dict
 
 from lucida import CameraRig, CameraModel, Extrinsics, Intrinsics
 from lucida.calibration import (MonocularCalibrationTool, MultiviewCalibrationTool,
                                 CharucoBoard, ChessBoard, CharucoDetector, ChessboardDetector)
-from lucida.utils import MultiVideoCapture, match_strings
+from lucida.utils import MultiVideoCapture, match_strings, probe_video
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,35 @@ def match_videos(
     return final_mapping
 
 
+def strip_common_parts(strings: Sequence[str]) -> List[str]:
+    """
+    Removes the longest common prefix and suffix from a list of strings.
+    Useful for turning '2024-01-01_Cam_A_calib.mp4' into 'Cam_A'.
+    """
+    if not strings:
+        return []
+    if len(strings) == 1:
+        return [strings[0]]
+
+    # Find common prefix
+    prefix = os.path.commonprefix(strings)
+
+    # Find common suffix by reversing strings and finding common prefix
+    reversed_stems = [s[::-1] for s in strings]
+    suffix = os.path.commonprefix(reversed_stems)[::-1]
+
+    cleaned = []
+    for s in strings:
+        # Slice out the common parts
+        start = len(prefix)
+        end = len(s) - len(suffix)
+        name = s[start:end]
+
+        # Fallback if stripping everything (e.g., identical names or no variation)
+        cleaned.append(name if name else s)
+    return cleaned
+
+
 def init_calib_session(
         path: Union[str, Path],
         default_intrinsics: Optional['Intrinsics'] = None,
@@ -113,6 +143,7 @@ def init_calib_session(
     # Resolve videos
     video_paths = resolve_video_paths(videos or parent_dir)
     video_stems = [v.stem for v in video_paths]
+    video_metadata = [probe_video(v) for v in video_paths]
 
     rig = None
     # Try loading Rig file
@@ -132,23 +163,29 @@ def init_calib_session(
         except Exception as e:
             logger.warning(f"[Init] Failed to build from individual TOMLs: {e}")
 
-    # Bootstrap from videos or names
+    # Generate from videos
     if rig is None:
-        if default_intrinsics is None:
-            raise ValueError(
-                "No rig file or individual TOMLs found. 'default_intrinsics' is required to bootstrap from videos.")
+        if names:
+            bootstrap_names = names
+        else:
+            bootstrap_names = strip_common_parts(video_stems)
 
-        # Priority: provided names > video stems
-        bootstrap_names = names if names else video_stems
         if not bootstrap_names:
             raise ValueError(f"Nothing found at {parent_dir} to build a rig from.")
 
-        cameras = [
-            CameraModel(default_intrinsics.copy(), Extrinsics(), name=str(n))
-            for n in bootstrap_names
-        ]
+        cameras = []
+        for i, name in enumerate(bootstrap_names):
+            if default_intrinsics is not None:
+                intrinsics = default_intrinsics.copy()
+            else:
+                image_size = video_metadata[i]['width'], video_metadata[i]['height']
+                intrinsics = Intrinsics(image_size=image_size, distortion_model='standard')
+
+            cam = CameraModel(intrinsics, Extrinsics(), name=str(name))
+            cameras.append(cam)
+
         rig = CameraRig(cameras=cameras)
-        logger.info(f"[Init] Bootstrapped rig with {len(cameras)} cameras using defaults")
+        logger.info(f"[Init] Generated rig with {len(cameras)} cameras using video files")
 
     # Match Rig to videos
     mapping = match_videos(rig, video_paths)
@@ -193,6 +230,7 @@ def run_intrinsics_pipeline(
                 if not success:
                     print("\n[Video end] Reached end of stream.")
                     break
+
                 if frame_idx % step != 0:
                     frame_idx += 1
                     continue

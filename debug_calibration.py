@@ -140,6 +140,6 @@ if __name__ == "__main__":
             vmax=5.0  # clip extreme outliers for better contrast
         )
 
-    # for cam in rig:
-    #     viz.plot_parameter_correlations(cam)
-    #     viz.plot_intrinsics(cam)
+    for cam in rig:
+        viz.plot_parameter_correlations(cam)
+        viz.plot_intrinsics(cam)
