@@ -96,7 +96,7 @@ def _opencv_PnP_wrapper(
 
     if mode.lower() == 'iterative':
         try:
-            success, r, t = cv2.solvePnPGeneric(points3d, points2d, K, D, flags=flags[mode.lower()])
+            success, r, t, _ = cv2.solvePnPGeneric(points3d, points2d, K, D, flags=flags[mode.lower()])
             if success and len(t) > 0:
                 t_chk = t[0]
                 if t_chk[2] > 0:

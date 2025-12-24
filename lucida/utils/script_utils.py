@@ -1,4 +1,6 @@
 import logging
+import re
+
 import numpy as np
 import os
 from pathlib import Path
@@ -83,33 +85,38 @@ def match_videos(
     return final_mapping
 
 
-def strip_common_parts(strings: Sequence[str]) -> List[str]:
+def strip_common_parts(strings: Sequence[str], strip_numbers: bool = False) -> List[str]:
     """
     Removes the longest common prefix and suffix from a list of strings.
-    Useful for turning '2024-01-01_Cam_A_calib.mp4' into 'Cam_A'.
+    If strip_numbers is True, it also attempts to remove leading 'number_'
+    or trailing '_number' patterns (provided the results remain unique).
     """
     if not strings:
         return []
     if len(strings) == 1:
         return [strings[0]]
 
-    # Find common prefix
+    # Identify and remove common prefix/suffix
     prefix = os.path.commonprefix(strings)
+    reversed_strings = [s[::-1] for s in strings]
+    suffix = os.path.commonprefix(reversed_strings)[::-1]
 
-    # Find common suffix by reversing strings and finding common prefix
-    reversed_stems = [s[::-1] for s in strings]
-    suffix = os.path.commonprefix(reversed_stems)[::-1]
-
-    cleaned = []
+    base_names = []
     for s in strings:
-        # Slice out the common parts
-        start = len(prefix)
-        end = len(s) - len(suffix)
-        name = s[start:end]
+        # Extract the unique middle part
+        name = s[len(prefix):len(s) - len(suffix)]
+        base_names.append(name if name else s)
 
-        # Fallback if stripping everything (e.g., identical names or no variation)
-        cleaned.append(name if name else s)
-    return cleaned
+    # Optionally strip leading/trailing number separators
+    if strip_numbers:
+        pattern = r'(^\d+_|_\d+$)'  # matches '123_' at the start or '_123' at the end
+        candidates = [re.sub(pattern, '', n) for n in base_names]
+
+        # Only do it if stripping doesn't create duplicate names
+        if len(set(candidates)) == len(strings):
+            return candidates
+
+    return base_names
 
 
 def init_calib_session(
@@ -168,7 +175,7 @@ def init_calib_session(
         if names:
             bootstrap_names = names
         else:
-            bootstrap_names = strip_common_parts(video_stems)
+            bootstrap_names = strip_common_parts(video_stems, strip_numbers=True)
 
         if not bootstrap_names:
             raise ValueError(f"Nothing found at {parent_dir} to build a rig from.")
