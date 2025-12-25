@@ -14,7 +14,6 @@ if TYPE_CHECKING:
 
 @dataclass
 class Detection:
-
     image_points: np.ndarray  # (N, 2) with NaN for undetected points
     valid: bool = True
 
@@ -123,14 +122,14 @@ def solve_pnp(
         points2d: ArrayLike,
         K: Optional[ArrayLike],
         D: Optional[ArrayLike],
-        refine_method: Optional[Literal['VVS', 'LM', 'none']] = None
+        refine_method: Optional[Literal['VVS', 'LM', 'none']] = None,
+        test_planar_ambiguity: bool = True
 ) -> Tuple[bool, Optional[xp.ndarray], Optional[dict]]:
     """
-    A robust wrapper for solvePnP that handles the ambiguity of planar targets.
-    It returns a single, physically plausible 4x4 pose matrix with the lowest reprojection error.
+    A robust wrapper for solvePnP. Handles the ambiguity of planar targets by testing
+    a 180-degree flipped rotation if test_planar_ambiguity is True.
 
-    IMPORTANT: Input points must be filtered (no NaNs) and corresponding.
-    Use `Detection.get_correspondences` to prepare data for this function.
+    Returns a single, physically plausible 4x4 pose matrix with the lowest reprojection error.
     """
 
     # OpenCV needs these as numpy arrays, no matter what's the math backend
@@ -140,7 +139,6 @@ def solve_pnp(
     D = np.asarray(D, dtype=np.float32) if D is not None else None
 
     # Shape validation
-    # Allow (N, 3) or (1, N, 3) for compatibility with stacked data
     if points3d.ndim == 3 and points3d.shape[0] == 1:
         n_points_3d = points3d.shape[1]
     elif points3d.ndim == 2:
@@ -183,9 +181,6 @@ def solve_pnp(
     if best_rvec is None:
         return False, None, None
 
-    # Disambiguation: determine if the 180 deg flipped might be better
-
-    # Pre-convert data to XP for geometry checks
     points3d_xp = xp.asarray(points3d)
     points2d_xp = xp.asarray(points2d)
     K_xp = xp.asarray(K)
@@ -194,24 +189,24 @@ def solve_pnp(
     rvec_xp = xp.asarray(best_rvec).squeeze()
     tvec_xp = xp.asarray(best_tvec).squeeze()
 
-    # Note: tvec does not change during the flip (rotation around object origin)
-    rvec_flip_xp = rotation_vector(flip_rotation_180(rotation_matrix(rvec_xp)))
+    # Get error for the initial solution
+    T_init = compose_transform_matrix(rvec_xp, tvec_xp)
+    reproj_init = project(points3d_xp, T_init, K_xp, D_xp)
+    best_error = reprojection_metrics(points2d_xp, reproj_init)
 
-    T = compose_transform_matrix(rvec_xp, tvec_xp)
-    T_flip = compose_transform_matrix(rvec_flip_xp, tvec_xp)
+    # Disambiguation: determine if the 180 deg flipped might be better
+    if test_planar_ambiguity:
+        # Note: tvec does not change during the flip (rotation around object origin)
+        rvec_flip_xp = rotation_vector(flip_rotation_180(rotation_matrix(rvec_xp)))
+        T_flip = compose_transform_matrix(rvec_flip_xp, tvec_xp)
 
-    reproj = project(points3d_xp, T, K_xp, D_xp)
-    reproj_flip = project(points3d_xp, T_flip, K_xp, D_xp)
+        reproj_flip = project(points3d_xp, T_flip, K_xp, D_xp)
+        metrics_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
 
-    metrics_dict = reprojection_metrics(points2d_xp, reproj)
-    metrics_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
-
-    if metrics_dict['rms_euclidean'] <= metrics_dict_flip['rms_euclidean']:
-        best_error = metrics_dict
-    else:
-        best_rvec = np.asarray(rvec_flip_xp)
-        best_tvec = np.asarray(tvec_xp)  # tvec is the same
-        best_error = metrics_dict_flip
+        if metrics_dict_flip['rms_euclidean'] < best_error['rms_euclidean']:
+            best_rvec = np.asarray(rvec_flip_xp)
+            best_tvec = np.asarray(tvec_xp)  # tvec is the same
+            best_error = metrics_dict_flip
 
     if refine_method and refine_method.lower() != 'none':
         try:
@@ -337,7 +332,8 @@ def calibrate_camera(
         # Check for invalid results
         invalid_vals = not (np.isfinite(K_new).all() and np.isfinite(D_new).all())
         negative_K_vals = (K_new < 0).any()
-        invalid_central_point = (K_new[:2, 2] >= np.array(image_size_wh)).any()  # TODO: This can be legit if roi is a crop
+        invalid_central_point = (
+                    K_new[:2, 2] >= np.array(image_size_wh)).any()  # TODO: This can be legit if roi is a crop
 
         if invalid_vals or negative_K_vals or invalid_central_point:
             return CalibrateCameraResult(
@@ -407,6 +403,7 @@ class CoverageMonitor:
     Tracks distribution of detected points.
     Uses an integer grid to track how many frames in the current buffer contribute to a specific region.
     """
+
     # TODO: Reimplement the old area (non-grid) based monitor, which would still be useful for well behaved lenses
 
     def __init__(self, image_size: Tuple[int, int], grid_cells: int = 20, gamma: float = 1.0):
