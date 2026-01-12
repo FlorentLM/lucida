@@ -533,7 +533,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._F_matrix_cache = fundamental_matrix(
             K_pair=(self._K_stack[:, None, :, :], self._K_stack[None, :, :, :]),
-            T_w2c_pair=(self.T[:, None, :], self.T[:, None, :])
+            T_w2c_pair=(self.T[:, None, :], self.T[None, :, :])
         )
 
     def _resolve_idx(self, key: Union[int, str]) -> int:
