@@ -8,6 +8,7 @@ import numpy as np
 from lucida.geometry.backend import xp
 from lucida.core.camera_rig import CameraRig
 from lucida.core.intrinsics import DistortionModel
+from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import covariance_from_std
@@ -683,7 +684,21 @@ class MultiviewCalibrationTool:
                     # If shared, cov_intr_stack is (1, dim, dim), use index 0
                     # If not shared, cov_intr_stack is (C, dim, dim), use index i
                     idx = 0 if cov_intr_stack.shape[0] == 1 else i
-                    cam.intrinsics.covariance = cov_intr_stack[idx]
+                    cov = cov_intr_stack[idx]
+
+                    # Handle eventual dimension mismatch (e.g. Optimised 'simple' (8) but Rig is set with 'standard' (9))
+                    target_dim = 4 + len(dist_coeffs_names(cam.intrinsics.distortion_model))
+
+                    if cov.shape[0] < target_dim:
+                        # Pad with high variance (low confidence) for the missing params
+                        new_cov = np.eye(target_dim) * 1000.0
+                        new_cov[:cov.shape[0], :cov.shape[1]] = cov
+                        cov = new_cov
+                    elif cov.shape[0] > target_dim:
+                        # Crop if optimisation was larger than current model (unlikely, but safe)
+                        cov = cov[:target_dim, :target_dim]
+
+                    cam.intrinsics.covariance = cov
                     _ = cam.intrinsics.std_err  # trigger std update
 
                 # Apply Extrinsics Covariance

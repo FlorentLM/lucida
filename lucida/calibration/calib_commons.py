@@ -369,6 +369,12 @@ def calibrate_camera(
             error_message = f"Calibration resulted in invalid distortion: {reason}. Values: {D_new.round(4)}"
             return CalibrateCameraResult(success=False, error_message=error_message)
 
+        # looks like some OpenCV versions return std vectors of a different size? idk
+        nb_intr_coeffs = 4 + len(D_new)  # 4 K coeffs + number of D coeffs
+        std_clean = np.zeros(nb_intr_coeffs, dtype=np.float64)
+        std_clean[:min(len(std_intr), nb_intr_coeffs)] = std_intr[:min(len(std_intr), nb_intr_coeffs)]
+        std_clean = xp.asarray(std_clean)
+
         # Error conversion:
         # OpenCV returns the Component RMS (divides by 2N), but we want the Euclidean RMS (divides by N)
         # So: RMS_euclidean = RMS_component * sqrt(2)
@@ -389,7 +395,7 @@ def calibrate_camera(
             poses=poses_stack,
             rms_euclidean=rms_euclidean,
             rms_per_view=rms_euclidean_per_view,
-            std_devs_intrinsics=std_intr
+            std_devs_intrinsics=std_clean
         )
 
     except cv2.error as e:

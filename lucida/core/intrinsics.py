@@ -25,7 +25,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         stats: Optional dictionary of pose intrinsics estimation stats
         metadata: Optional dictionary for extra info. Exemple: sensor name, sensor size, lens model,
                   calibration object used, calibration date, calibration method
-        stats: Optional dict containing calibration stats
+        stats: Optional stats dictionary
     """
 
     _K: xp.ndarray = field(init=False, repr=False)
@@ -38,7 +38,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     # Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]
     # (size depends on the distortion model)
-    covariance: Optional[xp.ndarray] = None
+    _covariance: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
 
     stats: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -64,7 +64,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         else:
             self.image_size = (1920, 1080)  # dunno if that's the best default but there has to be one
 
-        self.covariance = xp.asarray(covariance) if covariance is not None else None
+        self.covariance = covariance
 
         self.stats = stats if stats is not None else {}
         self.metadata = metadata if metadata is not None else {}
@@ -305,6 +305,27 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
                 # Invalidate the covariance: previous stats no longer apply to new parameter set
                 self.covariance = None
+
+    @property
+    @synchronized
+    def covariance(self) -> Optional[xp.ndarray]:
+        return self._covariance
+
+    @covariance.setter
+    @mutates
+    def covariance(self, value: Optional[ArrayLike]):
+        if value is None:
+            self._covariance = None
+            return
+
+        arr = xp.asarray(value, dtype=xp_float)
+
+        if hasattr(self, '_model') and hasattr(self, '_D'):
+            expected_dim = 4 + len(self._D)
+            if arr.shape != (expected_dim, expected_dim):
+                warnings.warn(f"Covariance shape {arr.shape} mismatch with intrinsics dim {expected_dim}")
+
+        self._covariance = arr
 
     # ──────────────── Setter implementations ────────────────
 
