@@ -1161,6 +1161,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             view_axis=0,  # Cameras are axis 0
         )
 
+        metrics['points3d'] = points3d
+
         if commit:
 
             # Extract per-view RMS/MRE if available
