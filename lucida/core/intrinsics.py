@@ -210,6 +210,30 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return xp.pad(arr, (0, req_len - arr.size), mode='constant')
         return xp.asarray(arr[:req_len])
 
+    def _conform_covariance(self, cov: xp.ndarray) -> xp.ndarray:
+        """
+        Crops or pads the covariance matrix to match current distortion model.
+        (e.g. from an optimisation that used a different model)
+        """
+        if cov is None:
+            return None
+
+        # 4 params for K (fx, fy, cx, cy) + N distortion coeffs
+        expected_dim = 4 + len(dist_coeffs_names(self._model))
+        current_dim = cov.shape[0]
+
+        if current_dim == expected_dim and cov.shape[1] == expected_dim:
+            return cov
+
+        if current_dim > expected_dim:
+            return cov[:expected_dim, :expected_dim]
+
+        # High uncertainty (large variance) for new parameters, identity keeps the matrix numerically stable/invertible
+        new_cov = xp.eye(expected_dim, dtype=cov.dtype) * 1000.0
+        new_cov[:current_dim, :current_dim] = cov
+
+        return new_cov
+
     # ────────────────  Validity and state ────────────────
 
     @property
@@ -303,8 +327,9 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
                 self._D = self._conform_dist_coeffs(self._model, self._D)
                 self._D_version += 1
 
-                # Invalidate the covariance: previous stats no longer apply to new parameter set
-                self.covariance = None
+                # Re-conform covariance to preserve overlap (fx, fy, cx, cy and common coeffs)
+                if self._covariance is not None:
+                    self._covariance = self._conform_covariance(self._covariance)
 
     @property
     @synchronized
@@ -320,10 +345,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
         arr = xp.asarray(value, dtype=xp_float)
 
-        if hasattr(self, '_model') and hasattr(self, '_D'):
-            expected_dim = 4 + len(self._D)
-            if arr.shape != (expected_dim, expected_dim):
-                warnings.warn(f"Covariance shape {arr.shape} mismatch with intrinsics dim {expected_dim}")
+        if hasattr(self, '_model'):
+            arr = self._conform_covariance(arr)
 
         self._covariance = arr
 
