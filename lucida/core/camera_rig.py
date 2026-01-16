@@ -12,7 +12,7 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
                              project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
-                             triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid,
+                             reprojection_metrics, intersect_rays, compute_bounds, align_rigid,
                              lookat_matrix, rotation_matrix, transform_points, triangulate_from_projections,
                              projection_matrix)
 
@@ -1379,7 +1379,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Transform directions to world frame
         R_w2c = T_subset[:, :3, :3]  # (C, 3, 3)
-        ray_dirs_world = xp.einsum('cij, ckj -> cki', R_w2c, ray_dirs_cam)
+        ray_dirs_world = xp.einsum('cji, ckj -> cki', R_w2c, ray_dirs_cam)
 
         # Camera centers in world coordinates
         origins = self.centers[idx]  # (C, 3)
