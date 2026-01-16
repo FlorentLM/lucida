@@ -13,7 +13,8 @@ from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_
 from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
                              project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
                              triangulate, reprojection_metrics, intersect_rays, compute_bounds, align_rigid,
-                             lookat_matrix, rotation_matrix, transform_points)
+                             lookat_matrix, rotation_matrix, transform_points, triangulate_from_projections,
+                             projection_matrix)
 
 
 @dataclass
@@ -39,7 +40,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _K_stack: xp.ndarray = field(init=False, repr=False)
     _T_stack: xp.ndarray = field(init=False, repr=False)
     _D_stack: xp.ndarray = field(init=False, repr=False)
-
+    _P_stack: xp.ndarray = field(init=False, repr=False)
     _T_c2w_stack: xp.ndarray = field(init=False, repr=False)
 
     # Geometry Cache
@@ -425,6 +426,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             self._conv_point_cache = None
             self._depths_cache = None
 
+        if K_changed or T_changed:
+            self._P_stack = set_at(self._P_stack, (idx, slice(None), slice(None)), camera.P)
+
         if D_changed:
             d_flat = camera.D.flatten()
             if d_flat.size > self._D_stack.shape[1]:
@@ -470,6 +474,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # Accessing c.K/c.T triggers lazy updates in CameraModel, possibly bumping their versions
         self._K_stack = xp.stack([c.K for c in self._cameras], axis=0)
         self._T_stack = xp.stack([c.T for c in self._cameras], axis=0)
+        self._P_stack = projection_matrix(self._K_stack, self._T_stack)
         self._T_c2w_stack = xp.stack([c.T_c2w for c in self._cameras], axis=0)
 
         self._build_distortion_stack()
@@ -500,6 +505,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._K_stack = xp.zeros((0, 3, 3), dtype=xp_float)
         self._T_stack = xp.zeros((0, 4, 4), dtype=xp_float)
         self._D_stack = xp.zeros((0, 1), dtype=xp_float)
+        self._P_stack = xp.zeros((0, 3, 4), dtype=xp_float)
         self._F_matrix_cache = xp.zeros((0, 0, 3, 3), dtype=xp_float)
         self._conv_point_cache = None
         self._depths_cache = None
@@ -690,6 +696,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
         self._T_stack = xp.concatenate([self._T_stack, camera.T[None, ...]], axis=0)
+        self._P_stack = xp.concatenate([self._P_stack, camera.P[None, ...]], axis=0)
         self._conv_point_cache = None
         self._depths_cache = None
 
@@ -733,6 +740,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._K_stack = _del(self._K_stack)
         self._T_stack = _del(self._T_stack)
+        self._P_stack = _del(self._P_stack)
         self._D_stack = _del(self._D_stack)
         self._conv_point_cache = None
         self._depths_cache = None
@@ -757,6 +765,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def T_c2w(self) -> xp.ndarray:
         """Returns stacked c2w matrices (N, 4, 4)."""
         return self._T_c2w_stack
+
+    @synced_property
+    def P(self) -> xp.ndarray:
+        """Returns stacked P matrices (N, 3, 4)"""
+        return self._P_stack
 
     @synced_property
     def D(self) -> xp.ndarray:
@@ -1236,6 +1249,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             self,
             points3d: ArrayLike,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            apply_distortion: bool = True
     ) -> xp.ndarray:
         """
         Projects world 3D points into all cameras.
@@ -1253,7 +1267,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         idx = self._resolve_subset_indices(cameras)
 
         points3d = xp.asarray(points3d)
-        model = self.distortion_model
+        model = self.distortion_model if apply_distortion else 'none'
 
         if points3d.ndim == 2:
             # (N, 3) -> (C, N, 2)
@@ -1280,6 +1294,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: ArrayLike,
             weights: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            undistorted: bool = False
     ) -> xp.ndarray:
         """
         Triangulates 3D points from 2D observations across all cameras.
@@ -1296,13 +1311,20 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         idx = self._resolve_subset_indices(cameras)
 
-        return triangulate(
-            points2d=xp.asarray(points2d),
-            T_w2c=self._T_stack[idx],
-            K=self._K_stack[idx],
-            D=self._D_stack[idx],
-            weights=weights,
-            distortion_model=self.distortion_model
+        if undistorted:
+            pts2d_input = xp.asarray(points2d)
+        else:
+            pts2d_input = undistort(
+                points2d=xp.asarray(points2d),
+                K=self._K_stack[idx],
+                D=self._D_stack[idx],
+                distortion_model=self.distortion_model
+            )
+
+        return triangulate_from_projections(
+            points2d=pts2d_input,
+            P=self._P_stack[idx],
+            weights=weights
         )
 
     @synchronized
@@ -1455,6 +1477,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: ArrayLike,
             depth: Union[float, ArrayLike],
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            remove_distortion: bool = True
     ) -> xp.ndarray:
         """
         Back-projects 2D points from all cameras into 3D world coordinates at given depths.
@@ -1463,6 +1486,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: 2D points per camera (C, N, 2)
             depth: Depth values: scalar, or (C, N), or (C,) per camera
             cameras: Optional, subset of cameras to use
+            remove_distortion: If False, assumes points2d are already undistorted (linear)
 
         Returns:
             points3d: 3D points in world coordinates (C, N, 3)
@@ -1471,12 +1495,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         idx = self._resolve_subset_indices(cameras)
 
+        D_eff = self._D_stack[idx] if remove_distortion else None
+
         return unproject(
             points2d=xp.asarray(points2d),
             depth=depth,
             K=self._K_stack[idx],
             T_c2w=invert_transform(self._T_stack[idx]),
-            D=self._D_stack[idx],
+            D=D_eff,
             distortion_model=self.distortion_model
         )
 

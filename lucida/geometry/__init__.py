@@ -49,6 +49,7 @@ from .projective import (
     project,
     unproject,
     pixels_to_rays,
+    project_to_normalized,
     project_to_cameras,
     project_to_cameras_multi,
     project_with_object_pose,

@@ -628,10 +628,11 @@ def triangulate(
         D: xp.ndarray,
         weights: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
+        undistorted: bool = False
 ):
     """
     High-level triangulation wrapper.
-    Undistorts points, computes projection matrices, and solves 3D positions.
+    Undistorts points (optional, default yes), computes projection matrices, and solves 3D positions.
 
     Args:
         points2d: Observed points (C, ..., 2)
@@ -639,12 +640,12 @@ def triangulate(
         K: Intrinsics (C, 3, 3)
         D: Distortion coeffs
         weights: Optional weights (C, ...)
-
+        undistorted: If True, assumes points2d are already in linear space and skips the undistortion step
     Returns:
         points3d: (..., 3)
     """
 
-    pts2d_ud = undistort(points2d, K, D, distortion_model=distortion_model)
+    pts2d_ud = points2d if undistorted else undistort(points2d, K, D, distortion_model=distortion_model)
 
     if weights is None:
         # undistortion might also introduce NaNs

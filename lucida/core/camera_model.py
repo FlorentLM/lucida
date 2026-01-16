@@ -8,7 +8,7 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
 from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
                              projection_matrix, triangulate_from_projections, fundamental_matrix,
-                             reprojection_metrics)
+                             reprojection_metrics, project_to_normalized)
 
 @dataclass
 class CameraModel(Versioned, IOMixin, CameraMixin):
@@ -173,6 +173,10 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     @synced_property
     def T(self) -> xp.ndarray:
         return self._extrinsics.T
+
+    @synced_property
+    def P(self) -> xp.ndarray:
+        return self._P
 
     # ──────────────── Setter delegations for intrinsics properties ────────────────
 
@@ -604,33 +608,44 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     # ──────────────── Full camera methods ────────────────
 
     @synchronized
-    def project(self, points3d: ArrayLike) -> xp.ndarray:
+    def project(self, points3d: ArrayLike, apply_distortion=True) -> xp.ndarray:
         """
         Projects world 3D points into this camera.
+        Args:
+            points3d: Points in 3D space to project to the image plan
+            apply_distortion: Whether to apply lens distortion or not. Defaults to True.
         """
         self._check_updates()
+
+        model = self.intrinsics.distortion_model if apply_distortion else 'none'
 
         return project(
             points3d=xp.asarray(points3d),
             T=self.T,
             K=self.K,
             D=self.D,
-            distortion_model=self.intrinsics.distortion_model
+            distortion_model=model
         )
 
     @synchronized
-    def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike]) -> xp.ndarray:
+    def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike], remove_distortion=True) -> xp.ndarray:
         """
         Back-projects image points to 3D world space at specific depth.
+        Args:
+            points2d: Points in image space to project to 3D space
+            depth: Depth at which the points should be back-peojected
+            remove_distortion: If False, assumes points2d are already undistorted (linear)
         """
         self._check_updates()
+
+        D_eff = self.D if remove_distortion else None
 
         return unproject(
             points2d=xp.asarray(points2d),
             depth=depth,
             K=self.K,
             T_c2w=self.T_c2w,
-            D=self.D,
+            D=D_eff,
             distortion_model=self.intrinsics.distortion_model
         )
 
