@@ -179,7 +179,7 @@ def distort(
     return coords * radial + tangential
 
 
-@partial(jit, static_argnames=['distortion_model', 'iters'])
+@partial(jit, static_argnames=['distortion_model', 'max_iters', 'tol'])
 def undistort(
         points2d: xp.ndarray,
         K: xp.ndarray,
@@ -187,11 +187,12 @@ def undistort(
         R: Optional[xp.ndarray] = None,
         P: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
-        iters: int = 10
+        max_iters: int = 20,
+        tol: float = 0.01
 ) -> xp.ndarray:
     """
     Invert distortion & reprojection using Newton-Raphson iteration.
-    (equivalent to cv2.undistortPoints).
+    (equivalent to cv2.undistortPoints)
 
     Args:
         points2d: Distorted 2D points (..., 2)
@@ -199,7 +200,8 @@ def undistort(
         D: Distortion coefficients (..., D)
         R: Optional, rectification matrix (3, 3)
         P: Optional, new camera matrix (3, 3)
-        iters: Max iterations for the solver
+        max_iters: Maximum number or iterations for the solver
+        tol: Convergence tolerance (in pixels)
 
     Returns:
         Undistorted points (..., 2)
@@ -210,19 +212,38 @@ def undistort(
     # Normalise to get target distorted points on the image plane: (uv - c) / f
     uv_distorted = normalize_pixel_coordinates(points2d, K)
 
+    # Convert tolerance from pixels to normalised coordinates
+    fx = K[..., 0, 0]
+    fy = K[..., 1, 1]
+    f_mean = (fx + fy) / 2.0
+    safe_f = xp.where(f_mean < _tiny, 1.0, f_mean)
+
+    if safe_f.ndim > 0:
+        tol_norm = tol / xp.max(safe_f)  # max() probably safest when multiple cameras
+    else:
+        tol_norm = tol / safe_f
+
     # Iterative solver
-    # We want to find uv such that distort(uv) == uv_distorted
-    # Guess: start with the distorted point (identity assumption)
+    init_val = (0, uv_distorted, xp.array(1e9, dtype=uv_distorted.dtype)) # starts with high error to force at least one step
 
-    def loop_body(i, uv_guess):
-        # Forward pass
-        uv_pred = distort(uv_guess, D, distortion_model)
-        # Error
+    def cond_fun(val):
+        i, _, max_err = val
+        # Continue until the everyone converges
+        # TODO: Maybe that's risky if there's one very bad point?
+        return (i < max_iters) & (max_err > tol_norm)
+
+    def body_fun(val):
+        i, uv_guess, _ = val
+        uv_pred = distort(uv_guess, D, distortion_model) # forward pass
+
         error = uv_distorted - uv_pred
-        # Update (Simple residual addition works because slope ~ 1)
-        return uv_guess + error
+        uv_new = uv_guess + error # update guess  # TODO: maybe add damping here?
 
-    uv_undistorted = lax.fori_loop(0, iters, loop_body, uv_distorted)
+        current_max_err = xp.max(xp.abs(error))  # calculate max error for convergence check (L-infinity norm)
+        return i + 1, uv_new, current_max_err
+
+    # Run loop
+    _, uv_undistorted, _ = lax.while_loop(cond_fun, body_fun, init_val)
 
     # Rectification (rotation)
     pts_h = homogenize(uv_undistorted)  # (..., 3)
@@ -234,7 +255,7 @@ def undistort(
         pts_rectified = pts_h
 
     # Project to new camera (P)
-    P_eff = K if P is not None else K   # default to original K if P is not provided
+    P_eff = K if P is not None else K  # default to original K if P is not provided
     P_eff = align_batch_dims(target_ndim, P_eff, data_dims=2)
 
     new_f = xp.stack([P_eff[..., 0, 0], P_eff[..., 1, 1]], axis=-1)
