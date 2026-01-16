@@ -1,6 +1,8 @@
 from functools import partial
 from typing import Optional, Dict, Union, Tuple
 from .backend import jit, xp, ArrayLike, xp_float, align_batch_dims, _tiny, _eps
+from .ops import intersect_aabb
+from .projective import pixels_to_rays, project_to_normalized
 
 
 def safe_nanmean(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
@@ -43,11 +45,12 @@ def segment_distance(
         segments: xp.ndarray,
 ) -> xp.ndarray:
     """
-    Computes the shortest Euclidean distance from point(s) P to line segment(s) AB.
+    Computes the shortest Euclidean distance from point(s) P to line segment(s) AB,
+    in 2D or 3D.
 
     Args:
-        points3d: Point(s) to query (..., 3)
-        segments: Start and end point(s) of the segment(s) (..., 2, 3)
+        points3d: Point(s) to query (..., 2 or 3)
+        segments: Start and end point(s) of the segment(s) (..., 2 or 3)
 
     Returns:
         Distance(s) (..., )
@@ -78,6 +81,77 @@ def segment_distance(
     closest = a + t[..., None] * ab
 
     return xp.linalg.norm(points3d - closest, axis=-1)
+
+
+@partial(jit, static_argnames=['depth_range'])
+def epipolar_distance(
+        points2d_src: xp.ndarray,
+        points2d_tgt: xp.ndarray,
+        T_src: xp.ndarray,
+        T_tgt: xp.ndarray,
+        K_src: xp.ndarray,
+        K_tgt: xp.ndarray,
+        aabb_min: Optional[xp.ndarray] = None,
+        aabb_max: Optional[xp.ndarray] = None,
+        depth_range: Tuple[float, float] = (0.1, 1000.0)
+) -> xp.ndarray:
+    """
+    Computes the point-to-epipolar segment distance between two sets of 2D observations.
+    The segment is defined either an AABB, or by a near/far depth range along the ray.
+
+    The projection to the target image uses a linear pinhole model (no distortion).
+
+    Args:
+        points2d_src: Source points (..., 2)
+        points2d_tgt: Target points (..., 2)
+        T_src: Source world-to-camera T matrix (..., 4, 4)
+        T_tgt: Target world-to-camera T matrix (..., 4, 4)
+        K_src: Source K matrix (..., 3, 3)
+        K_tgt: Target K matrix (..., 3, 3)
+        aabb_min: Optional AABB min (3,)
+        aabb_max: Optional AABB max (3,)
+        depth_range: Fallback depth range (near, far) if no AABB
+
+    Returns:
+        distances: Euclidean distances in pixels (..., )
+    """
+
+    # Raycast source
+    R_w2c = T_src[..., :3, :3]
+    t_w2c = T_src[..., :3, 3]
+
+    R_c2w = xp.swapaxes(R_w2c, -1, -2)
+    origin = -xp.einsum('...ij,...j->...i', R_c2w, t_w2c)
+
+    # Ray direction in world frame
+    dirs_cam = pixels_to_rays(points2d_src, K_src)
+    dirs_world = xp.einsum('...ij,...j->...i', R_c2w, dirs_cam)
+
+    # Define 3D segments (AABB or depth)
+    if aabb_min is not None and aabb_max is not None:
+        p_near, p_far, mask = intersect_aabb(origin, dirs_world, aabb_min, aabb_max)
+    else:
+        d_min = xp.asarray(depth_range[0], dtype=xp_float)
+        d_max = xp.asarray(depth_range[1], dtype=xp_float)
+        p_near = origin + dirs_world * d_min
+        p_far = origin + dirs_world * d_max
+        mask = xp.ones(origin.shape[:-1], dtype=bool)
+
+    segments_3d = xp.stack([p_near, p_far], axis=-2)
+
+    # Project to target (linear)
+    segments_norm = project_to_normalized(segments_3d, T_tgt)
+    f = xp.stack([K_tgt[..., 0, 0], K_tgt[..., 1, 1]], axis=-1)
+    c = K_tgt[..., :2, 2]
+    f_aligned = align_batch_dims(segments_norm.ndim - 1, f, data_dims=1)
+    c_aligned = align_batch_dims(segments_norm.ndim - 1, c, data_dims=1)
+
+    segments_2d = segments_norm * f_aligned + c_aligned
+
+    # Compute distance and mask
+    dists = segment_distance(points2d_tgt, segments_2d)
+
+    return xp.where(mask, dists, 1e6) # huge distance for non-intersecting rays
 
 
 @partial(jit, static_argnames=['per_point_errors', 'per_view_errors', 'return_residuals', 'view_axis'])
