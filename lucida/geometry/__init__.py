@@ -79,6 +79,7 @@ from .estimation import (
 from .metrics import (
     reprojection_metrics,
     quaternion_distance,
+    epipolar_distance,
     angular_distance,
     pairwise_angular_distance,
     segment_distance,
