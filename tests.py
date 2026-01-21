@@ -907,12 +907,17 @@ def test_rig_selective_cache_update():
 def test_rig_F_updates_on_K_change():
     """Test that F matrix updates when K changes."""
 
-    def make_cam(name, tx):
+    def make_cam(name, tx, ty=0):
         intr = Intrinsics.from_specs(image_size=(1920, 1080), focal=50.0, pixel_pitch=3.45)
-        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, 0, 100])
+        extr = Extrinsics(rvec=[0, 0, 0], tvec=[tx, ty, 100])
         return CameraModel(intr, extr, name=name)
 
-    rig = CameraRig([make_cam(f'cam_{i}', i * 50) for i in range(3)])
+    # Add Y offset to cam_1 to ensure F depends on all K components
+    rig = CameraRig([
+        make_cam('cam_0', tx=0, ty=0),
+        make_cam('cam_1', tx=50, ty=20),
+        make_cam('cam_2', tx=100, ty=0),
+    ])
 
     # Force initial sync
     F_before = xp.copy(rig.F)
