@@ -600,8 +600,8 @@ class MultiviewCalibrationTool:
 
                 # Compute comprehensive metrics with residuals and parallax
                 metrics = reprojection_metrics(
-                    points2d_observed=self._ba_points2d,
-                    points2d_reprojected=reproj_object,
+                    points_observed=self._ba_points2d,
+                    points_reprojected=reproj_object,
                     visibility_mask=self._ba_visibility,
                     per_view_errors=True,
                     per_point_errors=True,

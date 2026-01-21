@@ -748,7 +748,7 @@ def triangulate(
         D: xp.ndarray,
         weights: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
-        already_undistorted: bool = False
+        skip_undistortion: bool = False
 ) -> xp.ndarray:
     """
     High-level triangulation from multi-view observations.
@@ -761,12 +761,12 @@ def triangulate(
         D: Distortion coefficients (C, D)
         weights: Optional confidence weights (C, ...)
         distortion_model: Distortion model string
-        already_undistorted: If True, skip undistortion step (input is undistorted pixels)
+        skip_undistortion: If True, skip undistortion step (input is undistorted pixels)
 
     Returns:
         Triangulated 3D points (..., 3)
     """
-    if already_undistorted:
+    if skip_undistortion:
         # Input is undistorted pixels, convert to normalised
         points_norm = px_to_norm(points_dist, K[:, None, :, :])
     else:
