@@ -339,7 +339,6 @@ def run_extrinsics_pipeline(
 
     with MultiVideoCapture(videos) as reader:
         frame_idx = 0
-
         try:
             while True:
                 success, frames = reader.read()
@@ -369,7 +368,7 @@ def run_extrinsics_pipeline(
 
                 if tool.sample_count >= tool.min_samples:
                     if all(c >= min_coverage for c in tool.current_coverage):
-                        print("[Ready] Sufficient coverage and BA samples collected.")
+                        print("\r[INFO] Sufficient coverage and BA samples collected.")
                         break
 
                 frame_idx += 1

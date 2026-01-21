@@ -166,45 +166,30 @@ class MultiviewCalibrationTool:
         return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.samples_count}/{self.max_samples})>"
 
     def rebase_to_anchor(self, new_origin_cam: Union[str, int]):
-        """
-        Moves the world origin to a specific camera and transforms all
-        buffered samples/poses to be relative to this new anchor.
-        """
+        """Moves the world origin to a specific camera."""
 
-        new_origin_name = self.rig.get_name(new_origin_cam)
-        new_orig_idx = self.rig.get_index(new_origin_cam) if isinstance(new_origin_cam, str) else new_origin_cam
-
+        new_orig_idx = self.rig.get_index(new_origin_cam)
         if new_orig_idx == self._anchor_cam_idx:
             return
 
-        # Call rig set_origin and get the transform matrix used (old world -> new world)
+        # This transforms the cameras and the working_volume AABB in metadata
         T_old2new = self.rig.set_origin(new_origin_cam, return_transform=True)
 
         self._anchor_cam_idx = new_orig_idx
 
-        # Update current pose
         if self._current_object_pose is not None:
             self._current_object_pose = T_old2new @ self._current_object_pose
 
         # Update the history stack
-        new_stack = deque(maxlen=self._object_poses_stack.maxlen)
-        for pose in self._object_poses_stack:
-            new_stack.append(T_old2new @ pose)
-        self._object_poses_stack = new_stack
+        self._object_poses_stack = deque(
+            [T_old2new @ p for p in self._object_poses_stack],
+            maxlen=self._object_poses_stack.maxlen
+        )
 
-        # Update refined poses if they exist
         if self._refined_object_poses is not None:
             self._refined_object_poses = T_old2new @ self._refined_object_poses
 
-            # Recompute VoT with new world coordinates
-            if self._final_points2d is not None:
-                # Use previous threshold from metadata if available, else default
-                thresh = self.rig.metadata.get('volume_err_thresh', 1.5)
-                self._compute_working_volume(threshold=thresh)
-        else:
-            self._volume_of_trust = None
-
-        logger.info(f"[MultiviewTool] Origin updated to {new_origin_name}. Transformed {len(new_stack)} poses.")
+        logger.info(f"[MultiviewTool] Origin updated. Rig metadata volume was transformed.")
 
     def register_detection(
             self,
@@ -615,7 +600,7 @@ class MultiviewCalibrationTool:
                     K_stack=current_K,
                     D_stack=current_D,
                     T_c2w_stack=current_T_c2w,
-                    metrics=metrics,  # Pass the full metrics dict
+                    metrics=metrics,
                     cov_intr_stack=cov_intr_final,
                     cov_extr_stack=cov_extr_final,
                 )
@@ -625,6 +610,12 @@ class MultiviewCalibrationTool:
                 self._final_parallax = metrics.get('parallax_score')  # (P, N)
                 self._final_points3d = points3d  # (P, N, 3)
 
+                self.rig.set_working_volume(
+                    points3d=points3d,
+                    errors=metrics.get('mre_per_point'),
+                    error_threshold=self.rig.metadata.get('volume_err_thresh', 1.5)
+                )
+
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'
                 self.rig.set_origin()
                 self._anchor_cam_idx = None  # no more temporary anchor
@@ -632,12 +623,10 @@ class MultiviewCalibrationTool:
 
                 # Persist data used for this successful refinement
                 self._refined_object_poses = current_obj_poses
-                self._final_points2d = self._ba_points2d
-                self._final_points2d[~self._ba_visibility] = np.nan
+                self._final_points2d = np.array(self._ba_points2d).copy()
+                self._final_points2d[~np.asarray(self._ba_visibility)] = np.nan
 
                 self._is_refined = True
-
-                self._compute_working_volume()
 
                 self.clear_samples()
 
@@ -993,7 +982,7 @@ class MultiviewCalibrationTool:
                 shared_intrinsics=True,
                 radial_penalty=0.0,
 
-                sigma_f=10.0,  # Allow 10px deviation from datasheet
+                sigma_f=100.0,  # Allow 10px deviation from datasheet
                 sigma_c=0.2,  # Lock principal point to center
                 sigma_d=1.0,  # Unused (distortion 'none')
                 sigma_r=10.0,  # Loose extrinsics (finding the pose)
@@ -1053,20 +1042,6 @@ class MultiviewCalibrationTool:
             )
         ]
 
-    def _compute_working_volume(self, threshold: float = 1.5, iqr_factor: float = 1.5):
-        """
-        Calculates the working volume bounds based on final triangulated points and commits them to the CameraRig.
-        """
-
-        if not self._is_refined:
-            return
-
-        self.rig.set_working_volume(
-            points2d=self._final_points2d.reshape(self._nb_cameras, -1, 2),
-            error_threshold=threshold,
-            iqr_factor=iqr_factor
-        )
-
     def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
         """
         Reprojects the calibration board points onto a specific camera view
@@ -1076,7 +1051,6 @@ class MultiviewCalibrationTool:
             cam_id: The index or name of the camera to project into.
         """
 
-        # If we haven't found the object recently, we can't draw it
         if self._current_object_pose is None:
             return None
 

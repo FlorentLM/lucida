@@ -1,8 +1,8 @@
 from functools import partial
 from typing import Tuple, Optional, Dict
-from .backend import jit, xp, lax, USE_JAX, vmap, _tiny
+from .backend import jit, xp, lax, USE_JAX, vmap, _tiny, xp_float
 from .ops import homogenize
-from .metrics import quaternion_distance
+from .metrics import quaternion_distance, safe_nanmean
 
 
 @jit
@@ -476,76 +476,76 @@ def fit_plane(
 @partial(jit, static_argnames=['method'])
 def compute_bounds(
         points3d: xp.ndarray,
-        errors: xp.ndarray,
+        errors: Optional[xp.ndarray] = None,
         error_threshold: float = 1.0,
         method: str = 'iqr',  # 'iqr' or 'percentile'
         percentile: float = 1.0,
         iqr_factor: float = 1.5
-) -> Dict[str, Tuple[float, float]]:
+) -> Dict[str, xp.ndarray]:
     """
     Computes a bounding box in world coordinates from a cloud of 3D points.
-    Uses Interquartile Range method. Reliability is determined by the mean reprojection error.
+    Can optionally use the error per point. Reliability is determined by IQR or percentile method.
 
     Args:
-        points3d: Cloud of 3D points (P, N, 3)
-        errors: Error values (C, P, N)
+        points3d: Cloud of 3D points (..., 3)
+        errors: Error values. Can be (...,) matching points3d batch,
+                or have extra leading dimensions (views, ...,) to be averaged
         error_threshold: Max mean error
         method: Which method to use, IQR or percentile
         percentile: Percentile to clip outliers when computing bounds, defaults to 1.0 (only used when method = 'percentile')
         iqr_factor: Multiplier for IQR, defaults to 1.5 (only used when method = 'iqr')
 
     Returns:
-        Dict with 'x', 'y', 'z' bounds
+        Dict with 'x', 'y', 'z' keys, each containing a (2,) array [min, max]
     """
 
-    # Check for columns where all values are NaN (points never seen or invalid depth)
-    is_valid_obs = xp.isfinite(errors)
-    counts = xp.sum(is_valid_obs, axis=0)
-    sums = xp.nansum(errors, axis=0)
+    if errors is None:
+        errors = xp.zeros(points3d.shape[:-1], dtype=points3d.dtype)
 
-    # Avoid division by zero
-    safe_counts = xp.maximum(counts, 1.0)
+    points_batch_ndim = points3d.ndim - 1
+    error_ndim = errors.ndim
 
-    # Reliability masking
-    mean_error = xp.where(counts > 0, sums / safe_counts, xp.inf)  # (P, N) or (N,)
-    reliable_mask = mean_error < error_threshold
+    if error_ndim > points_batch_ndim:
+        reduction_idx = tuple(range(error_ndim - points_batch_ndim))
+        mean_error = safe_nanmean(errors, axis=reduction_idx)
+    else:
+        mean_error = errors
 
-    # Check if enough points (threshold of 4 for IQR)
-    count = xp.sum(reliable_mask.astype(xp.float32))
-    is_valid = count >= 4
+    # mask: error is low and point coordinates are finite
+    reliable_mask = (mean_error < error_threshold) & xp.all(xp.isfinite(points3d), axis=-1)
 
-    # Filter points
-    # Ensure proper broadcasting if points3d has temporal dim but mask does not
     pts_clean = xp.where(reliable_mask[..., None], points3d, xp.nan)
-    axes = tuple(range(pts_clean.ndim - 1))  # all axes except last, so either a cloud of N points or P, N points
 
-    # Compute bounds
+    reduction_axes = tuple(range(pts_clean.ndim - 1))
+
+    # Check validity
+    count_valid = xp.sum(reliable_mask.astype(xp_float))
+    is_valid = count_valid >= 4
+
     if method.lower() == 'percentile':
         q_low, q_high = percentile, 100.0 - percentile
-        bounds = xp.nanpercentile(pts_clean, xp.array([q_low, q_high]), axis=axes)
-        # Result is (2, 3) -> [min_x, min_y, min_z], [max_x, max_y, max_z]
+        bounds = xp.nanpercentile(pts_clean, xp.array([q_low, q_high]), axis=reduction_axes)
         mins, maxs = bounds[0], bounds[1]
 
     elif method.lower() == 'iqr':
-        # Compute 25/75 quartiles
-        qs = xp.nanpercentile(pts_clean, xp.array([25.0, 75.0]), axis=axes)
+        qs = xp.nanpercentile(pts_clean, xp.array([25.0, 75.0]), axis=reduction_axes)
         q25, q75 = qs[0], qs[1]
         iqr = q75 - q25
-
         mins = q25 - iqr_factor * iqr
         maxs = q75 + iqr_factor * iqr
 
     else:
-        # Fallback to simple min/max
-        mins = xp.nanmin(pts_clean, axis=axes)
-        maxs = xp.nanmax(pts_clean, axis=axes)
+        # Standard min/max
+        mins = xp.nanmin(pts_clean, axis=reduction_axes)
+        maxs = xp.nanmax(pts_clean, axis=reduction_axes)
 
-    # Gate output
-    def get_dim(idx):
-        return float(xp.where(is_valid, mins[idx], xp.nan)), float(xp.where(is_valid, maxs[idx], xp.nan))
+    def get_bounds(i):
+        b_min = xp.where(is_valid, mins[i], xp.nan)
+        b_max = xp.where(is_valid, maxs[i], xp.nan)
+        return xp.stack([b_min, b_max])
 
     return {
-        'x': get_dim(0),
-        'y': get_dim(1),
-        'z': get_dim(2)
+        'x': get_bounds(0),
+        'y': get_bounds(1),
+        'z': get_bounds(2)
     }

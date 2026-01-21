@@ -1527,6 +1527,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: Optional[ArrayLike] = None,
             points3d: Optional[ArrayLike] = None,
             weights: Optional[ArrayLike] = None,
+            errors: Optional[ArrayLike] = None,
             error_threshold: float = 1.5,
             method: str = 'iqr',
             percentile: float = 1.0,
@@ -1537,67 +1538,70 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Filters outliers based on reprojection error and statistical distribution.
 
         Args:
-            points2d: Optional 2D observations (C, N, 2).
-            points3d: Optional 3D points (N, 3). If not provided, points2d are triangulated.
-            weights: Optional weights for triangulation.
-            error_threshold: Max reprojection error (pixels) for a point to be included.
-            method: Statistical method ('iqr' or 'percentile') to clip spatial outliers.
-            percentile: Percentile to clip (used for 'percentile' method).
-            iqr_factor: Multiplier for IQR (used for 'iqr' method).
+            points2d: Optional 2D observations (C, N, 2)
+            points3d: Optional 3D points (N, 3). If not provided, points2d are triangulated
+            weights: Optional weights for triangulation
+            errors: Optional error values to use in statistical estimation (otherwise computed, provided points are passed)
+            error_threshold: Max reprojection error (pixels) for a point to be included
+            method: Statistical method ('iqr' or 'percentile') to clip spatial outliers
+            percentile: Percentile to clip (used for 'percentile' method)
+            iqr_factor: Multiplier for IQR (used for 'iqr' method)
         """
+
         self._ensure_synced()
-        cloud = None
 
-        if points2d is not None or points3d is not None:
-            p3d = xp.asarray(points3d) if points3d is not None else self.triangulate(points2d, weights=weights)
+        if points3d is not None:
+            p3d = xp.asarray(points3d)
+        elif points2d is not None:
+            p3d = self.triangulate(points2d, weights=weights)
+        else:
+            # Geometric fallback
+            p3d = self.convergence_point[None, :] if self.is_convergent else \
+                self.centers + (self.forwards * self.depths[:, None])
 
-            if error_threshold is not None and points2d is not None:
-                metrics = self.compute_metrics(points2d, p3d, per_point=True)
-                mask = (metrics['mre_per_point'] <= error_threshold) & xp.all(xp.isfinite(p3d), axis=-1)
-                cloud = p3d[mask]
-            else:
-                cloud = p3d[xp.all(xp.isfinite(p3d), axis=-1)]
+        if errors is not None:
+            errs = xp.asarray(errors)
 
-        # Geometric fallback if no points provided
-        if cloud is None or len(cloud) == 0:
-            if self.is_convergent:
-                cloud = self.convergence_point[None, :]
-            else:
-                cloud = self.centers + (self.T[:, :3, 2] * self.depths[:, None])
+        elif points2d is not None:
+            # Only compute metrics if we have points2d but no pre-computed errors
+            metrics = self.compute_metrics(points2d, p3d, per_point=True, commit=False)
+            errs = metrics['mre_per_point']
+        else:
+            errs = None
 
-        # Compute the final AABB
-        bounds = compute_bounds(
-            points3d=cloud,
-            errors=xp.zeros(cloud.shape[0]),
-            error_threshold=1.0,
+        bounds_dict = compute_bounds(
+            points3d=p3d,
+            errors=errs,
+            error_threshold=error_threshold,
             method=method,
             percentile=percentile,
             iqr_factor=iqr_factor
         )
 
-        self.metadata['working_volume'] = bounds
+        serialized_bounds = {
+            ax: (float(b[0]), float(b[1])) for ax, b in bounds_dict.items()
+        }
+        self.metadata['working_volume'] = serialized_bounds
         self.metadata['working_volume_threshold'] = error_threshold
         self._touch()
 
     @synchronized
-    def rig_bounds(self, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
+    def rig_bounds(self, padding: float = 0.0, method: str = 'minmax') -> Dict[str, Tuple[float, float]]:
         """
         Computes the bounding box encompassing all the cameras.
 
         Args:
             padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
-
+            method: 'iqr', 'percentile' or 'minmax'. Defaults to 'minmax'.
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
-        centers = self.centers
-        mins, maxs = xp.min(centers, axis=0), xp.max(centers, axis=0)
 
-        bounds = {'x': (float(mins[0]), float(maxs[0])),
-                  'y': (float(mins[1]), float(maxs[1])),
-                  'z': (float(mins[2]), float(maxs[2]))}
+        # Treats camera centers as a point cloud with 0 error
+        bounds = compute_bounds(self.centers, method=method)
 
-        return self._volume_padding(bounds, padding)
+        res = {ax: (float(bounds[ax][0]), float(bounds[ax][1])) for ax in 'xyz'}
+        return self._volume_padding(res, padding)
 
     @synchronized
     def subject_bounds(self, points3d: Optional[ArrayLike] = None, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
@@ -1612,33 +1616,27 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Args:
             points3d: Optional. Points to use in case the working volume is not set
             padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
-
         """
 
-        # Return calibrated volume if it exists
+        # Use cached volume if it exists
         if 'working_volume' in self.metadata:
             return self.metadata['working_volume']
 
-        # Use provided points if available
+        self._ensure_synced()
+
         if points3d is not None:
             p3d = xp.asarray(points3d)
-            valid = p3d[xp.all(xp.isfinite(p3d), axis=-1)]
-            if len(valid) > 0:
-                mins, maxs = xp.min(valid, axis=0), xp.max(valid, axis=0)
-                return {ax: (float(mins[i]), float(maxs[i])) for i, ax in enumerate('xyz')}
-
-        # Last resort geometric fallback
-        if self.is_convergent:
-            cloud = self.convergence_point[None, :]
         else:
-            cloud = self.centers + (self.T[:, :3, 2] * self.depths[:, None])
+            # Geometric fallback
+            if self.is_convergent:
+                p3d = self.convergence_point[None, :]
+            else:
+                p3d = self.centers + (self.forwards * self.depths[:, None])
 
-        mins, maxs = xp.min(cloud, axis=0), xp.max(cloud, axis=0)
-        bounds = {'x': (float(mins[0]), float(maxs[0])),
-                  'y': (float(mins[1]), float(maxs[1])),
-                  'z': (float(mins[2]), float(maxs[2]))}
+        bounds = compute_bounds(p3d, method='minmax')
+        res = {ax: (float(bounds[ax][0]), float(bounds[ax][1])) for ax in 'xyz'}
 
-        return self._volume_padding(bounds, padding)
+        return self._volume_padding(res, padding)
 
     @synchronized
     def scene_bounds(
@@ -1752,7 +1750,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Update spatial metadata if it exists
         if 'working_volume' in self.metadata:
-            self._transform_working_volume(M)
+            self._transform_working_volume(invert_transform(M))
 
         self._conv_point_cache = None
         self._depths_cache = None
