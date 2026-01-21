@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import (project, reprojection_metrics, compose_transform_matrix, rotation_matrix,
+from lucida.geometry import (project_full, reprojection_metrics, compose_transform_matrix, rotation_matrix,
                              rotation_vector, flip_rotation_180)
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 
@@ -191,7 +191,7 @@ def solve_pnp(
 
     # Get error for the initial solution
     T_init = compose_transform_matrix(rvec_xp, tvec_xp)
-    reproj_init = project(points3d_xp, T_init, K_xp, D_xp)
+    reproj_init = project_full(points3d_xp, T_init, K_xp, D_xp)
     best_error = reprojection_metrics(points2d_xp, reproj_init)
 
     # Disambiguation: determine if the 180 deg flipped might be better
@@ -200,7 +200,7 @@ def solve_pnp(
         rvec_flip_xp = rotation_vector(flip_rotation_180(rotation_matrix(rvec_xp)))
         T_flip = compose_transform_matrix(rvec_flip_xp, tvec_xp)
 
-        reproj_flip = project(points3d_xp, T_flip, K_xp, D_xp)
+        reproj_flip = project_full(points3d_xp, T_flip, K_xp, D_xp)
         metrics_dict_flip = reprojection_metrics(points2d_xp, reproj_flip)
 
         if metrics_dict_flip['rms_euclidean'] < best_error['rms_euclidean']:
@@ -239,7 +239,7 @@ def solve_pnp(
             K_xp = xp.asarray(K)
             D_xp = xp.asarray(D)
 
-        final_reproj = project(points3d_xp, T_final, K_xp, D_xp)
+        final_reproj = project_full(points3d_xp, T_final, K_xp, D_xp)
         metrics_dict_final = reprojection_metrics(points2d_xp, final_reproj)
     else:
         metrics_dict_final = best_error

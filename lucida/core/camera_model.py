@@ -6,9 +6,17 @@ from lucida.geometry.backend import xp, ArrayLike
 from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc, DistortionModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
-from lucida.geometry import (project, unproject, undistort, pixels_to_rays, transform_vectors,
-                             projection_matrix, triangulate_from_projections, fundamental_matrix,
-                             reprojection_metrics, project_to_normalized)
+from lucida.geometry import (
+    project_full,
+    unproject,
+    px_to_ray,
+    transform_vectors,
+    projection_matrix,
+    triangulate_linear,
+    fundamental_matrix,
+    reprojection_metrics,
+    undistort_to_norm,
+)
 
 @dataclass
 class CameraModel(Versioned, IOMixin, CameraMixin):
@@ -619,9 +627,9 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
         model = self.intrinsics.distortion_model if apply_distortion else 'none'
 
-        return project(
-            points3d=xp.asarray(points3d),
-            T=self.T,
+        return project_full(
+            points_world=xp.asarray(points3d),
+            T_w2c=self.T,
             K=self.K,
             D=self.D,
             distortion_model=model
@@ -641,7 +649,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         D_eff = self.D if remove_distortion else None
 
         return unproject(
-            points2d=xp.asarray(points2d),
+            points_px=xp.asarray(points2d),
             depth=depth,
             K=self.K,
             T_c2w=self.T_c2w,
@@ -666,8 +674,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         # origins in 'world' coordinates is just the camera centre
         ray_origins = self.extrinsics.center
 
-        # directions are normalised and in 'camera' coordinates (z-forward)
-        ray_dirs = pixels_to_rays(xp.atleast_2d(points2d), self.K)
+        ray_dirs = px_to_ray(xp.atleast_2d(points2d), self.K)
 
         ray_dirs_world = transform_vectors(ray_dirs, self.T_c2w)
 
@@ -700,28 +707,27 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._check_updates()
         other._check_updates()  # Ensure other camera is up to date
 
-        # Undistort using internal models
-        points2d_self_ud = undistort(
+        points2d_self_norm = undistort_to_norm(
             xp.asarray(points2d_self),
             self.K,
             self.D,
             distortion_model=self.intrinsics.distortion_model
         )
-        points2d_other_ud = undistort(
+        points2d_other_norm = undistort_to_norm(
             xp.asarray(points2d_other),
             other.K,
             other.D,
             distortion_model=other.intrinsics.distortion_model
         )
 
-        points2d_both = xp.stack([points2d_self_ud, points2d_other_ud], axis=0)
-        P_both = xp.stack([self.P, other.P], axis=0)
+        points2d_both = xp.stack([points2d_self_norm, points2d_other_norm], axis=0)
+        T_both = xp.stack([self.T, other.T], axis=0)
 
         weights_both = None
         if weights_self is not None and weights_other is not None:
             weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
 
-        return triangulate_from_projections(points2d_both, P_both, weights=weights_both)
+        return triangulate_linear(points2d_both, T_both, weights=weights_both)
 
     @synchronized
     def F_with(self, other: 'CameraModel') -> xp.ndarray:

@@ -13,11 +13,11 @@ from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import covariance_from_std
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment
 from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor, Detection
-from lucida.geometry import (project_to_cameras, project_object_to_cameras, triangulate,
-                             reprojection_metrics, quaternion_average, average_qtposes,
+from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
-                             invert_transform, quaternion_distance, transform_points)
+                             invert_transform, quaternion_distance, transform_points, project_to_views,
+                             project_object_to_views)
 
 logger = logging.getLogger(__name__)
 
@@ -575,8 +575,8 @@ class MultiviewCalibrationTool:
                 camera_centers = current_T_c2w[:, :3, 3]  # (C, 3)
 
                 # Project object points through optimised poses into optimised cameras
-                reproj_object = project_object_to_cameras(
-                    object_points3d=self._object_points,
+                reproj_object = project_object_to_views(
+                    object_points=self._object_points,
                     T_w2c=current_T_w2c,
                     T_o2w=current_obj_poses,
                     K=current_K,
@@ -590,7 +590,7 @@ class MultiviewCalibrationTool:
                 pts2d_flat = self._ba_points2d.reshape(C, P * N, 2)
 
                 points3d_flat = triangulate(
-                    points2d=pts2d_flat,
+                    points_dist=pts2d_flat,
                     T_w2c=current_T_w2c,
                     K=current_K,
                     D=current_D,
@@ -839,8 +839,8 @@ class MultiviewCalibrationTool:
 
         model = self.rig.distortion_model
 
-        reproj = project_to_cameras(
-            points3d=world_pts,
+        reproj = project_to_views(
+            points_world=world_pts,
             T_w2c=T_w2c_new,
             K=K_subset,
             D=D_subset,

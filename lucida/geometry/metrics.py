@@ -2,10 +2,12 @@ from functools import partial
 from typing import Optional, Dict, Union, Tuple
 from .backend import jit, xp, ArrayLike, xp_float, align_batch_dims, _tiny, _eps
 from .ops import intersect_aabb
-from .projective import pixels_to_rays, project_to_normalized
+from .projective import px_to_norm, px_to_ray, world_to_cam, cam_to_norm, norm_to_px
 
 
 def safe_nanmean(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    """Compute mean ignoring NaN values, returning NaN if all values are NaN."""
+
     arr = xp.asarray(arr)
 
     is_valid = xp.isfinite(arr)
@@ -17,7 +19,10 @@ def safe_nanmean(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = N
 
     return xp.where(counts > 0, result, xp.nan)
 
+
 def safe_nanmin(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    """Compute min ignoring NaN values, returning NaN if all values are NaN."""
+
     arr = xp.asarray(arr)
 
     is_valid = xp.isfinite(arr)
@@ -29,6 +34,8 @@ def safe_nanmin(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = No
 
 
 def safe_nanmax(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = None) -> xp.ndarray:
+    """Compute max ignoring NaN values, returning NaN if all values are NaN."""
+
     arr = xp.asarray(arr)
 
     is_valid = xp.isfinite(arr)
@@ -41,36 +48,32 @@ def safe_nanmax(arr: ArrayLike, axis: Optional[Union[int, Tuple[int, ...]]] = No
 
 @jit
 def segment_distance(
-        points3d: xp.ndarray,
+        points: xp.ndarray,
         segments: xp.ndarray,
 ) -> xp.ndarray:
     """
-    Computes the shortest Euclidean distance from point(s) P to line segment(s) AB,
-    in 2D or 3D.
+    Compute shortest Euclidean distance from point(s) to line segment(s).
+    Works in any coordinate space (2D or 3D).
 
     Args:
-        points3d: Point(s) to query (..., 2 or 3)
-        segments: Start and end point(s) of the segment(s) (..., 2 or 3)
+        points: Query points (..., 2 or 3)
+        segments: Segment endpoints (..., 2, 2 or 3) where segments[..., 0, :] is start
 
     Returns:
-        Distance(s) (..., )
+        Distances (...,)
     """
-
-    # Determine target batch rank
-    pts_batch_rank = points3d.ndim - 1  # points data_dims=1
+    pts_batch_rank = points.ndim - 1
     seg_batch_rank = segments.ndim - 2  # segments data_dims=2 (start/end + coords)
-
     target_rank = max(pts_batch_rank, seg_batch_rank)
 
-    # Align ranks (inserts singleton dims at the start of batch dims)
-    points3d = align_batch_dims(target_rank, points3d, data_dims=1)
+    points = align_batch_dims(target_rank, points, data_dims=1)
     segments = align_batch_dims(target_rank, segments, data_dims=2)
 
     a = segments[..., 0, :]
     b = segments[..., 1, :]
 
     ab = b - a
-    ap = points3d - a
+    ap = points - a
 
     dot_ap_ab = xp.sum(ap * ab, axis=-1)
     dot_ab_ab = xp.sum(ab * ab, axis=-1)
@@ -80,15 +83,15 @@ def segment_distance(
 
     closest = a + t[..., None] * ab
 
-    return xp.linalg.norm(points3d - closest, axis=-1)
+    return xp.linalg.norm(points - closest, axis=-1)
 
 
 @partial(jit, static_argnames=['depth_range'])
 def epipolar_distance(
-        points2d_src: xp.ndarray,
-        points2d_tgt: xp.ndarray,
-        T_src: xp.ndarray,
-        T_tgt: xp.ndarray,
+        points_px_src: xp.ndarray,
+        points_px_tgt: xp.ndarray,
+        T_w2c_src: xp.ndarray,
+        T_w2c_tgt: xp.ndarray,
         K_src: xp.ndarray,
         K_tgt: xp.ndarray,
         aabb_min: Optional[xp.ndarray] = None,
@@ -96,38 +99,39 @@ def epipolar_distance(
         depth_range: Tuple[float, float] = (0.1, 1000.0)
 ) -> xp.ndarray:
     """
-    Computes the point-to-epipolar segment distance between two sets of 2D observations.
-    The segment is defined either an AABB, or by a near/far depth range along the ray.
+    Compute point-to-epipolar-segment distance in pixel space.
 
-    The projection to the target image uses a linear pinhole model (no distortion).
+    Takes undistorted pixel coordinates (no distortion). The epipolar segment
+    is defined either by AABB intersection or a near/far depth range.
+
+    Note: This uses a linear pinhole model for the target projection.
 
     Args:
-        points2d_src: Source points (..., 2)
-        points2d_tgt: Target points (..., 2)
-        T_src: Source world-to-camera T matrix (..., 4, 4)
-        T_tgt: Target world-to-camera T matrix (..., 4, 4)
-        K_src: Source K matrix (..., 3, 3)
-        K_tgt: Target K matrix (..., 3, 3)
-        aabb_min: Optional AABB min (3,)
-        aabb_max: Optional AABB max (3,)
-        depth_range: Fallback depth range (near, far) if no AABB
+        points_px_src: Source points in undistorted pixels (..., 2)
+        points_px_tgt: Target points in undistorted pixels (..., 2)
+        T_w2c_src: Source world-to-camera transform (..., 4, 4)
+        T_w2c_tgt: Target world-to-camera transform (..., 4, 4)
+        K_src: Source intrinsics (..., 3, 3)
+        K_tgt: Target intrinsics (..., 3, 3)
+        aabb_min: Optional AABB minimum corner (3,)
+        aabb_max: Optional AABB maximum corner (3,)
+        depth_range: Fallback (near, far) depth if no AABB
 
     Returns:
-        distances: Euclidean distances in pixels (..., )
+        Distances in pixels (...,)
     """
-
-    # Raycast source
-    R_w2c = T_src[..., :3, :3]
-    t_w2c = T_src[..., :3, 3]
+    # Compute ray origin and direction in world frame
+    R_w2c = T_w2c_src[..., :3, :3]
+    t_w2c = T_w2c_src[..., :3, 3]
 
     R_c2w = xp.swapaxes(R_w2c, -1, -2)
     origin = -xp.einsum('...ij,...j->...i', R_c2w, t_w2c)
 
-    # Ray direction in world frame
-    dirs_cam = pixels_to_rays(points2d_src, K_src)
+    # Ray direction: px -> norm -> ray in camera, then rotate to world
+    dirs_cam = px_to_ray(points_px_src, K_src)
     dirs_world = xp.einsum('...ij,...j->...i', R_c2w, dirs_cam)
 
-    # Define 3D segments (AABB or depth)
+    # Compute 3D segment endpoints
     if aabb_min is not None and aabb_max is not None:
         p_near, p_far, mask = intersect_aabb(origin, dirs_world, aabb_min, aabb_max)
     else:
@@ -137,27 +141,30 @@ def epipolar_distance(
         p_far = origin + dirs_world * d_max
         mask = xp.ones(origin.shape[:-1], dtype=bool)
 
-    segments_3d = xp.stack([p_near, p_far], axis=-2)
+    segments_3d = xp.stack([p_near, p_far], axis=-2)  # (..., 2, 3)
 
-    # Project to target (linear)
-    segments_norm = project_to_normalized(segments_3d, T_tgt)
+    # Project segment to target image (linear, no distortion)
+    # world -> cam
+    points_cam = world_to_cam(segments_3d, T_w2c_tgt)
+    # cam -> norm
+    points_norm = cam_to_norm(points_cam)
+    # norm -> px
     f = xp.stack([K_tgt[..., 0, 0], K_tgt[..., 1, 1]], axis=-1)
     c = K_tgt[..., :2, 2]
-    f_aligned = align_batch_dims(segments_norm.ndim - 1, f, data_dims=1)
-    c_aligned = align_batch_dims(segments_norm.ndim - 1, c, data_dims=1)
+    f_aligned = align_batch_dims(points_norm.ndim - 1, f, data_dims=1)
+    c_aligned = align_batch_dims(points_norm.ndim - 1, c, data_dims=1)
+    segments_px = points_norm * f_aligned + c_aligned  # (..., 2, 2)
 
-    segments_2d = segments_norm * f_aligned + c_aligned
+    # Compute distance from target point to epipolar segment
+    dists = segment_distance(points_px_tgt, segments_px)
 
-    # Compute distance and mask
-    dists = segment_distance(points2d_tgt, segments_2d)
-
-    return xp.where(mask, dists, 1e6) # huge distance for non-intersecting rays
+    return xp.where(mask, dists, 1e6)   # huge distance for non-intersecting rays
 
 
 @partial(jit, static_argnames=['per_point_errors', 'per_view_errors', 'return_residuals', 'view_axis'])
 def reprojection_metrics(
-        points2d_observed: xp.ndarray,
-        points2d_reprojected: xp.ndarray,
+        points_observed: xp.ndarray,
+        points_reprojected: xp.ndarray,
         visibility_mask: Optional[xp.ndarray] = None,
         per_view_errors: bool = False,
         per_point_errors: bool = False,
@@ -167,56 +174,48 @@ def reprojection_metrics(
         camera_centers: Optional[xp.ndarray] = None
 ) -> Dict[str, Union[float, xp.ndarray]]:
     """
-    Calculates various reprojection error metrics.
+    Calculate reprojection error metrics.
 
-    Invalid points (masked out or NaN) result in NaNs in per-point/per-view outputs,
-    and are excluded from global RMS calculations.
+    Both inputs should be in the same coordinate space (typically pixels).
+    This function is agnostic to whether they're distorted or undistorted,
+    but they must be consistent.
 
     Args:
-        points2d_observed: Observed 2D image points (..., N, 2). Usually (C, N, 2)
-        points2d_reprojected: Reprojected 2D image points (..., N, 2)
-        visibility_mask: Optional explicit Boolean mask (..., N)
-        per_view_errors: If True, include 'rms_per_view' and 'mre_per_view' in output
-        per_point_errors: If True, include 'mre_per_point', 'observation_count', 'std_per_point'
-        return_residuals: If True, include 'residuals' (dx, dy) in output. Invalid residuals are NaN.
-        view_axis: The axis representing the different views/cameras (default 0).
-        points3d: Optional (..., N, 3). Required for parallax calculation.
-        camera_centers: Optional (..., C, 3). Required for parallax calculation.
+        points_observed: Observed 2D points (..., N, 2)
+        points_reprojected: Reprojected 2D points (..., N, 2)
+        visibility_mask: Optional boolean mask (..., N)
+        per_view_errors: Include 'rms_per_view' and 'mre_per_view'
+        per_point_errors: Include 'mre_per_point', 'observation_count', 'std_per_point'
+        return_residuals: Include 'residuals' (dx, dy)
+        view_axis: Axis representing different views (default 0)
+        points3d: Optional (..., N, 3) for parallax calculation
+        camera_centers: Optional (..., C, 3) for parallax calculation
 
     Returns:
-        Dictionary with 'rms', 'mre', and optional per-point/per-view errors.
+        Dictionary with 'rms', 'mre', and optional per-point/per-view metrics.
     """
-
-    # Infer validity from data
-    # Check if observation is finite and if projection is finite
-    # (projection can be NaN if point is behind camera)
-    is_valid_observation = xp.isfinite(points2d_observed[..., 0])
-    is_valid_projection = xp.isfinite(points2d_reprojected[..., 0])
+    # Determine validity
+    is_valid_observation = xp.isfinite(points_observed[..., 0])
+    is_valid_projection = xp.isfinite(points_reprojected[..., 0])
     is_valid = is_valid_observation & is_valid_projection
 
-    # Combine with explicit mask if provided
     if visibility_mask is not None:
         final_mask = visibility_mask.astype(bool) & is_valid
     else:
         final_mask = is_valid
 
-    # Calculate raw differences (residuals)
-    diff = points2d_observed - points2d_reprojected
+    # Calculate residuals
+    diff = points_observed - points_reprojected
+    sq_diff = xp.sum(xp.square(diff), axis=-1)
+    dist = xp.sqrt(sq_diff)
 
-    # Compute raw squared differences
-    # (if inputs are NaN, sq_diff is NaN, but they are filtered out using final_mask below)
-    sq_diff = xp.sum(xp.square(diff), axis=-1)  # (..., N)
-    dist = xp.sqrt(sq_diff)  # (..., N)
-
-    # Zero-out invalid/invisible points
     sq_diff_safe = xp.where(final_mask, sq_diff, 0.0)
     dist_safe = xp.where(final_mask, dist, 0.0)
 
-    # Global count
+    # Global metrics
     total_count = xp.sum(final_mask.astype(xp.float32))
     safe_total_count = xp.maximum(total_count, 1.0)
 
-    # Global metrics
     total_sse = xp.sum(sq_diff_safe)
 
     # Euclidean RMS (standard PnP metric)
@@ -225,7 +224,7 @@ def reprojection_metrics(
     # Component RMS (OpenCV calibrateCamera metric, divisor is 2*N)
     rms_component = xp.sqrt(total_sse / (2.0 * safe_total_count))
 
-    # Mean Reprojection Error (human readable)
+    # Mean Reprojection Error
     mre = xp.sum(dist_safe) / safe_total_count
 
     # Global Standard Deviation
@@ -245,27 +244,21 @@ def reprojection_metrics(
         results['residuals'] = xp.where(final_mask[..., None], diff, xp.nan)
 
     if per_point_errors:
-        # Assuming shape (C, N) where view_axis=0, sum over 0
         count_per_point = xp.sum(final_mask.astype(xp.float32), axis=view_axis)
-
-        # Mask for points that have no valid observations
         has_data = count_per_point > 0
         safe_point_counts = xp.maximum(count_per_point, 1.0)
 
         results['observation_count'] = count_per_point
 
-        # Mean Reprojection Error per point
         sum_dist_per_point = xp.sum(dist_safe, axis=view_axis)
         mre_per_point = sum_dist_per_point / safe_point_counts
-        # Set undefined points to NaN
+
+        # set undefined points to NaN
         results['mre_per_point'] = xp.where(has_data, mre_per_point, xp.nan)
 
-        # Standard Deviation per point
         sum_sq_dist_per_point = xp.sum(sq_diff_safe, axis=view_axis)
         mean_sq_dist = sum_sq_dist_per_point / safe_point_counts
-        variance_per_point = mean_sq_dist - (mre_per_point ** 2)
-        variance_per_point = xp.maximum(variance_per_point, 0.0)  # numerical safety
-
+        variance_per_point = xp.maximum(mean_sq_dist - (mre_per_point ** 2), 0.0)
         results['std_per_point'] = xp.where(has_data, xp.sqrt(variance_per_point), xp.nan)
 
         # Parallax
@@ -281,23 +274,21 @@ def reprojection_metrics(
         axes = tuple(range(sq_diff_safe.ndim))
         view_axes_tuple = (view_axis,) if isinstance(view_axis, int) else view_axis
 
-        # Sum over every axis that is not a view axis
+        # sum over every axis that is not a view axis
         if len(axes) <= 1:
             sum_axes = axes
         else:
-            # sum_axes will be (1, 2) if input is (C, P, N) and view_axis is 0
             sum_axes = tuple(ax for ax in axes if ax not in view_axes_tuple)
 
         count_per_view = xp.sum(final_mask.astype(xp.float32), axis=sum_axes)
         has_data_view = count_per_view > 0
         safe_view_counts = xp.maximum(count_per_view, 1.0)
 
-        # RMS per view (collapsing all non-view dimensions, e.g. time and points)
+        # collapsing all non-view dims (e.g. time and points)
         sse_per_view = xp.sum(sq_diff_safe, axis=sum_axes)
         rms_per_view = xp.sqrt(sse_per_view / safe_view_counts)
         results['rms_per_view'] = xp.where(has_data_view, rms_per_view, xp.nan)
 
-        # MRE per view
         sum_dist_per_view = xp.sum(dist_safe, axis=sum_axes)
         mre_per_view = sum_dist_per_view / safe_view_counts
         results['mre_per_view'] = xp.where(has_data_view, mre_per_view, xp.nan)
@@ -312,53 +303,41 @@ def parallax_score(
         visibility_mask: xp.ndarray
 ) -> xp.ndarray:
     """
-    Computes a score (0.0 to 1.0) representing the angular spread of cameras observing a point.
+    Compute parallax quality score (0.0 to 1.0) for triangulated points.
 
-    1.0: Excellent parallax
-    0.0: No parallax (cameras are effectively collinear/at the same spot relative to the point)
+    1.0 = excellent parallax (cameras spread around the point)
+    0.0 = no parallax (cameras collinear relative to point)
 
     Args:
-        points3d: The 3D points (..., N, 3)
-        camera_centers: Camera optical centres (C, 3) or (..., C, 3)
+        points3d: 3D points (..., N, 3)
+        camera_centers: Camera optical centers (C, 3) or (..., C, 3)
         visibility_mask: Which cameras see which point (C, ..., N)
 
     Returns:
-        Parallax score (..., N)
+        Parallax scores (..., N)
     """
-
-    # We want C to be the first dimension to broadcast against mask correctly
-    pts_expanded = points3d[None, ...]  # (1, ..., N, 3)
-
-    # points3d rank is (ndim - 1) (coordinates)
-    # for instance (N, 3) -> 1 dim gap, (P, N, 3) -> 2 dim gap
+    pts_expanded = points3d[None, ...]
     batch_rank_pts = points3d.ndim - 1
     centers_expanded = camera_centers
 
-    # We assume camera_centers ends with (... C, 3)
     for _ in range(batch_rank_pts):
         centers_expanded = centers_expanded[..., None, :]
 
-    # Calculate vectors (C, ..., N, 3)
+    # Direction vectors from point to cameras
     vecs = centers_expanded - pts_expanded
-
-    # Normalise to unit direction vectors
     dists = xp.linalg.norm(vecs, axis=-1, keepdims=True)
     dirs = vecs / (dists + _tiny)
 
-    # Mask out invisible cameras (set direction to 0)
-    # visibility_mask: (C, ..., N)
+    # Mask out invisible cameras
     valid_dirs = xp.where(visibility_mask.astype(bool)[..., None], dirs, 0.0)
-    counts = xp.sum(visibility_mask.astype(xp.float32), axis=0)  # sum over C (axis 0)
+    counts = xp.sum(visibility_mask.astype(xp.float32), axis=0)
 
-    # Magnitude of the *mean direction vector*
-    # valid_dirs (C, ..., N, 3)
-    # Sum over C (axis 0) aggregates cameras for each point
+    # Compute mean direction magnitude
     safe_counts = xp.maximum(counts, 1.0)
     mean_vector = xp.sum(valid_dirs, axis=0) / safe_counts[..., None]
-
     magnitude = xp.linalg.norm(mean_vector, axis=-1)
 
-    # invert so 1 is good, 0 is bad
+    # invert: scattered cameras = high score
     return 1.0 - magnitude
 
 
@@ -368,18 +347,19 @@ def quaternion_distance(
         q2: xp.ndarray
 ) -> xp.ndarray:
     """
-    Computes the geodesic angular distance (in radians) between two unit quaternions.
-    Defined as 2 * acos(|<q1, q2>|).
+    Compute geodesic angular distance between unit quaternions.
+
+    Distance = 2 * arccos(|<q1, q2>|)
 
     Args:
-        q1: First set of quaternions (..., 4)
-        q2: Second set of quaternions (..., 4)
+        q1: First quaternions (..., 4)
+        q2: Second quaternions (..., 4)
 
     Returns:
-        Angular distance in radians (..., )
+        Angular distances in radians (...,)
     """
     d = xp.abs(xp.sum(q1 * q2, axis=-1))
-    d = xp.clip(d, -1.0 + _eps, 1.0 - _eps)  # clip for gradient safety
+    d = xp.clip(d, -1.0 + _eps, 1.0 - _eps)
     return 2.0 * xp.arccos(d)
 
 
@@ -389,23 +369,18 @@ def angular_distance(
         R2: xp.ndarray
 ) -> xp.ndarray:
     """
-    Computes the element-wise geodesic angular distance between corresponding
-    rotation matrices in two arrays.
+    Compute geodesic angular distance between rotation matrices.
 
     Args:
-        R1: First set of rotation matrices (..., 3, 3)
-        R2: Second set of rotation matrices (..., 3, 3)
+        R1: First rotation matrices (..., 3, 3)
+        R2: Second rotation matrices (..., 3, 3)
 
     Returns:
-        Angles in radians (..., )
+        Angles in radians (...,)
     """
-
-    # trace(R1 @ R2.T) is the sum of element-wise multiplication
     trace = xp.sum(R1 * R2, axis=(-1, -2))
-
     cos_theta = (trace - 1.0) / 2.0
     cos_theta = xp.clip(cos_theta, -1.0 + _eps, 1.0 - _eps)
-
     return xp.arccos(cos_theta)
 
 
@@ -415,21 +390,16 @@ def pairwise_angular_distance(
         R_B: xp.ndarray
 ) -> xp.ndarray:
     """
-    Computes the angular distance between EVERY matrix in R_A and EVERY matrix in R_B.
-    Useful for comparing a trajectory against ground truth or finding nearest neighbors.
+    Compute angular distance between every pair of rotation matrices.
 
     Args:
         R_A: Set A of rotation matrices (N, 3, 3)
         R_B: Set B of rotation matrices (M, 3, 3)
 
     Returns:
-        Matrix of angles in radians (N, M)
+        Distance matrix (N, M) in radians
     """
-
-    # Einstein summation to compute trace(Ra @ Rb.T) for all pairs
     trace = xp.einsum('nij,mij->nm', R_A, R_B)
-
     cos_theta = (trace - 1.0) / 2.0
     cos_theta = xp.clip(cos_theta, -1.0 + _eps, 1.0 - _eps)
-
     return xp.arccos(cos_theta)

@@ -1,55 +1,195 @@
+"""
+Coordinate spaces:
+    - Distorted pixels (dist): Raw sensor output with lens distortion
+    - Undistorted pixels (px): Pixels without distortion, intrinsics applied
+    - Normalised (norm): Dimensionless (x/z, y/z), no intrinsics or distortion
+    - Camera 3D (cam): 3D points in camera frame
+    - World 3D (world): 3D points in world frame
+"""
+
 from functools import partial
 from typing import Tuple, Union, Optional
 from .backend import xp, jit, lax, _tiny, align_batch_dims
 from .ops import homogenize, dehomogenize, skew_symmetric
-from .transforms import projection_matrix, invert_intrinsics
+from .transforms import invert_intrinsics
 
 
 @jit
-def normalize_pixel_coordinates(
-        points2d: xp.ndarray,
+def px_to_norm(
+        points_px: xp.ndarray,
         K: xp.ndarray
 ) -> xp.ndarray:
     """
-    Normalises pixel coordinates to the image plane (Z=1).
-    Inverse of applying intrinsics: (uv - c) / f
-    """
+    Convert undistorted pixel coordinates to normalised camera coordinates.
+    Normalised coordinates lie on the z=1 plane: (x_norm, y_norm) = ((u - cx)/fx, (v - cy)/fy)
 
-    # Align params
-    target_ndim = points2d.ndim - 1
+    Args:
+        points_px: Undistorted pixel coordinates (..., 2)
+        K: Camera intrinsics matrix (..., 3, 3)
+
+    Returns:
+        Normalised coordinates (..., 2)
+    """
+    target_ndim = points_px.ndim - 1
     K = align_batch_dims(target_ndim, K, data_dims=2)
 
-    # Extract intrinsics
-    # f = [fx, fy], c = [cx, cy]
     f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
     c = K[..., :2, 2]
 
-    # Normalise
-    return (points2d - c) / (f + _tiny)
+    return (points_px - c) / (f + _tiny)
+
+
+@jit
+def norm_to_px(
+        points_norm: xp.ndarray,
+        K: xp.ndarray
+) -> xp.ndarray:
+    """
+    Convert normalised camera coordinates to undistorted pixel coordinates.
+
+    Args:
+        points_norm: Normalised coordinates (..., 2)
+        K: Camera intrinsics matrix (..., 3, 3)
+
+    Returns:
+        Undistorted pixel coordinates (..., 2)
+    """
+    target_ndim = points_norm.ndim - 1
+    K = align_batch_dims(target_ndim, K, data_dims=2)
+
+    f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
+    c = K[..., :2, 2]
+
+    return points_norm * f + c
+
+
+@jit
+def cam_to_norm(
+        points_cam: xp.ndarray
+) -> xp.ndarray:
+    """
+    Project 3D camera-frame points to normalised 2D coordinates via perspective division.
+    Points behind the camera (z <= 0) are set to NaN.
+
+    Args:
+        points_cam: 3D points in camera frame (..., 3)
+
+    Returns:
+        Normalised 2D coordinates (..., 2)
+    """
+    z = points_cam[..., 2]
+    is_valid = z > 1e-4
+
+    z_safe = xp.where(is_valid, z, 1.0)
+    xy_norm = points_cam[..., :2] / z_safe[..., None]
+
+    return xp.where(is_valid[..., None], xy_norm, xp.nan)
+
+
+@jit
+def world_to_cam(
+        points_world: xp.ndarray,
+        T_w2c: xp.ndarray
+) -> xp.ndarray:
+    """
+    Transform 3D points from world frame to camera frame.
+
+    Args:
+        points_world: 3D points in world coordinates (..., 3)
+        T_w2c: World-to-camera transform (..., 4, 4)
+
+    Returns:
+        3D points in camera frame (..., 3)
+    """
+    target_ndim = points_world.ndim - 1
+    T_w2c = align_batch_dims(target_ndim, T_w2c, data_dims=2)
+
+    R = T_w2c[..., :3, :3]
+    t = T_w2c[..., :3, 3]
+
+    return xp.einsum('...ij,...j->...i', R, points_world) + t
+
+
+@jit
+def world_to_norm(
+        points_world: xp.ndarray,
+        T_w2c: xp.ndarray
+) -> xp.ndarray:
+    """
+    Transform and project world points to normalised 2D coordinates.
+    Points behind the camera are NaN.
+
+    Args:
+        points_world: 3D points in world coordinates (..., 3)
+        T_w2c: World-to-camera transform (..., 4, 4)
+
+    Returns:
+        Normalized 2D coordinates (..., 2)
+    """
+    points_cam = world_to_cam(points_world, T_w2c)
+    return cam_to_norm(points_cam)
+
+
+@jit
+def px_to_ray(
+        points_px: xp.ndarray,
+        K: xp.ndarray
+) -> xp.ndarray:
+    """
+    Convert undistorted pixel coordinates to unit ray directions in camera frame.
+
+    Args:
+        points_px: Undistorted pixel coordinates (..., 2)
+        K: Camera intrinsics matrix (..., 3, 3)
+
+    Returns:
+        Unit direction vectors in camera frame (..., 3)
+    """
+    xy_norm = px_to_norm(points_px, K)
+    dirs_unscaled = homogenize(xy_norm)  # (x, y, 1)
+    norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
+    return dirs_unscaled / (norm + _tiny)
+
+
+@jit
+def norm_to_ray(
+        points_norm: xp.ndarray
+) -> xp.ndarray:
+    """
+    Convert normalised coordinates to unit ray directions in camera frame.
+
+    Args:
+        points_norm: Normalised coordinates (..., 2)
+
+    Returns:
+        Unit direction vectors in camera frame (..., 3)
+    """
+    dirs_unscaled = homogenize(points_norm)  # (x, y, 1)
+    norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
+    return dirs_unscaled / (norm + _tiny)
 
 
 @partial(jit, static_argnames=['distortion_model'])
-def distort(
-        points2d_normalised: xp.ndarray,
+def apply_distortion(
+        points_norm: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
 ) -> xp.ndarray:
     """
-    Computes radial and tangential distortion terms for normalised coordinates.
-    Follows OpenCV conventions.
+    Apply lens distortion to normalised coordinates.
+
+    This operates entirely in normalised space (no intrinsics involved).
 
     Args:
-        points2d_normalised: Normalised 2D points (x/z, y/z) shape (..., 2)
+        points_norm: Undistorted normalised coordinates (..., 2)
         D: Distortion coefficients (..., N)
         distortion_model: 'none', 'simple', 'standard', 'rational', 'thinprism', 'fisheye'
 
     Returns:
-        radial: Radial scaling factor (..., 1) or matching shape
-        tangential: Tangential (and prism) offset vector (..., 2)
+        Distorted normalised coordinates (..., 2)
     """
-
     if distortion_model == 'none':
-        return points2d_normalised
+        return points_norm
 
     req_len = {
         'simple': 4,        # k1, k2, p1, p2
@@ -63,17 +203,13 @@ def distort(
     if D.shape[-1] < req_len:
         D = xp.pad(D, [(0, 0)] * (D.ndim - 1) + [(0, req_len - D.shape[-1])])
 
-    D = align_batch_dims(points2d_normalised.ndim - 1, D, data_dims=1)
+    D = align_batch_dims(points_norm.ndim - 1, D, data_dims=1)
 
-    # Handle Fisheye (Kannala-Brandt) separately as it uses a completely different model (theta-based)
+    # Fisheye (Kannala-Brandt) uses theta-based model
     if distortion_model == 'fisheye':
+        k1, k2, k3, k4 = D[..., 0:1], D[..., 1:2], D[..., 2:3], D[..., 3:4]
 
-        k1 = D[..., 0:1]
-        k2 = D[..., 1:2]
-        k3 = D[..., 2:3]
-        k4 = D[..., 3:4]
-
-        r2 = xp.sum(xp.square(points2d_normalised), axis=-1, keepdims=True)
+        r2 = xp.sum(xp.square(points_norm), axis=-1, keepdims=True)
         r = xp.sqrt(r2)
         theta = xp.arctan(r)
         theta2 = theta * theta
@@ -84,93 +220,65 @@ def distort(
         scale = 1.0 + k1 * theta2 + k2 * theta4 + k3 * theta6 + k4 * theta8
         theta_dist = theta * scale
 
-        # Safe division for r -> 0
         safe_r = xp.where(r < _tiny, 1.0, r)
         factor = xp.where(r < _tiny, 1.0, theta_dist / safe_r)
 
-        return points2d_normalised * factor
+        return points_norm * factor
 
-    # Coordinate transformation (Tilted model)
-    # Tilted rotates the sensor plane coordinates *before* applying radial distortion
-    coords = points2d_normalised
+    # Tilted model: rotate coordinates before radial distortion
+    coords = points_norm
 
     if distortion_model == 'tilted':
-
-        tauX = D[..., 12:13]
-        tauY = D[..., 13:14]
-
+        tauX, tauY = D[..., 12:13], D[..., 13:14]
         cx, sx = xp.cos(tauX), xp.sin(tauX)
         cy, sy = xp.cos(tauY), xp.sin(tauY)
 
-        x = coords[..., 0:1]
-        y = coords[..., 1:2]
-
-        # Rotate around X
+        x, y = coords[..., 0:1], coords[..., 1:2]
         y1 = y * cx - sx
         z1 = y * sx + cx
-        # Rotate around Y
         x2 = x * cy + z1 * sy
         y2 = y1
         z2 = -x * sy + z1 * cy
 
-        # Re-normalise
         safe_z2 = xp.where(xp.abs(z2) < _tiny, 1.0, z2)
         coords = xp.concatenate([x2 / safe_z2, y2 / safe_z2], axis=-1)
 
     # Standard coefficients
-    k1 = D[..., 0:1]
-    k2 = D[..., 1:2]
-    p1 = D[..., 2:3]
-    p2 = D[..., 3:4]
+    k1, k2 = D[..., 0:1], D[..., 1:2]
+    p1, p2 = D[..., 2:3], D[..., 3:4]
 
-    # Precompute radii (using potentially tilted coordinates)
-    r2 = xp.sum(xp.square(points2d_normalised), axis=-1, keepdims=True)
+    # Radii (using potentially tilted coordinates for tangential)
+    r2 = xp.sum(xp.square(points_norm), axis=-1, keepdims=True)
     r4 = r2 * r2
     r6 = r4 * r2
 
     # Radial component
     if distortion_model == 'simple':
         radial = 1.0 + k1 * r2 + k2 * r4
-
     elif distortion_model in ('rational', 'thinprism', 'tilted'):
         k3 = D[..., 4:5]
-        k4 = D[..., 5:6]
-        k5 = D[..., 6:7]
-        k6 = D[..., 7:8]
-
+        k4, k5, k6 = D[..., 5:6], D[..., 6:7], D[..., 7:8]
         num = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
         den = 1.0 + k4 * r2 + k5 * r4 + k6 * r6
-
         safe_den = xp.where(xp.abs(den) < _tiny, 1.0, den)
         radial = num / safe_den
-
-    else: # standard
+    else:  # standard
         k3 = D[..., 4:5]
         radial = 1.0 + k1 * r2 + k2 * r4 + k3 * r6
 
     # Tangential
-    x = coords[..., 0:1]
-    y = coords[..., 1:2]
-
+    x, y = coords[..., 0:1], coords[..., 1:2]
     xy = x * y
-    x2 = x * x
-    y2 = y * y
+    x2, y2 = x * x, y * y
 
     dx = 2.0 * p1 * xy + p2 * (r2 + 2.0 * x2)
     dy = 2.0 * p2 * xy + p1 * (r2 + 2.0 * y2)
-
     tangential = xp.concatenate([dx, dy], axis=-1)
 
-    # Thin prism component
+    # Thin prism
     if distortion_model == 'thinprism':
-        s1 = D[..., 8:9]
-        s2 = D[..., 9:10]
-        s3 = D[..., 10:11]
-        s4 = D[..., 11:12]
-
-        # OpenCV thin prism:
-        # x_dist += s1*r^2 + s2*r^4
-        # y_dist += s3*r^2 + s4*r^4
+        s1, s2 = D[..., 8:9], D[..., 9:10]
+        s3, s4 = D[..., 10:11], D[..., 11:12]
         prism_x = s1 * r2 + s2 * r4
         prism_y = s3 * r2 + s4 * r4
 
@@ -180,314 +288,160 @@ def distort(
 
 
 @partial(jit, static_argnames=['distortion_model', 'max_iters', 'tol'])
-def undistort(
-        points2d: xp.ndarray,
-        K: xp.ndarray,
+def remove_distortion(
+        points_norm_dist: xp.ndarray,
         D: xp.ndarray,
-        R: Optional[xp.ndarray] = None,
-        P: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
         max_iters: int = 20,
-        tol: float = 0.01
+        tol: float = 1e-6
 ) -> xp.ndarray:
     """
-    Invert distortion & reprojection using Newton-Raphson iteration.
-    (equivalent to cv2.undistortPoints)
+    Remove lens distortion from normalised coordinates (using Newton-Raphson iteration).
+
+    This operates entirely in normalised space.
 
     Args:
-        points2d: Distorted 2D points (..., 2)
-        K: Intrinsics (3, 3)
-        D: Distortion coefficients (..., D)
-        R: Optional, rectification matrix (3, 3)
-        P: Optional, new camera matrix (3, 3)
-        max_iters: Maximum number or iterations for the solver
-        tol: Convergence tolerance (in pixels)
+        points_norm_dist: Distorted normalised coordinates (..., 2)
+        D: Distortion coefficients (..., N)
+        distortion_model: Distortion model string
+        max_iters: Maximum iterations for the solver
+        tol: Convergence tolerance in normalised units
 
     Returns:
-        Undistorted points (..., 2)
+        Undistorted normalized coordinates (..., 2)
     """
 
-    target_ndim = points2d.ndim - 1
+    if distortion_model == 'none':
+        return points_norm_dist
 
-    # Normalise to get target distorted points on the image plane: (uv - c) / f
-    uv_distorted = normalize_pixel_coordinates(points2d, K)
-
-    # Convert tolerance from pixels to normalised coordinates
-    fx = K[..., 0, 0]
-    fy = K[..., 1, 1]
-    f_mean = (fx + fy) / 2.0
-    safe_f = xp.where(f_mean < _tiny, 1.0, f_mean)
-
-    if safe_f.ndim > 0:
-        tol_norm = tol / xp.max(safe_f)  # max() probably safest when multiple cameras
-    else:
-        tol_norm = tol / safe_f
-
-    # Iterative solver
-    init_val = (0, uv_distorted, xp.array(1e9, dtype=uv_distorted.dtype)) # starts with high error to force at least one step
+    init_val = (0, points_norm_dist, xp.array(1e9, dtype=points_norm_dist.dtype))
 
     def cond_fun(val):
         i, _, max_err = val
-        # Continue until the everyone converges
-        # TODO: Maybe that's risky if there's one very bad point?
-        return (i < max_iters) & (max_err > tol_norm)
+        return (i < max_iters) & (max_err > tol)
 
     def body_fun(val):
-        i, uv_guess, _ = val
-        uv_pred = distort(uv_guess, D, distortion_model) # forward pass
+        i, guess, _ = val
+        pred = apply_distortion(guess, D, distortion_model)
+        error = points_norm_dist - pred
+        new_guess = guess + error
+        max_err = xp.max(xp.abs(error))
+        return i + 1, new_guess, max_err
 
-        error = uv_distorted - uv_pred
-        uv_new = uv_guess + error # update guess  # TODO: maybe add damping here?
-
-        current_max_err = xp.max(xp.abs(error))  # calculate max error for convergence check (L-infinity norm)
-        return i + 1, uv_new, current_max_err
-
-    # Run loop
-    _, uv_undistorted, _ = lax.while_loop(cond_fun, body_fun, init_val)
-
-    # Rectification (rotation)
-    pts_h = homogenize(uv_undistorted)  # (..., 3)
-
-    if R is not None:
-        R = align_batch_dims(target_ndim, R, data_dims=2)
-        pts_rectified = xp.einsum('...ij,...j->...i', R, pts_h)
-    else:
-        pts_rectified = pts_h
-
-    # Project to new camera (P)
-    P_eff = K if P is not None else K  # default to original K if P is not provided
-    P_eff = align_batch_dims(target_ndim, P_eff, data_dims=2)
-
-    new_f = xp.stack([P_eff[..., 0, 0], P_eff[..., 1, 1]], axis=-1)
-    new_c = P_eff[..., :2, 2]
-
-    # Extract Z coordinate
-    z_rect = pts_rectified[..., 2:3]
-
-    # Check for points behind the camera or at z=0 (singularities)
-    is_valid_z = z_rect > 1e-6
-
-    # Avoid division by zero for invalid points (they are masked later anyways)
-    safe_z = xp.where(is_valid_z, z_rect, 1.0)
-
-    # Project back to normalised plane
-    uv_rect = pts_rectified[..., :2] / safe_z
-
-    # Apply new intrinsics
-    result = uv_rect * new_f + new_c
-
-    # Mask invalid points (behind camera)
-    result = xp.where(is_valid_z, result, xp.nan)
-
+    _, result, _ = lax.while_loop(cond_fun, body_fun, init_val)
     return result
 
 
-@jit
-def project_to_normalized(
-        points3d: xp.ndarray,
-        T: xp.ndarray
+@partial(jit, static_argnames=['distortion_model'])
+def undistort_points(
+        points_dist: xp.ndarray,
+        K: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str = 'standard',
+        K_new: Optional[xp.ndarray] = None
 ) -> xp.ndarray:
     """
-    Transforms 3D points to camera frame and projects them to the normalised plane.
-    Points behind the camera (z <= 0) are set to NaN.
+    Convert distorted pixel coordinates to undistorted pixel coordinates.
+
+    Args:
+        points_dist: Distorted pixel coordinates (..., 2)
+        K: Original camera intrinsics (..., 3, 3)
+        D: Distortion coefficients (..., N)
+        distortion_model: Distortion model string
+        K_new: Optional new intrinsics for output. If None, uses K.
+
+    Returns:
+        Undistorted pixel coordinates (..., 2)
     """
-    target_batch_dim = points3d.ndim - 1
-    T = align_batch_dims(target_batch_dim, T, data_dims=2)
+    # dist_px -> norm (remove K from distorted)
+    norm_dist = px_to_norm(points_dist, K)
 
-    # R @ P + t
-    R = T[..., :3, :3]
-    t = T[..., :3, 3]
-    Xc = xp.einsum('...ij,...j->...i', R, points3d) + t
+    # norm_dist -> norm_undist (iterative)
+    norm_undist = remove_distortion(norm_dist, D, distortion_model)
 
-    z = Xc[..., 2]
-
-    # Check validity (z > epsilon)
-    is_valid_z = z > 1e-4
-
-    # Avoid division by zero/negative
-    z_safe = xp.where(is_valid_z, z, 1.0)
-
-    x_norm = Xc[..., :2] / z_safe[..., None]
-
-    # Mask invalid points with NaN
-    return xp.where(is_valid_z[..., None], x_norm, xp.nan)
+    # norm -> px (apply K or K_new)
+    K_out = K if K_new is None else K_new
+    return norm_to_px(norm_undist, K_out)
 
 
 @partial(jit, static_argnames=['distortion_model'])
-def project(
-        points3d: xp.ndarray,
-        T: xp.ndarray,
+def undistort_to_norm(
+        points_dist: xp.ndarray,
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
 ) -> xp.ndarray:
     """
-    Projects points from a source coordinate system into the image plane of a camera.
+    Convert distorted pixel coordinates to undistorted normalised coordinates.
 
     Args:
-        points3d: Points in the source coordinate system (..., 3)
-        T: Transform matrix (source-to-camera) (..., 4, 4)
-        K: Camera intrinsics matrix (..., 3, 3)
-        D: Camera distortion coefficients (..., D)
+        points_dist: Distorted pixel coordinates (..., 2)
+        K: Camera intrinsics (..., 3, 3)
+        D: Distortion coefficients (..., N)
         distortion_model: Distortion model string
 
     Returns:
-        points2d: Projected 2D points (..., 2). Invalid points are NaN.
+        Undistorted normalised coordinates (..., 2)
     """
-
-    # Transform and project to normalised plane
-    # (invalid points are already NaN here)
-    x_norm = project_to_normalized(points3d, T)
-
-    # Apply Distortion
-    points_distorted = distort(x_norm, D, distortion_model)
-
-    # Apply intrinsics (denormalise)
-    target_batch_dim = points3d.ndim - 1
-    K = align_batch_dims(target_batch_dim, K, data_dims=2)
-
-    f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
-    c = K[..., :2, 2]
-
-    image_points = points_distorted * f + c
-
-    return image_points
-
-
-def project_to_cameras(
-        points3d: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
-        distortion_model: str = 'standard'
-) -> xp.ndarray:
-    """
-    Project points (N, 3) to C different cameras.
-
-    Args:
-        points3d: Points in world coordinates (N, 3)
-        T_w2c: World-to-camera transforms (C, 4, 4)
-        K: Camera matrices (C, 3, 3)
-        D: Distortion coefficients (C, D)
-
-    Returns:
-        points2d: (C, N, 2)
-    """
-    obj_exp = points3d[None, ...]  # (1, N, 3)
-    T_exp = T_w2c[:, None, :, :]  # (C, 1, 4, 4)
-    return project(obj_exp, T_exp, K, D, distortion_model)
-
-
-def project_to_cameras_multi(
-        points3d: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
-        distortion_model: str = 'standard'
-) -> xp.ndarray:
-    """
-    Projects P temporal snapshots of a point cloud into C camera views.
-
-    Args:
-        points3d: Points in world coordinates (P, N, 3) or (N, 3)
-        T_w2c: World-to-camera transforms (C, 4, 4)
-        K: Camera matrices (C, 3, 3)
-        D: Distortion coefficients (C, D)
-
-    Returns:
-        points2d: (C, P, N, 2)
-    """
-    if points3d.ndim == 2:
-        obj_exp = points3d[None, None, ...]  # (1, 1, N, 3)
-    else:
-        obj_exp = points3d[None, ...]  # (1, P, N, 3)
-
-    T_exp = T_w2c[:, None, None, :, :]  # (C, 1, 1, 4, 4)
-    K_exp = K[:, None, None, :, :]  # (C, 1, 1, 3, 3)
-    D_exp = D[:, None, None, :]  # (C, 1, 1, D)
-
-    return project(obj_exp, T_exp, K_exp, D_exp, distortion_model)
+    norm_dist = px_to_norm(points_dist, K)
+    return remove_distortion(norm_dist, D, distortion_model)
 
 
 @partial(jit, static_argnames=['distortion_model'])
-def project_with_object_pose(
-        object_points3d: xp.ndarray,
+def project_full(
+        points_world: xp.ndarray,
         T_w2c: xp.ndarray,
-        T_o2w: xp.ndarray,
         K: xp.ndarray,
         D: xp.ndarray,
         distortion_model: str = 'standard'
 ) -> xp.ndarray:
     """
-    Projects 3D points from an object's local frame into a camera view by
-    composing object-to-world and world-to-camera transforms.
-
-    T_o2c = T_w2c @ T_o2w
+    Full projection from world coordinates to distorted pixel coordinates.
 
     Args:
-        object_points3d: Points in object coordinates (..., 3)
+        points_world: 3D points in world coordinates (..., 3)
         T_w2c: World-to-camera transform (..., 4, 4)
-        T_o2w: Object-to-world transform (..., 4, 4)
         K: Camera intrinsics (..., 3, 3)
-        D: Distortion coefficients (..., D)
+        D: Distortion coefficients (..., N)
+        distortion_model: Distortion model string
 
     Returns:
-        image_points: (..., 2)
+        Distorted pixel coordinates (..., 2). Invalid points are NaN.
     """
-    target_dim = object_points3d.ndim - 1
-    T_w2c = align_batch_dims(target_dim, T_w2c, 2)
-    T_o2w = align_batch_dims(target_dim, T_o2w, 2)
+    # world -> norm (transform + perspective division)
+    points_norm = world_to_norm(points_world, T_w2c)
 
-    T_o2c = T_w2c @ T_o2w
-    return project(object_points3d, T_o2c, K, D, distortion_model)
+    # norm -> norm_dist
+    points_norm_dist = apply_distortion(points_norm, D, distortion_model)
+
+    # norm_dist -> dist_px
+    return norm_to_px(points_norm_dist, K)
 
 
-def project_object_to_cameras(
-        object_points3d: xp.ndarray,
+@jit
+def project_linear(
+        points_world: xp.ndarray,
         T_w2c: xp.ndarray,
-        T_o2w: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
-        distortion_model: str = 'standard'
+        K: xp.ndarray
 ) -> xp.ndarray:
     """
-    Projects N object points through P object poses into C cameras.
+    Linear projection from world coordinates to undistorted pixel coordinates.
 
     Args:
-        object_points3d: 3D points in object coordinates (N, 3)
-        T_w2c: Camera poses (world -> cam), (C, 4, 4)
-        T_o2w: Object poses (object -> world), (P, 4, 4)
-        K: Camera intrinsics (C, 3, 3)
-        D: Distortion coefficients (C, D)
+        points_world: 3D points in world coordinates (..., 3)
+        T_w2c: World-to-camera transform (..., 4, 4)
+        K: Camera intrinsics (..., 3, 3)
 
     Returns:
-        points2d: (C, P, N, 2)
+        Undistorted pixel coordinates (..., 2). Invalid points are NaN.
     """
-    # Expand for broadcasting: (C, 1, 4, 4) @ (1, P, 4, 4) -> (C, P, 4, 4)
-    T_w2c_exp = T_w2c[:, None, :, :]
-    T_o2w_exp = T_o2w[None, :, :, :]
-    T_net = T_w2c_exp @ T_o2w_exp
-
-    # Expand for points dimension
-    obj_exp = object_points3d[None, None, :, :]  # (1, 1, N, 3)
-    T_net_exp = T_net[:, :, None, :, :]  # (C, P, 1, 4, 4)
-
-    if K.ndim == 3:
-        K_exp = K[:, None, None, :, :]
-    else:
-        K_exp = K
-
-    if D.ndim == 2:
-        D_exp = D[:, None, None, :]
-    else:
-        D_exp = D
-
-    return project(obj_exp, T_net_exp, K_exp, D_exp, distortion_model)
+    points_norm = world_to_norm(points_world, T_w2c)
+    return norm_to_px(points_norm, K)
 
 
 @partial(jit, static_argnames=['distortion_model'])
 def unproject(
-        points2d: xp.ndarray,
+        points_px: xp.ndarray,
         depth: Union[float, xp.ndarray],
         K: xp.ndarray,
         T_c2w: xp.ndarray,
@@ -495,92 +449,254 @@ def unproject(
         distortion_model: str = 'standard'
 ) -> xp.ndarray:
     """
-    Back-project 2D points into 3D world coords at given depth.
+    Back-project 2D points to 3D world coordinates at given depth.
+
+    If D is provided, assumes input is distorted pixels and undistorts first.
+    Otherwise, assumes input is undistorted pixels.
 
     Args:
-        points2d: (..., 2)
-        depth: Scalar or (..., )
-        K: (..., 3, 3)
-        T_c2w: Camera-to-world transform (..., 4, 4) or Extrinsics (..., 3, 4).
-        D: Optional coeffs to undistort points first
+        points_px: Pixel coordinates (..., 2). Distorted if D provided, else undistorted.
+        depth: Depth value(s) in camera frame. Scalar or (...,)
+        K: Camera intrinsics (..., 3, 3)
+        T_c2w: Camera-to-world transform (..., 4, 4)
+        D: Optional distortion coefficients for undistortion
+        distortion_model: Distortion model string
 
     Returns:
-        World points (..., 3)
+        3D points in world coordinates (..., 3)
     """
+    target_ndim = points_px.ndim - 1
 
-    # Align batch dimensions for numpy compatibility
-    # points2d is (..., 2), so batch dims are ndim - 1
-    target_batch_dim = points2d.ndim - 1
+    K = align_batch_dims(target_ndim, K, data_dims=2)
+    T_c2w = align_batch_dims(target_ndim, T_c2w, data_dims=2)
 
-    # Align matrix inputs (data_dims=2 for 3x3 or 4x4 matrices)
-    K = align_batch_dims(target_batch_dim, K, data_dims=2)
-    T_c2w = align_batch_dims(target_batch_dim, T_c2w, data_dims=2)
-
-    # Align depth input (data_dims=0 for scalars)
     depth_arr = xp.asarray(depth)
     if depth_arr.ndim > 0:
-        depth_arr = align_batch_dims(target_batch_dim, depth_arr, data_dims=0)
+        depth_arr = align_batch_dims(target_ndim, depth_arr, data_dims=0)
 
-    # Undistort if needed
+    # Get normalised coordinates
     if D is not None:
-        points2d = undistort(
-            points2d,
-            K=K,
-            D=D,
-            distortion_model=distortion_model,
-            R=xp.eye(3),
-            P=K,
-        )
-
-    hom2d = homogenize(points2d)
-
-    K_inv = invert_intrinsics(K)
-
-    # invK @ hom2d -> (..., 1, 3, 3) @ (..., N, 3) -> (..., N, 3)
-    cam_dirs = xp.einsum('...ij,...j->...i', K_inv, hom2d)
-
-    # Depth broadcast
-    if depth_arr.ndim == 0:
-        cam_pts = cam_dirs * depth_arr
+        points_norm = undistort_to_norm(points_px, K, D, distortion_model)
     else:
-        # depth_arr is aligned (e.g. 5, 1), we extend to (5, 1, 1) to broadcast against (5, 6, 3)
-        cam_pts = cam_dirs * depth_arr[..., None]
+        points_norm = px_to_norm(points_px, K)
 
-    hom_cam = homogenize(cam_pts)
-    world_pts = xp.einsum('...ij,...j->...i', T_c2w[..., :3, :], hom_cam)
+    # Scale by depth to get camera-frame 3D
+    points_cam = homogenize(points_norm)  # (x, y, 1)
+    if depth_arr.ndim == 0:
+        points_cam = points_cam * depth_arr
+    else:
+        points_cam = points_cam * depth_arr[..., None]
 
-    return world_pts
+    # Transform to world frame
+    points_cam_h = homogenize(points_cam)
+    points_world = xp.einsum('...ij,...j->...i', T_c2w[..., :3, :], points_cam_h)
+
+    return points_world
+
+
+def project_to_views(
+        points_world: xp.ndarray,
+        T_w2c: xp.ndarray,
+        K: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str = 'standard'
+) -> xp.ndarray:
+    """
+    Project world points (N, 3) to C different camera views.
+
+    Args:
+        points_world: Points in world coordinates (N, 3)
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        K: Camera intrinsics (C, 3, 3)
+        D: Distortion coefficients (C, D)
+        distortion_model: Distortion model string
+
+    Returns:
+        Distorted pixel coordinates (C, N, 2)
+    """
+    pts_exp = points_world[None, ...]   # (1, N, 3)
+    T_exp = T_w2c[:, None, :, :]        # (C, 1, 4, 4)
+    return project_full(pts_exp, T_exp, K, D, distortion_model)
+
+
+def project_to_views_multi(
+        points_world: xp.ndarray,
+        T_w2c: xp.ndarray,
+        K: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str = 'standard'
+) -> xp.ndarray:
+    """
+    Project P temporal snapshots of N points into C camera views.
+
+    Args:
+        points_world: Points in world coordinates (P, N, 3) or (N, 3)
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        K: Camera intrinsics (C, 3, 3)
+        D: Distortion coefficients (C, D)
+        distortion_model: Distortion model string
+
+    Returns:
+        Distorted pixel coordinates (C, P, N, 2)
+    """
+    if points_world.ndim == 2:
+        pts_exp = points_world[None, None, ...]  # (1, 1, N, 3)
+    else:
+        pts_exp = points_world[None, ...]         # (1, P, N, 3)
+
+    T_exp = T_w2c[:, None, None, :, :]  # (C, 1, 1, 4, 4)
+    K_exp = K[:, None, None, :, :]
+    D_exp = D[:, None, None, :]
+
+    return project_full(pts_exp, T_exp, K_exp, D_exp, distortion_model)
+
+
+@partial(jit, static_argnames=['distortion_model'])
+def project_object(
+        object_points: xp.ndarray,
+        T_w2c: xp.ndarray,
+        T_o2w: xp.ndarray,
+        K: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str = 'standard'
+) -> xp.ndarray:
+    """
+    Project object-frame points through object pose to camera view.
+    Composes T_o2c = T_w2c @ T_o2w then projects.
+
+    Args:
+        object_points: Points in object coordinates (..., 3)
+        T_w2c: World-to-camera transform (..., 4, 4)
+        T_o2w: Object-to-world transform (..., 4, 4)
+        K: Camera intrinsics (..., 3, 3)
+        D: Distortion coefficients (..., D)
+        distortion_model: Distortion model string
+
+    Returns:
+        Distorted pixel coordinates (..., 2)
+    """
+    target_dim = object_points.ndim - 1
+    T_w2c = align_batch_dims(target_dim, T_w2c, 2)
+    T_o2w = align_batch_dims(target_dim, T_o2w, 2)
+
+    T_o2c = T_w2c @ T_o2w
+    return project_full(object_points, T_o2c, K, D, distortion_model)
+
+
+def project_object_to_views(
+        object_points: xp.ndarray,
+        T_w2c: xp.ndarray,
+        T_o2w: xp.ndarray,
+        K: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str = 'standard'
+) -> xp.ndarray:
+    """
+    Project N object points through P poses into C cameras.
+
+    Args:
+        object_points: Points in object coordinates (N, 3)
+        T_w2c: Camera poses (C, 4, 4)
+        T_o2w: Object poses (P, 4, 4)
+        K: Camera intrinsics (C, 3, 3)
+        D: Distortion coefficients (C, D)
+        distortion_model: Distortion model string
+
+    Returns:
+        Distorted pixel coordinates (C, P, N, 2)
+    """
+    # (C, 1, 4, 4) @ (1, P, 4, 4) → (C, P, 4, 4)
+    T_w2c_exp = T_w2c[:, None, :, :]
+    T_o2w_exp = T_o2w[None, :, :, :]
+    T_net = T_w2c_exp @ T_o2w_exp
+
+    # Expand for points
+    pts_exp = object_points[None, None, :, :]  # (1, 1, N, 3)
+    T_exp = T_net[:, :, None, :, :]            # (C, P, 1, 4, 4)
+
+    K_exp = K[:, None, None, :, :] if K.ndim == 3 else K
+    D_exp = D[:, None, None, :] if D.ndim == 2 else D
+
+    return project_full(pts_exp, T_exp, K_exp, D_exp, distortion_model)
 
 
 @partial(jit, static_argnames=['lambda_reg'])
-def triangulate_from_projections(
+def triangulate_linear(
+        points_norm: xp.ndarray,
+        T_w2c: xp.ndarray,
+        weights: Optional[xp.ndarray] = None,
+        lambda_reg: float = 0.0
+) -> xp.ndarray:
+    """
+    Triangulate 3D points from normalised 2D observations using linear SVD.
+
+    Args:
+        points_norm: Normalised 2D observations (C, ..., 2)
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        weights: Optional confidence weights (C, ...)
+        lambda_reg: Tikhonov regularization term
+
+    Returns:
+        Triangulated 3D points in world frame (..., 3)
+    """
+
+    # Build extrinsics-only "projection" matrices [R|t] for normalised coords
+    # P_norm = [R | t] maps world points to normalised camera coords (before K)
+    P_norm = T_w2c[:, :3, :]  # (C, 3, 4)
+
+    return _triangulate_core(points_norm, P_norm, weights, lambda_reg)
+
+
+@partial(jit, static_argnames=['lambda_reg'])
+def triangulate_from_pixels(
+        points_px: xp.ndarray,
+        P: xp.ndarray,
+        weights: Optional[xp.ndarray] = None,
+        lambda_reg: float = 0.0
+) -> xp.ndarray:
+    """
+    Triangulate 3D points from undistorted pixel observations using linear SVD.
+    To be used with pixel coordinates and full projection matrices P = K @ [R|t].
+
+    Args:
+        points_px: Undistorted pixel observations (C, ..., 2)
+        P: Full projection matrices K @ [R|t] (C, 3, 4)
+        weights: Optional confidence weights (C, ...)
+        lambda_reg: Tikhonov regularization term
+
+    Returns:
+        Triangulated 3D points in world frame (..., 3)
+    """
+    return _triangulate_core(points_px, P, weights, lambda_reg)
+
+
+@partial(jit, static_argnames=['lambda_reg'])
+def _triangulate_core(
         points2d: xp.ndarray,
         P: xp.ndarray,
         weights: Optional[xp.ndarray] = None,
         lambda_reg: float = 0.0
 ) -> xp.ndarray:
     """
-    Triangulates N 3D points from C 2D observations using SVD.
-    Supports arbitrary batch dimensions (e.g. temporal sequences).
+    Core triangulation using Direct Linear Transform.
+
+    The input coordinates and projection matrices must be consistent:
+    - Normalised coords with P = [R|t]
+    - Pixel coords with P = K @ [R|t]
 
     Args:
         points2d: 2D observations (C, ..., 2)
         P: Projection matrices (C, 3, 4)
-        weights: Optional confidence weights (C, ...) matching points2d
+        weights: Optional confidence weights (C, ...)
         lambda_reg: Tikhonov regularization term
 
     Returns:
-        points3d: Triangulated points (..., 3)
+        Triangulated 3D points (..., 3)
     """
-
-    # Handle arbitrary batch dimensions by flattening them into a single dimension 'M'
-    # points2d shape: (C, d1, d2, ..., dn, 2) -> flatten to (C, M, 2)
     C = points2d.shape[0]
-    original_shape = points2d.shape[1:-1]  # (d1, d2, ..., dn)
+    original_shape = points2d.shape[1:-1]
 
-    # Reshape points2d to (C, M, 2)
     pts_flat = points2d.reshape(C, -1, 2)
-
     valid_observations = xp.isfinite(pts_flat[..., 0])
 
     u = xp.where(valid_observations, pts_flat[..., 0], 0.0)
@@ -589,124 +705,81 @@ def triangulate_from_projections(
     if weights is None:
         w = valid_observations.astype(pts_flat.dtype)
     else:
-        # Flatten weights to match points (C, M)
         w_flat = xp.asarray(weights).reshape(C, -1)
         w = xp.where(valid_observations, w_flat, 0.0)
 
-    # Valid count based on weights:
-    # if a weight is 0.0, it is treated it as not observed
+    # view count: if a weight is 0.0, it is treated it as not observed
     n_obs = xp.sum((w > _tiny).astype(xp.float32), axis=0)
 
-    # P_mats (C, 3, 4) -> broadcast to (C, M, 3, 4) if needed
-    P0 = P[:, None, 0, :]  # (C, 1, 4)
+    P0 = P[:, None, 0, :]
     P1 = P[:, None, 1, :]
     P2 = P[:, None, 2, :]
 
-    u_exp = u[..., None]  # (C, M, 1)
+    u_exp = u[..., None]
     v_exp = v[..., None]
     w_exp = w[..., None]
 
-    # Linear system rows for each camera
-    # (u * P2 - P0) -> (C, M, 1) * (C, 1, 4) -> (C, M, 4)
     r1 = (u_exp * P2 - P0) * w_exp
     r2 = (v_exp * P2 - P1) * w_exp
 
-    # Stack to form A matrix for each point M
-    # A needs to be (M, 2*C, 4) eventually for SVD
-    # Current r1, r2 are (C, M, 4)
-    A_stacked = xp.stack([r1, r2], axis=1)  # (C, 2, M, 4)
-
-    # Transpose to (M, C, 2, 4)
+    A_stacked = xp.stack([r1, r2], axis=1)
     A_transposed = A_stacked.transpose(2, 0, 1, 3)
-
-    # Flatten C and 2 dims -> (M, 2*C, 4)
     A = A_transposed.reshape((-1, 2 * C, 4))
 
     if lambda_reg != 0.0:
-        # build A^T A + lambda I for each point
         ATA = xp.einsum('pni,pnj->pij', A, A) + lambda_reg * xp.eye(4)
-        # TODO: does svd still crash on Apple silicon with JAX-Metal??
         _, _, Vh = xp.linalg.svd(ATA, full_matrices=False)
     else:
         _, _, Vh = xp.linalg.svd(A, full_matrices=False)
 
-    # Dehomogenize
     Xh = Vh[:, -1, :]
-    points3d_flat = dehomogenize(Xh)  # (M, 3)
+    points3d_flat = dehomogenize(Xh)
 
-    # Restore original shapes (..., 3)
     points3d = points3d_flat.reshape(original_shape + (3,))
-    reliable_flat = (n_obs >= 2)
-    reliable = reliable_flat.reshape(original_shape)
+    reliable = (n_obs >= 2).reshape(original_shape)
 
     return xp.where(reliable[..., None], points3d, xp.nan)
 
 
 def triangulate(
-        points2d: xp.ndarray,
+        points_dist: xp.ndarray,
         T_w2c: xp.ndarray,
         K: xp.ndarray,
         D: xp.ndarray,
         weights: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
-        undistorted: bool = False
-):
-    """
-    High-level triangulation wrapper.
-    Undistorts points (optional, default yes), computes projection matrices, and solves 3D positions.
-
-    Args:
-        points2d: Observed points (C, ..., 2)
-        T_w2c: World-to-camera transforms (C, 4, 4)
-        K: Intrinsics (C, 3, 3)
-        D: Distortion coeffs
-        weights: Optional weights (C, ...)
-        undistorted: If True, assumes points2d are already in linear space and skips the undistortion step
-    Returns:
-        points3d: (..., 3)
-    """
-
-    pts2d_ud = points2d if undistorted else undistort(points2d, K, D, distortion_model=distortion_model)
-
-    if weights is None:
-        # undistortion might also introduce NaNs
-        weights = xp.isfinite(points2d[..., 0]).astype(points2d.dtype)
-    weights = weights.astype(xp.float32)
-
-    P_mats = projection_matrix(K, T_w2c)
-
-    return triangulate_from_projections(pts2d_ud, P_mats, weights=weights)
-
-
-@jit
-def pixels_to_rays(
-        points2d: xp.ndarray,
-        K: xp.ndarray
+        already_undistorted: bool = False
 ) -> xp.ndarray:
     """
-    Converts 2D pixel coordinates to normalized 3D direction vectors in the camera frame.
+    High-level triangulation from multi-view observations.
+    Converts observations to normalised coordinates and triangulates.
 
     Args:
-        points2d: 2D point coordinates (..., N) or (...)
-        K: Camera intrinsics matrices (..., 3, 3)
+        points_dist: Observed pixel coordinates (C, ..., 2). Distorted unless already_undistorted.
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        K: Camera intrinsics (C, 3, 3)
+        D: Distortion coefficients (C, D)
+        weights: Optional confidence weights (C, ...)
+        distortion_model: Distortion model string
+        already_undistorted: If True, skip undistortion step (input is undistorted pixels)
 
     Returns:
-        Unit direction vectors (..., 3)
+        Triangulated 3D points (..., 3)
     """
+    if already_undistorted:
+        # Input is undistorted pixels, convert to normalised
+        points_norm = px_to_norm(points_dist, K[:, None, :, :])
+    else:
+        # Input is distorted pixels, undistort to normalised
+        K_exp = K[:, None, :, :]  # (C, 1, 3, 3) for broadcasting
+        D_exp = D[:, None, :]     # (C, 1, D)
+        points_norm = undistort_to_norm(points_dist, K_exp, D_exp, distortion_model)
 
-    # Align K to match points batch dims
-    target_ndim = points2d.ndim - 1
-    K = align_batch_dims(target_ndim, K, data_dims=2)
+    if weights is None:
+        weights = xp.isfinite(points_dist[..., 0]).astype(points_dist.dtype)
+    weights = weights.astype(xp.float32)
 
-    # Extract f and c
-    f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)  # (..., 2)
-    c = K[..., :2, 2]  # (..., 2)
-
-    # Normalised coordinates
-    xy = (points2d - c) / (f + _tiny)
-    dirs_unscaled = homogenize(xy)
-    norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
-    return dirs_unscaled / (norm + _tiny)
+    return triangulate_linear(points_norm, T_w2c, weights=weights)
 
 
 @jit
@@ -715,38 +788,28 @@ def fundamental_matrix(
         T_w2c_pair: Tuple[xp.ndarray, xp.ndarray],
 ) -> xp.ndarray:
     """
-    Computes the Fundamental Matrix (F) between two cameras.
-
-    Uses the Essential Matrix formulation E = [t]_x R, then F = K2^-T @ E @ K1^-1.
-    Enforces rank-2 constraint on F via SVD.
+    Compute the Fundamental Matrix (F) between two cameras.
+    The fundamental matrix relates pixel coordinates: x2.T @ F @ x1 = 0
 
     Args:
         K_pair: Tuple of (K1, K2), each (..., 3, 3)
         T_w2c_pair: Tuple of (T1, T2), world-to-camera transforms, each (..., 4, 4)
 
     Returns:
-        F: Fundamental matrices (..., 3, 3).
+        Fundamental matrix (..., 3, 3)
     """
     K1, K2 = K_pair
     T1, T2 = T_w2c_pair
 
-    R1 = T1[..., :3, :3]
-    R2 = T2[..., :3, :3]
-    t1 = T1[..., :3, 3]
-    t2 = T2[..., :3, 3]
+    R1, R2 = T1[..., :3, :3], T2[..., :3, :3]
+    t1, t2 = T1[..., :3, 3], T2[..., :3, 3]
 
-    # Relative transformation from camera 1 to camera 2
-    # T_c1_c2 = T_w_c2 @ inv(T_w_c1)
-    R_c1_c2 = R2 @ xp.swapaxes(R1, -1, -2)
+    # Relative transformation
+    R_rel = R2 @ xp.swapaxes(R1, -1, -2)
+    t_rel = t2 - xp.einsum('...ij,...j->...i', R_rel, t1)
 
-    Rt1 = xp.einsum('...ij,...j->...i', R_c1_c2, t1)
-    t_c1_c2 = t2 - Rt1
-
-    # Construct skew matrix
-    t_skew = skew_symmetric(t_c1_c2)
-
-    # Essential matrix: x2^T * E * x1 = 0
-    E_mat = t_skew @ R_c1_c2
+    t_skew = skew_symmetric(t_rel)
+    E_mat = t_skew @ R_rel
 
     invK2_T = xp.swapaxes(invert_intrinsics(K2), -1, -2)
     invK1 = invert_intrinsics(K1)
@@ -754,16 +817,13 @@ def fundamental_matrix(
 
     # Enforce rank-2
     U, S, Vt = xp.linalg.svd(F, full_matrices=False)
-    mask = xp.array([1.0, 1.0, 0.0], dtype=S.dtype)
-    S_new = S * mask
-
+    S_new = S * xp.array([1.0, 1.0, 0.0], dtype=S.dtype)
     F_corrected = (U * S_new[..., None, :]) @ Vt
 
     norm = xp.linalg.norm(F_corrected, axis=(-1, -2), keepdims=True)
-    safe_norm = xp.where(norm < _tiny, 1.0, norm)   # safety if F is degenerate
-    F_normalized = F_corrected / safe_norm
+    safe_norm = xp.where(norm < _tiny, 1.0, norm)  # safety if F is degenerate
 
-    return F_normalized
+    return F_corrected / safe_norm
 
 
 @jit
@@ -773,31 +833,65 @@ def essential_from_fundamental(
         K2: xp.ndarray
 ) -> xp.ndarray:
     """
-    Computes the Essential Matrix E from the Fundamental Matrix F.
+    Compute Essential Matrix from Fundamental Matrix.
+
     E = K2.T @ F @ K1
 
-    Also enforces rank-2 constraint (singular values 1, 1, 0).
-
     Args:
-        F: Fundamental matrices (..., 3, 3)
+        F: Fundamental matrix (..., 3, 3)
         K1: Intrinsics of camera 1 (..., 3, 3)
         K2: Intrinsics of camera 2 (..., 3, 3)
 
     Returns:
-        Essential matrices (..., 3, 3)
+        Essential matrix (..., 3, 3)
     """
-
     K2_T = xp.swapaxes(K2, -1, -2)
     E_temp = xp.matmul(K2_T, xp.matmul(F, K1))
 
-    # Essential Matrix constraints: singular values must be [s, s, 0]
-    # (we enforce [1, 1, 0] by reconstructing using only the first 2 components)
+    # Enforce singular values [1, 1, 0]
     U, _, Vt = xp.linalg.svd(E_temp)
-
-    # E = U @ diag(1,1,0) @ Vt
-    # Reconstructed by summing the outer products of the first two singular vectors
-    # U[..., :, 0:1] is (..., 3, 1)
-    # Vt[..., 0:1, :] is (..., 1, 3)
     E = xp.matmul(U[..., :, 0:1], Vt[..., 0:1, :]) + xp.matmul(U[..., :, 1:2], Vt[..., 1:2, :])
 
     return E
+
+## TODO: Get rid of these
+
+def triangulate_from_projections(*args, **kwargs):
+    print('[DEPRECATED] triangulate_from_projections is deprecated. Use triangulate_from_pixels() instead.')
+    return triangulate_from_pixels(*args, **kwargs)
+
+def normalize_pixel_coordinates(*args, **kwargs):
+    print('[DEPRECATED] normalize_pixel_coordinates is deprecated. Use px_to_norm() instead.')
+    return px_to_norm(*args, **kwargs)
+
+def distort(*args, **kwargs):
+    print('[DEPRECATED] distort is deprecated. Use apply_distortion() instead.')
+    return apply_distortion(*args, **kwargs)
+
+def undistort(*args, **kwargs):
+    print('[DEPRECATED] undistort is deprecated. Use undistort_points() instead.')
+    return undistort_points(*args, **kwargs)
+
+def project_to_normalized(*args, **kwargs):
+    print('[DEPRECATED] project_to_normalized is deprecated. Use world_to_norm() instead.')
+    return world_to_norm(*args, **kwargs)
+
+def pixels_to_rays(*args, **kwargs):
+    print('[DEPRECATED] pixels_to_rays is deprecated. Use px_to_ray() instead.')
+    return px_to_ray(*args, **kwargs)
+
+def project_to_cameras(*args, **kwargs):
+    print('[DEPRECATED] project_to_cameras is deprecated. Use project_to_views() instead.')
+    return project_to_views(*args, **kwargs)
+
+def project_to_cameras_multi(*args, **kwargs):
+    print('[DEPRECATED] project_to_cameras_multi is deprecated. Use project_to_views() instead.')
+    return project_to_views(*args, **kwargs)
+
+def project_with_object_pose(*args, **kwargs):
+    print('[DEPRECATED] project_with_object_pose is deprecated. Use project_to_views() instead.')
+    return project_to_views(*args, **kwargs)
+
+def project_object_to_cameras(*args, **kwargs):
+    print('[DEPRECATED] project_object_to_cameras is deprecated. Use project_object_to_views() instead.')
+    return project_object_to_views(*args, **kwargs)

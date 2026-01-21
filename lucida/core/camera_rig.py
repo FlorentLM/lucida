@@ -10,11 +10,26 @@ from lucida.core.camera_model import CameraModel
 from lucida.core.extrinsics import Extrinsics
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
-from lucida.geometry import (invert_transform, unproject, undistort, pixels_to_rays, fundamental_matrix,
-                             project_to_cameras, project_to_cameras_multi, project_object_to_cameras,
-                             reprojection_metrics, intersect_rays, compute_bounds, align_rigid,
-                             lookat_matrix, rotation_matrix, transform_points, triangulate_from_projections,
-                             projection_matrix)
+from lucida.geometry import (
+    invert_transform,
+    unproject,
+    fundamental_matrix,
+    reprojection_metrics,
+    intersect_rays,
+    compute_bounds,
+    align_rigid,
+    lookat_matrix,
+    rotation_matrix,
+    transform_points,
+    projection_matrix,
+    undistort_points,
+    undistort_to_norm,
+    px_to_ray,
+    project_to_views,
+    project_to_views_multi,
+    project_object_to_views,
+    triangulate_linear, px_to_norm,
+)
 
 
 @dataclass
@@ -1163,8 +1178,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         points2d_reprojected = self.project(points3d, cameras=cameras)
 
         metrics = reprojection_metrics(
-            points2d_observed=points2d,
-            points2d_reprojected=points2d_reprojected,
+            points_observed=points2d,
+            points_reprojected=points2d_reprojected,
             visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
             per_view_errors=per_view,
             per_point_errors=per_point,
@@ -1271,7 +1286,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         if points3d.ndim == 2:
             # (N, 3) -> (C, N, 2)
-            return project_to_cameras(
+            return project_to_views(
                 points3d,
                 T_w2c=self._T_stack[idx],
                 K=self._K_stack[idx],
@@ -1280,7 +1295,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             )
         else:
             # (P, N, 3) -> (C, P, N, 2)
-            return project_to_cameras_multi(
+            return project_to_views_multi(
                 points3d,
                 T_w2c=self._T_stack[idx],
                 K=self._K_stack[idx],
@@ -1303,6 +1318,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: 2D observations (C, N, 2). Use NaN for missing observations.
             weights: Optional confidence weights (C, N)
             cameras: Optional, subset of cameras to use
+            undistorted: If True, input is already undistorted pixels
 
         Returns:
             points3d: Triangulated 3D points in world coordinates (N, 3)
@@ -1312,18 +1328,18 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         idx = self._resolve_subset_indices(cameras)
 
         if undistorted:
-            pts2d_input = xp.asarray(points2d)
+            pts2d_norm = px_to_norm(xp.asarray(points2d), self._K_stack[idx][:, None, :, :])
         else:
-            pts2d_input = undistort(
-                points2d=xp.asarray(points2d),
-                K=self._K_stack[idx],
-                D=self._D_stack[idx],
+            pts2d_norm = undistort_to_norm(
+                points_dist=xp.asarray(points2d),
+                K=self._K_stack[idx][:, None, :, :],  # (C, 1, 3, 3) for broadcasting
+                D=self._D_stack[idx][:, None, :],  # (C, 1, D)
                 distortion_model=self.distortion_model
             )
 
-        return triangulate_from_projections(
-            points2d=pts2d_input,
-            P=self._P_stack[idx],
+        return triangulate_linear(
+            points_norm=pts2d_norm,
+            T_w2c=self._T_stack[idx],
             weights=weights
         )
 
@@ -1347,8 +1363,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         idx = self._resolve_subset_indices(cameras)
 
-        return undistort(
-            points2d=xp.asarray(points2d),
+        return undistort_points(
+            points_dist=xp.asarray(points2d),
             K=self._K_stack[idx],
             D=self._D_stack[idx],
             distortion_model=self.distortion_model
@@ -1374,8 +1390,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         points2d = xp.asarray(points2d)
 
-        # Ray directions in camera frame
-        ray_dirs_cam = pixels_to_rays(points2d, K_subset)  # (C, N, 3)
+        ray_dirs_cam = px_to_ray(points2d, K_subset)  # (C, N, 3)
 
         # Transform directions to world frame
         R_w2c = T_subset[:, :3, :3]  # (C, 3, 3)
@@ -1462,8 +1477,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         idx = self._resolve_subset_indices(cameras)
 
-        return project_object_to_cameras(
-            object_points3d=xp.asarray(object_points3d),
+        return project_object_to_views(
+            object_points=xp.asarray(object_points3d),
             T_w2c=self._T_stack[idx],
             T_o2w=xp.asarray(T_o2w),
             K=self._K_stack[idx],
@@ -1498,7 +1513,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         D_eff = self._D_stack[idx] if remove_distortion else None
 
         return unproject(
-            points2d=xp.asarray(points2d),
+            points_px=xp.asarray(points2d),
             depth=depth,
             K=self._K_stack[idx],
             T_c2w=invert_transform(self._T_stack[idx]),

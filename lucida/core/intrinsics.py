@@ -6,7 +6,12 @@ import numpy as np
 from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
 from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
-from lucida.geometry import undistort, distort, normalize_pixel_coordinates
+from lucida.geometry import (
+    undistort_points,
+    apply_distortion,
+    px_to_norm,
+    norm_to_px,
+)
 
 
 @dataclass
@@ -210,11 +215,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return xp.pad(arr, (0, req_len - arr.size), mode='constant')
         return xp.asarray(arr[:req_len])
 
-    def _conform_covariance(self, cov: xp.ndarray) -> xp.ndarray:
+    def _conform_covariance(self, cov: xp.ndarray) -> Optional[xp.ndarray]:
         """
         Crops or pads the covariance matrix to match current distortion model.
         (e.g. from an optimisation that used a different model)
         """
+
         if cov is None:
             return None
 
@@ -497,8 +503,9 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @synchronized
     def undistort(self, points2d: ArrayLike) -> xp.ndarray:
-        """Removes lens distortion from 2D points."""
-        return undistort(
+        """Removes lens distortion from 2D points. Returns undistorted pixels."""
+        # CHANGED: undistort_pixels -> undistort_points
+        return undistort_points(
             xp.asarray(points2d),
             self._K,
             self._D,
@@ -509,14 +516,16 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     def distort(self, points2d: ArrayLike) -> xp.ndarray:
         """Applies lens distortion to undistorted 2D pixel coordinates."""
 
-        points2d_norm = normalize_pixel_coordinates(xp.asarray(points2d), self._K)
+        points2d_norm = px_to_norm(xp.asarray(points2d), self._K)
 
-        points_distorted = distort(
-            points2d_normalised=points2d_norm,
+        points_distorted_norm = apply_distortion(
+            points_norm=points2d_norm,
             D=self._D,
             distortion_model=self._model
         )
-        return points_distorted * xp.stack([self._K[0, 0], self._K[1, 1]], axis=-1) + self._K[:2, 2]
+
+        # back to pixels
+        return norm_to_px(points_distorted_norm, self._K)
 
     # ──────────────── (De)serialisation and copy ────────────────
 

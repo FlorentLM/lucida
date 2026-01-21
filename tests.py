@@ -9,7 +9,217 @@ from lucida.calibration import CharucoBoard, MultiviewCalibrationTool, Detection
 from lucida.calibration.multiview import Observation
 from lucida.core.commons import SensorConverter
 from lucida.geometry.backend import xp
+from lucida.geometry.projective import (
+    undistort_to_norm,
+    apply_distortion,
+    norm_to_px,
+    world_to_norm,
+    triangulate_linear,
+)
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
+
+
+## Projective geometry validation
+
+def test_geometry_contract_normalised_roundtrip():
+    """
+    Geometry roundtrip to test conventions contract.
+
+    Verifies:
+        pixel (distorted)
+            -> normalised (undistort_to_norm)
+            -> triangulate (triangulate_linear)
+            -> project (world_to_norm)
+        is self-consistent.
+
+    This should pass with error ~ floating-point error in normalised space.
+    """
+
+    K = np.array([
+        [800.0, 0.0, 640.0],
+        [0.0, 800.0, 360.0],
+        [0.0, 0.0, 1.0],
+    ])
+
+    # Mild but non-zero distortion
+    D = np.array([0.05, -0.02, 0.001, 0.001, 0.0])
+
+    # Two-view baseline (as 4x4 world-to-camera transforms)
+    T1 = np.eye(4)  # world-to-camera 1
+
+    T2 = np.eye(4)  # world-to-camera 2
+    T2[0, 3] = 0.2  # baseline along X
+
+    # Ground-truth 3D points (world frame)
+    X_gt = np.array([
+        [0.0, 0.0, 3.0],
+        [0.2, 0.1, 4.0],
+        [-0.1, 0.2, 5.0],
+        [0.3, -0.2, 6.0],
+    ])
+
+    # Forward projection to normalised
+    x1_norm_gt = world_to_norm(X_gt, T1)
+    x2_norm_gt = world_to_norm(X_gt, T2)
+
+    # Distort and convert to pixels (simulating camera output)
+    x1_dist = apply_distortion(x1_norm_gt, D, distortion_model='standard')
+    x2_dist = apply_distortion(x2_norm_gt, D, distortion_model='standard')
+
+    uv1_px = norm_to_px(x1_dist, K)
+    uv2_px = norm_to_px(x2_dist, K)
+
+    # Distorted pixels -> undistorted normalised
+    x1_norm = undistort_to_norm(uv1_px, K, D, distortion_model='standard')
+    x2_norm = undistort_to_norm(uv2_px, K, D, distortion_model='standard')
+
+    # Triangulate from normalised coordinates
+    points_norm = np.stack([x1_norm, x2_norm], axis=0)  # (C, N, 2)
+    T_stack = np.stack([T1, T2], axis=0)  # (C, 4, 4)
+
+    X_est = triangulate_linear(points_norm, T_stack)
+
+    # All points must be in front of both cameras
+    X1_cam = (T1 @ np.hstack([X_est, np.ones((len(X_est), 1))]).T).T
+    X2_cam = (T2 @ np.hstack([X_est, np.ones((len(X_est), 1))]).T).T
+
+    assert np.all(X1_cam[:, 2] > 0)
+    assert np.all(X2_cam[:, 2] > 0)
+
+    # Reproject to normalised space
+    x1_reproj = world_to_norm(X_est, T1)
+    x2_reproj = world_to_norm(X_est, T2)
+
+    err1 = np.linalg.norm(x1_reproj - x1_norm, axis=1)
+    err2 = np.linalg.norm(x2_reproj - x2_norm, axis=1)
+
+    max_err = max(err1.max(), err2.max())
+
+    assert max_err < 3e-4, (
+        f"Geometry contract violated: "
+        f"max normalised reprojection error = {max_err:.2e}"
+    )
+
+    print(f"✓ test_geometry_contract_normalised_roundtrip passed: max normalised reprojection error = {max_err:.2e}")
+
+
+def test_geometry_contract_normalised_roundtrip_3cam_imperfect():
+    """
+    Geometry roundtrip to test conventions contract with 3 cameras, imperfect lenses.
+    Simulates realistic per-camera variations in intrinsics and distortion.
+
+    Verifies:
+        pixel (distorted)
+            -> normalised (undistort_to_norm)
+            -> triangulate (triangulate_linear)
+            -> project (world_to_norm)
+        is self-consistent.
+
+    This should pass with error ~ floating-point error in normalised space.
+    """
+
+    rng = np.random.default_rng(42)
+
+    # Per-camera intrinsics (K_i)
+    K_base = np.array([
+        [800.0, 0.0, 640.0],
+        [0.0, 800.0, 360.0],
+        [0.0, 0.0, 1.0],
+    ])
+
+    K_stack = np.stack([
+        K_base + np.array([
+            [rng.normal(0, 5.0), 0.0, rng.normal(0, 2.0)],
+            [0.0, rng.normal(0, 5.0), rng.normal(0, 2.0)],
+            [0.0, 0.0, 0.0],
+        ])
+        for _ in range(3)
+    ], axis=0)  # (C, 3, 3)
+
+    # Per-camera distortion (D_i)
+    D_base = np.array([0.05, -0.02, 0.001, 0.001, 0.0])
+
+    D_stack = np.stack([
+        D_base + rng.normal(0, [0.005, 0.005, 0.0002, 0.0002, 0.002])
+        for _ in range(3)
+    ], axis=0)  # (C, 5)
+
+    # Extrinsics (world -> camera)
+    T1 = np.eye(4)
+    T2 = np.eye(4)
+    T3 = np.eye(4)
+
+    T2[0, 3] = 0.2
+    T3[0, 3] = 0.4
+
+    T_stack = np.stack([T1, T2, T3], axis=0)  # (C, 4, 4)
+
+    # Ground-truth 3D points
+    X_gt = np.array([
+        [0.0, 0.0, 3.0],
+        [0.2, 0.1, 4.0],
+        [-0.1, 0.2, 5.0],
+        [0.3, -0.2, 6.0],
+        [0.1, 0.3, 4.5],
+    ])
+
+    # Forward projection (GT)
+    x_norm_gt = np.stack(
+        [world_to_norm(X_gt, T) for T in T_stack],
+        axis=0
+    )  # (C, N, 2)
+
+    # Apply per-camera distortion and intrinsics
+    uv_px = []
+    for i in range(3):
+        x_dist = apply_distortion(
+            x_norm_gt[i], D_stack[i], distortion_model='standard'
+        )
+        uv_px.append(norm_to_px(x_dist, K_stack[i]))
+
+    uv_px = np.stack(uv_px, axis=0)  # (C, N, 2)
+
+    x_norm = []
+    for i in range(3):
+        x_norm.append(
+            undistort_to_norm(
+                uv_px[i],
+                K_stack[i],
+                D_stack[i],
+                distortion_model='standard'
+            )
+        )
+
+    x_norm = np.stack(x_norm, axis=0)  # (C, N, 2)
+
+    # Triangulate (multi-view)
+    X_est = triangulate_linear(x_norm, T_stack)
+
+    # Reproject to normalised
+    x_reproj = np.stack(
+        [world_to_norm(X_est, T) for T in T_stack],
+        axis=0
+    )
+
+    reproj_err = np.linalg.norm(x_reproj - x_norm, axis=2)
+    max_err = reproj_err.max()
+
+    assert max_err < 1e-3, (
+        f"3-camera imperfect geometry contract violated: "
+        f"max normalised reprojection error = {max_err:.2e}"
+    )
+
+    # Chirality check
+    X_h = np.hstack([X_est, np.ones((len(X_est), 1))])
+
+    for i, T in enumerate(T_stack):
+        X_cam = (T @ X_h.T).T
+        assert np.all(X_cam[:, 2] > 0), f"Negative depth in camera {i}"
+
+    print(
+        "✓ test_geometry_contract_normalised_roundtrip_3cam_imperfect passed: "
+        f"max normalised reprojection error = {max_err:.2e}"
+    )
 
 
 ## Basic geometry & Rig mechanics
@@ -1399,6 +1609,11 @@ def test_multiview_rebase_and_anchor():
 
 
 if __name__ == '__main__':
+
+    print("\nRunning projective geometry tests...\n")
+    test_geometry_contract_normalised_roundtrip()
+    test_geometry_contract_normalised_roundtrip_3cam_imperfect()
+    print("\n✓ All projective geometry tests passed!")
 
     print("\nRunning basic functionality tests...\n")
     test_sensor_lookup()
