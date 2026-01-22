@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--samples", type=int, default=30, help="Min samples for intrinsics")
     parser.add_argument("--coverage", type=float, default=70.0, help="Min coverage percentage")
     parser.add_argument("--save_observed", action='store_true', help="Save observed points to disk.")
+    parser.add_argument("--yes", action='store_true', help="Save without asking (overwrites).")
 
     args = parser.parse_args()
 
@@ -104,7 +105,11 @@ def main():
             print(format_error_report(results, "Monocular RMS results"))
             print(format_intrinsics_report(rig))
 
-            if confirm_action(f"Save results to {RIG_FILE_NAME}?"):
+            if args.yes:
+                rig.save(work_dir / RIG_FILE_NAME)
+                print(f"[INFO] Rig saved to {work_dir / RIG_FILE_NAME}")
+
+            elif confirm_action(f"Save results to {RIG_FILE_NAME}?"):
                 rig.save(work_dir / RIG_FILE_NAME)
                 print(f"[INFO] Rig saved to {work_dir / RIG_FILE_NAME}")
 
@@ -134,7 +139,15 @@ def main():
             print(format_intrinsics_report(rig))
             print(format_extrinsics_report(rig))
 
-            if confirm_action("Update rig file with optimized extrinsics?"):
+            if args.yes:
+                rig.metadata['units'] = UNITS
+                rig.save(work_dir / RIG_FILE_NAME)
+                print("[INFO] Rig file updated.")
+
+                if save_observed:
+                    np.savez(work_dir / 'detections.npz', observed_points)
+
+            elif confirm_action("Update rig file with optimized extrinsics?"):
                 rig.metadata['units'] = UNITS
                 rig.save(work_dir / RIG_FILE_NAME)
                 print("[INFO] Rig file updated.")
