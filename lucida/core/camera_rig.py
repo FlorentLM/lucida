@@ -1611,7 +1611,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         }
 
         if vertices is not None:
-            self.metadata['working_volume']['hull_vertices'] = vertices.tolist()
+            self.metadata['working_volume']['vertices'] = vertices.tolist()
         if hull_eqs is not None:
             self.metadata['working_volume']['hull_equations'] = hull_eqs.tolist()
         if aabb:
