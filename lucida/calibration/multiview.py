@@ -549,7 +549,8 @@ class MultiviewCalibrationTool:
                         covariance_intrinsics=cov_intr,
                         covariance_extrinsics=cov_extr,
                         radial_penalty=config.radial_penalty,
-                        title=s + 1
+                        title=s + 1,
+                        tolerance=0.1
                     )
 
                     if not success:
@@ -622,7 +623,7 @@ class MultiviewCalibrationTool:
                 self.rig.set_working_volume(
                     points3d=points3d,
                     errors=metrics.get('mre_per_point'),
-                    error_threshold=self.rig.metadata.get('volume_err_thresh', 1.5)
+                    error_threshold=2.5
                 )
 
                 # Normalise: move from the 'mathematical anchor' to a 'logical origin'

@@ -22,12 +22,23 @@ DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),    # Basler acA1440-220um is 1440 x 1080
     focal=62.5,                 # 50 + 10 + ~2.5 mm focus breathing
     pixel_pitch=3.45,           # Sony IMX273 sensor has 3.45 μm pixels
-    distortion_model='standard' # C23-5028-5M is pretty linear, 'simple' or even 'none' would probably be fine
+    distortion_model='rational' # C23-5028-5M is pretty linear, 'simple' or even 'none' would probably be fine
 )
 
 RIG_FILE_NAME = "camera_rig.toml"
 
 UNITS = 'millimetres'
+
+DEBUG = False
+##
+
+DEBUG_FOLDER = Path().home() / "Desktop/3d_ant_data/240905-1616"
+DEBUG_MODE = 'extrinsics'
+DEBUG_STEP = 5
+DEBUG_ANCHOR = None
+DEBUG_SAMPLES = 35
+DEBUG_COVERAGE = 20
+DEBUG_SAVE_OBSERVED = True
 
 ##
 
@@ -36,6 +47,7 @@ def confirm_action(prompt: str) -> bool:
     return choice in ['y', 'yes']
 
 def main():
+
     parser = argparse.ArgumentParser(description="Lucida Unified Calibration CLI")
 
     parser.add_argument("folder", type=str, help="Path to folder containing calibration videos")
@@ -49,21 +61,38 @@ def main():
 
     args = parser.parse_args()
 
-    target_folder = Path(args.folder)
+    if DEBUG:
+        folder = DEBUG_FOLDER
+        mode = DEBUG_MODE
+        step = DEBUG_STEP
+        anchor = DEBUG_ANCHOR
+        samples = DEBUG_SAMPLES
+        coverage = DEBUG_COVERAGE
+        save_observed = DEBUG_SAVE_OBSERVED
+    else:
+        folder = args.folder
+        mode = args.mode
+        step = args.step
+        anchor = args.anchor
+        samples = args.samples
+        coverage = args.coverage
+        save_observed = args.save_observed
+
+    target_folder = Path(folder)
     if not target_folder.exists():
         print(f"[ERROR]: Folder {target_folder} not found.")
         sys.exit(1)
 
     # Intrinsics mode
-    if args.mode in ["intrinsics", "both"]:
+    if mode in ["intrinsics", "both"]:
         print(f"[INFO] Starting Intrinsics calibration...")
         success, rig, work_dir = run_intrinsics_pipeline(
             path=target_folder,
             board=DEFAULT_BOARD,
             initial_intrinsics=DEFAULT_INTRINSICS,
-            step=args.step,
-            min_samples=args.samples,
-            min_coverage=args.coverage
+            step=step,
+            min_samples=samples,
+            min_coverage=coverage
         )
 
         if success:
@@ -79,7 +108,7 @@ def main():
                 rig.save(work_dir / RIG_FILE_NAME)
                 print(f"[INFO] Rig saved to {work_dir / RIG_FILE_NAME}")
 
-            elif args.mode == "both":
+            elif mode == "both":
                 print("[INFO] Intrinsics not saved. Aborting Extrinsics.")
                 return
         else:
@@ -87,17 +116,17 @@ def main():
             return
 
     # Extrinsics mode
-    if args.mode in ["extrinsics", "both"]:
+    if mode in ["extrinsics", "both"]:
         print(f"[INFO] Starting Extrinsics calibration...")
 
         success, rig, work_dir, observed_points = run_extrinsics_pipeline(
             path=target_folder,
             board=DEFAULT_BOARD,
             initial_intrinsics=DEFAULT_INTRINSICS,
-            anchor=args.anchor,
-            step=args.step,
-            min_samples=100,
-            min_coverage=args.coverage - 10
+            anchor=anchor,
+            step=step,
+            min_samples=samples,
+            min_coverage=coverage
         )
 
         if success:
@@ -110,7 +139,7 @@ def main():
                 rig.save(work_dir / RIG_FILE_NAME)
                 print("[INFO] Rig file updated.")
 
-                if args.save_observed:
+                if save_observed:
                     np.savez(work_dir / 'detections.npz', observed_points)
         else:
             print("[INFO] Bundle Adjustment failed to converge.")

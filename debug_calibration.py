@@ -11,8 +11,8 @@ from lucida import utils
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
-METHOD = 'worst_frame'
-# METHOD = ''
+# METHOD = 'worst_frame'
+METHOD = ''
 
 ##
 
@@ -72,7 +72,6 @@ if __name__ == "__main__":
         print(f"Global MRE: {metrics_dict['mre']:.4f} px")
         print(f"Global STD: {metrics_dict['std']:.4f} px")
 
-
         if np.all(np.isnan(per_point_mean_err)):
             worst_indices = None
             worst_point_idx = None
@@ -101,7 +100,6 @@ if __name__ == "__main__":
         points2d_frame = observed_points_ba[:, frame_idx, :, :]
         vis_mask_frame = visibility[:, frame_idx, :]
         per_obs_error_frame = per_obs_error[:,frame_idx, :]
-
 
         # 3D scene plot for one frame
         viz.draw_calibration_scene(

@@ -672,8 +672,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if hull_equations is not None:
             eqs = xp.asarray(hull_equations, dtype=xp_float)
 
-            M_inv = invert_transform(M)
-            new_eqs = eqs @ M_inv
+            M_inv_T = xp.linalg.inv(M).T
+            new_eqs = (M_inv_T @ eqs.T).T
 
             normals = new_eqs[:, :3]
             norms = xp.linalg.norm(normals, axis=1, keepdims=True)
@@ -1985,12 +1985,13 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         else:
             raise ValueError(f"Unknown target: {target}")
 
-        self.transform(invert_transform(M))
+        T_old2new = invert_transform(M)
+        self.transform(T_old2new)
 
         self.metadata['origin'] = orig_desc
         self.metadata['axes'] = systems_axes_desc.get(self.metadata.get('coordinate_system', 'lucida'), 'unknown')
 
-        return M if return_transform else None
+        return T_old2new if return_transform else None
 
     @mutates
     def reorient(self, direction: ArrayLike, up: ArrayLike = (0, 0, 1)):
