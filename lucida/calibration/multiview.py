@@ -45,6 +45,7 @@ class MultiviewSample:
     frame_idx: int
     cam_indices: xp.ndarray      # Indices of the subset of cameras that saw the board (C,)
     T_o2c: xp.ndarray            # Poses in those cameras (C, 4, 4)
+    pnp_errors: xp.ndarray       # Euclidian RMSE from solve_pnp for each view
 
     image_points: xp.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
 
@@ -323,11 +324,17 @@ class MultiviewCalibrationTool:
         T_c2w_known = self.rig.T_c2w[active_indices[is_known]]
         T_o2c_known = sample.T_o2c[is_known]
 
+        # Get pno errors to weight the quaternion averaging
+        pnp_errors = sample.pnp_errors[is_known]
+
         T_o2w_votes = T_c2w_known @ T_o2c_known
 
         # Consensus & disambiguation
         T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_known, T_o2c_known)
-        T_o2w = self._consensus_poses_strict(T_o2w_votes)
+
+        # TODO: evaluate better these two options
+        # T_o2w = self._consensus_poses_strict(T_o2w_votes)
+        T_o2w = self._consensus_poses_strict(T_o2w_votes, pnp_errors=pnp_errors)
 
         if T_o2w is None:
             return
@@ -368,6 +375,8 @@ class MultiviewCalibrationTool:
 
                 # T_c2w_detected[i] is the new world position for camera cam_idx
                 self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
+
+                # TODO: Maybe a running average would be better than overwriting here ??
 
         # Store for BA with rolling buffer management
         if len(self._samples_stack) == self._samples_stack.maxlen:
@@ -726,12 +735,14 @@ class MultiviewCalibrationTool:
         frame_indices = np.zeros(n_C, dtype=np.int32)
         cam_indices = np.zeros(n_C, dtype=np.int32)
         T_o2c = np.zeros((n_C, 4, 4), dtype=np.float32)
+        pnp_errors = np.zeros(n_C, dtype=np.float32)
 
         pts_list = []
         for i, obs in enumerate(observations):
             frame_indices[i] = obs.frame_idx
             cam_indices[i] = obs.cam_index
             T_o2c[i, :, :] = obs.T_o2c
+            pnp_errors[i] = obs.pnp_rms
             pts_list.append(xp.asarray(obs.detection.image_points))
 
         image_points = xp.stack(pts_list, axis=0)  # (n_C, N, 2)
@@ -740,7 +751,8 @@ class MultiviewCalibrationTool:
             frame_idx=int(frame_indices[0]),
             cam_indices=cam_indices,
             T_o2c=T_o2c,
-            image_points=image_points
+            image_points=image_points,
+            pnp_errors=pnp_errors
         )
 
     def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
@@ -794,22 +806,34 @@ class MultiviewCalibrationTool:
 
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
-    def _consensus_poses_strict(self, T_o2w_votes: xp.ndarray) -> Optional[xp.ndarray]:
+    def _consensus_poses_strict(self,
+            T_o2w_votes: xp.ndarray,
+            pnp_errors: Optional[xp.ndarray] = None
+        ) -> Optional[xp.ndarray]:
 
         r, t = decompose_transform_matrix(T_o2w_votes)
-        qt = xp.concatenate([quaternion_from_vector(r), t], axis=1)
+        q = quaternion_from_vector(r)
+
+        if pnp_errors is not None:
+            weights = 1.0 / (pnp_errors + 1e-6)
+            weights /= xp.sum(weights)
+        else:
+            weights = None
+
+        qt = xp.concatenate([q, t], axis=1)
 
         q_avg, t_avg, success = average_qtposes(
             qt_stack=qt,
             thresh_radians=self._angular_thresh_rad,
             thresh_distance=self._translational_thresh,
+            weights=weights,
             iters=3
         )
-
         if not success:
             logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
                          f" object pose among {qt.shape[0]} views.")
             return None
+
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
     def _validate_frame_quality(self, sample: MultiviewSample, T_o2w: xp.ndarray, T_c2w_new: xp.ndarray) -> bool:

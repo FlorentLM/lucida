@@ -1,8 +1,12 @@
 from functools import partial
 from typing import Tuple, Optional, Dict
+
+import numpy as np
+from scipy.spatial import ConvexHull
+
 from .backend import jit, xp, lax, USE_JAX, vmap, _tiny, xp_float
 from .ops import homogenize
-from .metrics import quaternion_distance, safe_nanmean
+from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
 @jit
@@ -355,6 +359,7 @@ def average_qtposes(
         qt_stack: xp.ndarray,
         thresh_radians: float = xp.pi / 6.0,
         thresh_distance: float = 1.0,
+        weights: Optional[xp.ndarray] = None,
         iters: int = 3
 ) -> Tuple[xp.ndarray, xp.ndarray, bool]:
     """
@@ -365,6 +370,7 @@ def average_qtposes(
         qt_stack: Stack of poses (N, 7), where each row is [qx, qy, qz, qw, tx, ty, tz]
         thresh_radians: Max angular distance (radians) for a sample to be considered an inlier
         thresh_distance: Max Euclidean distance for a sample to be considered an inlier
+        weights: Optional weights for each quaternion (N,). Defaults to uniform.
         iters: Number of IRLS iterations
 
     Returns:
@@ -375,7 +381,10 @@ def average_qtposes(
 
     # Clean data
     finite_mask = xp.all(xp.isfinite(qt_stack), axis=1)
-    weights_init = finite_mask.astype(xp.float32)
+
+    if weights is not None:
+        weights = xp.array(weights, dtype=xp_float)
+    weights_init = finite_mask.astype(xp_float) * weights
 
     quats = qt_stack[:, :4]
     trans = qt_stack[:, 4:]
@@ -473,79 +482,138 @@ def fit_plane(
     return centroid, normal
 
 
-@partial(jit, static_argnames=['method'])
-def compute_bounds(
+def estimate_volume(
         points3d: xp.ndarray,
         errors: Optional[xp.ndarray] = None,
-        error_threshold: float = 1.0,
-        method: str = 'iqr',  # 'iqr' or 'percentile'
+        error_threshold: float = 2.0,
+        method: str = 'iqr',
         percentile: float = 1.0,
-        iqr_factor: float = 1.5
-) -> Dict[str, xp.ndarray]:
+        iqr_factor: float = 1.5,
+        padding: float = 0.0
+) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray], Dict[str, Tuple[float, float]]]:
     """
-    Computes a bounding box in world coordinates from a cloud of 3D points.
-    Can optionally use the error per point. Reliability is determined by IQR or percentile method.
+    Compute a working volume (convex hull) from calibration points.
+    Performs statistical filtering (error + spatial) before computing the hull.
 
     Args:
-        points3d: Cloud of 3D points (..., 3)
-        errors: Error values. Can be (...,) matching points3d batch,
-                or have extra leading dimensions (views, ...,) to be averaged
-        error_threshold: Max mean error
-        method: Which method to use, IQR or percentile
-        percentile: Percentile to clip outliers when computing bounds, defaults to 1.0 (only used when method = 'percentile')
-        iqr_factor: Multiplier for IQR, defaults to 1.5 (only used when method = 'iqr')
+        points3d: (N, 3) 3D points
+        errors: (N,) or (C, N) Reprojection errors
+        error_threshold: Max allowed mean error
+        method: 'iqr' or 'percentile' for spatial outlier removal
+        percentile: Percentile to clip (0-100) if method='percentile'
+        iqr_factor: Multiplier for IQR if method='iqr'
+        padding: Fractional expansion of the hull (e.g. 0.05)
 
     Returns:
-        Dict with 'x', 'y', 'z' keys, each containing a (2,) array [min, max]
+        hull_equations: (F, 4) Array of plane equations [nx, ny, nz, offset], or None if failed
+        aabb: Dictionary {'x': (min, max), ...} representing the bounding box of the hull
     """
 
+    if points3d.ndim > 2:
+        points3d = points3d.reshape(-1, 3)
+
     if errors is None:
-        errors = xp.zeros(points3d.shape[:-1], dtype=points3d.dtype)
+        errors = xp.zeros(len(points3d))
+    elif errors.ndim > 1:
+        errors = safe_nanmean(errors, axis=0)
 
-    points_batch_ndim = points3d.ndim - 1
-    error_ndim = errors.ndim
+    # Error filtering
+    # numpy here because boolean indexing with dynamic shapes
+    p3d = xp.asarray(points3d)
+    errs = xp.asarray(errors)
 
-    if error_ndim > points_batch_ndim:
-        reduction_idx = tuple(range(error_ndim - points_batch_ndim))
-        mean_error = safe_nanmean(errors, axis=reduction_idx)
-    else:
-        mean_error = errors
+    mask_err = (errs < error_threshold) & xp.all(xp.isfinite(p3d), axis=-1)
+    valid_p3d = p3d[mask_err]
 
-    # mask: error is low and point coordinates are finite
-    reliable_mask = (mean_error < error_threshold) & xp.all(xp.isfinite(points3d), axis=-1)
+    if len(valid_p3d) < 4:
+        raise ValueError(f"Not enough points ({len(valid_p3d)}) under error threshold ({error_threshold}).")
 
-    pts_clean = xp.where(reliable_mask[..., None], points3d, xp.nan)
-
-    reduction_axes = tuple(range(pts_clean.ndim - 1))
-
-    # Check validity
-    count_valid = xp.sum(reliable_mask.astype(xp_float))
-    is_valid = count_valid >= 4
-
-    if method.lower() == 'percentile':
-        q_low, q_high = percentile, 100.0 - percentile
-        bounds = xp.nanpercentile(pts_clean, xp.array([q_low, q_high]), axis=reduction_axes)
-        mins, maxs = bounds[0], bounds[1]
-
-    elif method.lower() == 'iqr':
-        qs = xp.nanpercentile(pts_clean, xp.array([25.0, 75.0]), axis=reduction_axes)
-        q25, q75 = qs[0], qs[1]
+    # Spatial filtering
+    if method == 'iqr':
+        q25 = xp.nanpercentile(valid_p3d, 25, axis=0)
+        q75 = xp.nanpercentile(valid_p3d, 75, axis=0)
         iqr = q75 - q25
-        mins = q25 - iqr_factor * iqr
-        maxs = q75 + iqr_factor * iqr
-
+        low = q25 - iqr_factor * iqr
+        high = q75 + iqr_factor * iqr
+    elif method == 'percentile':
+        low = xp.nanpercentile(valid_p3d, percentile, axis=0)
+        high = xp.nanpercentile(valid_p3d, 100 - percentile, axis=0)
     else:
-        # Standard min/max
-        mins = xp.nanmin(pts_clean, axis=reduction_axes)
-        maxs = xp.nanmax(pts_clean, axis=reduction_axes)
+        low = xp.min(valid_p3d, axis=0)
+        high = xp.max(valid_p3d, axis=0)
 
-    def get_bounds(i):
-        b_min = xp.where(is_valid, mins[i], xp.nan)
-        b_max = xp.where(is_valid, maxs[i], xp.nan)
-        return xp.stack([b_min, b_max])
+    mask_spatial = xp.all((valid_p3d >= low) & (valid_p3d <= high), axis=-1)
+    inliers = valid_p3d[mask_spatial]
 
-    return {
-        'x': get_bounds(0),
-        'y': get_bounds(1),
-        'z': get_bounds(2)
-    }
+    if len(inliers) < 4:
+        raise ValueError("Spatial filtering removed too many points. Cannot compute hull.")
+
+    # Convex hull (Scipy / CPU)
+    inliers_np = np.asarray(inliers)
+    vertices = None
+
+    if padding > 0:
+        centroid = np.mean(inliers_np, axis=0)
+        inliers_np = centroid + (inliers_np - centroid) * (1.0 + padding)
+
+    try:
+        hull = ConvexHull(inliers_np)
+        hull_equations = xp.asarray(hull.equations)
+
+        vertices_np = inliers_np[hull.vertices]
+        vertices = xp.asarray(vertices_np)
+
+        min_v = np.min(vertices_np, axis=0)
+        max_v = np.max(vertices_np, axis=0)
+
+        aabb = {
+            'x': (float(min_v[0]), float(max_v[0])),
+            'y': (float(min_v[1]), float(max_v[1])),
+            'z': (float(min_v[2]), float(max_v[2]))
+        }
+
+    except Exception:
+        # Fallback if hull fails (collinear points, etc)
+        hull_vertices = None
+        vertices = inliers
+
+        min_v = safe_nanmin(inliers, axis=0)
+        max_v = safe_nanmax(inliers, axis=0)
+
+        if xp.all(xp.isfinite(min_v)) and xp.all(xp.isfinite(max_v)):
+            aabb = {
+                'x': (float(min_v[0]), float(max_v[0])),
+                'y': (float(min_v[1]), float(max_v[1])),
+                'z': (float(min_v[2]), float(max_v[2]))
+            }
+        else:
+            aabb = {}
+
+    return vertices, hull_equations, aabb
+
+
+@jit
+def check_hull_inclusion(
+        points3d: xp.ndarray,
+        hull_equations: xp.ndarray
+) -> xp.ndarray:
+    """
+    Checks if points are inside a convex hull defined by plane equations.
+
+    Args:
+        points3d: (..., 3) Points to check
+        hull_equations: (F, 4) Plane equations [nx, ny, nz, offset]
+
+    Returns:
+        Boolean mask (...,)
+    """
+
+    normals = hull_equations[:, :3]
+    offsets = hull_equations[:, 3]
+
+    projections = xp.matmul(points3d, normals.T)
+
+    distances = projections + offsets
+
+    # Check if all distances are <= 0 (with tiny epsilon for float noise)
+    return xp.all(distances <= 1e-5, axis=-1)

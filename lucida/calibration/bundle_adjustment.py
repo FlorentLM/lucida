@@ -483,7 +483,7 @@ def _get_bounds(spec, images_sizes_wh):
 
         # This works well for our Basler cameras + Basler 50 mm lenses + 10 mm extender rings
         k_lim = 0.1
-        p_lim = 0.005
+        p_lim = 0.05
         k_higher = 0.05
 
         # Generic bounds that should work for most industrial lenses
@@ -748,7 +748,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
     depth_violation = jnp.maximum(0.0, near_plane - z_depths)
 
     # Weight this heavily so the optimizer prioritizes validity over pixel error
-    depth_penalty = depth_violation * 100.0 * points_weights
+    depth_penalty = depth_violation * 1000.0 * points_weights
 
     # We only care about this for points that *should* be visible
     # (points_weights already contains the visibility mask from inputs)

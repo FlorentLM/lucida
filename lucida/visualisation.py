@@ -8,6 +8,7 @@ from matplotlib.colors import LinearSegmentedColormap
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 from mpl_toolkits.axes_grid1 import make_axes_locatable
+from scipy.spatial import ConvexHull, QhullError
 
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
@@ -213,6 +214,48 @@ def draw_covariance(
         Z_viz = xyz_viz[:, 2].reshape(sh)
 
         ax.plot_wireframe(X_viz, Y_viz, Z_viz, color=color, alpha=alpha, linewidth=0.5)
+
+    ax = _finalize_plot(ax, title)
+    return ax
+
+
+def draw_convex_hull(
+        vertices: ArrayLike,
+        color: str = '#96d895',
+        alpha: float = 0.1,
+        title: Optional[str] = None,
+        view_transform: Optional[ArrayLike] = None,
+        ax: Optional[Axes3D] = None
+) -> Axes3D:
+    """Draws the convex hull defined by a set of vertices."""
+
+    ax = _init_plot(ax)
+
+    verts_world = np.asarray(vertices)
+    if len(verts_world) < 4:
+        return ax
+
+    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+
+    # Transform vertices to visualisation frame
+    verts_viz = np.asarray(transform_points(verts_world, view_transform))
+
+    try:
+        # Compute Convex Hull on the visualisation vertices
+        hull = ConvexHull(verts_viz)
+
+        triangles = verts_viz[hull.simplices]
+
+        poly = Poly3DCollection(triangles, facecolors=color, linewidths=1, edgecolors=color, alpha=alpha)
+        ax.add_collection3d(poly)
+
+        ax.scatter(verts_viz[:, 0], verts_viz[:, 1], verts_viz[:, 2],
+                   color=color, marker='.', s=10, alpha=0.5)
+
+    except QhullError:
+        # if points are coplanar or degenerate just draw points
+        ax.scatter(verts_viz[:, 0], verts_viz[:, 1], verts_viz[:, 2],
+                   color=color, marker='x', s=20, label='Hull vertices (degenerate)')
 
     ax = _finalize_plot(ax, title)
     return ax
@@ -632,15 +675,22 @@ def draw_calibration_scene(
     center_point = rig.convergence_point
     viz_depths = rig.depths * frustum_scale
 
-    volume_aabb = working_volume or rig.metadata.get('working_volume', None)
+    volume_data = working_volume or rig.metadata.get('working_volume', None)
 
-    if volume_aabb is not None:
-        draw_aabb(
-            volume_aabb,
-            center_point=center_point,
-            view_transform=T_view,
-            ax=ax
-        )
+    if volume_data is not None:
+        if 'vertices' in volume_data:
+            draw_convex_hull(
+                volume_data['vertices'],
+                view_transform=T_view,
+                ax=ax
+            )
+        else:
+            draw_aabb(
+                volume_data['aabb'],
+                center_point=center_point,
+                view_transform=T_view,
+                ax=ax
+            )
 
     if points3d is not None:
         draw_points(

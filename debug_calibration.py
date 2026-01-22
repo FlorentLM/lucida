@@ -11,8 +11,8 @@ from lucida import utils
 
 FOLDER = 'Desktop/3d_ant_data/240905-1616/calibration'
 FRAME = None
-# METHOD = 'worst_frame'
-METHOD = ''
+METHOD = 'worst_frame'
+# METHOD = ''
 
 ##
 

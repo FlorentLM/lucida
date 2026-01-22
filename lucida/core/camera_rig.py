@@ -16,7 +16,6 @@ from lucida.geometry import (
     fundamental_matrix,
     reprojection_metrics,
     intersect_rays,
-    compute_bounds,
     align_rigid,
     lookat_matrix,
     rotation_matrix,
@@ -28,7 +27,7 @@ from lucida.geometry import (
     project_to_views,
     project_to_views_multi,
     project_object_to_views,
-    triangulate_linear, px_to_norm,
+    triangulate_linear, px_to_norm, estimate_volume, check_hull_inclusion,
 )
 
 
@@ -619,33 +618,69 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     def _transform_working_volume(self, M: xp.ndarray):
         """
-        Internal helper to transform the working volume AABB.
-        Since rotating an AABB creates a non-aligned box, this re-computes
-        the tightest AABB encompassing the transformed corners.
+        Internal helper to transform the working volume metadata (Hull Vertices, AABB, and Plane Equations).
+        Args:
+             M: The 4x4 transformation matrix applied to the points
         """
-        # TODO: Might make more sense to always store the 8 corners? Bit verbose in the toml though...
 
-        wv = self.metadata['working_volume']
+        wv = self.metadata.get('working_volume')
+        if not wv:
+            return
 
-        # Reconstruct the 8 corners of the current AABB
-        x, y, z = wv['x'], wv['y'], wv['z']
-        corners = xp.array([
-            [x[0], y[0], z[0]], [x[1], y[0], z[0]], [x[0], y[1], z[0]], [x[1], y[1], z[0]],
-            [x[0], y[0], z[1]], [x[1], y[0], z[1]], [x[0], y[1], z[1]], [x[1], y[1], z[1]],
-        ], dtype=xp_float)
+        verts = wv.get('vertices')
+        if verts is not None:
+            verts = xp.asarray(verts, dtype=xp_float)
+            new_verts = transform_points(verts, M)
 
-        # Transform the corner points
-        new_corners = transform_points(corners, M)
+            wv['vertices'] = new_verts.tolist()
 
-        # Compute the new AABB
-        mins = xp.min(new_corners, axis=0)
-        maxs = xp.max(new_corners, axis=0)
+            # Recompute AABB from new vertices
+            mins = xp.min(new_verts, axis=0)
+            maxs = xp.max(new_verts, axis=0)
 
-        self.metadata['working_volume'] = {
-            'x': (float(mins[0]), float(maxs[0])),
-            'y': (float(mins[1]), float(maxs[1])),
-            'z': (float(mins[2]), float(maxs[2]))
-        }
+            # Update AABB
+            wv['aabb'] = {
+                'x': (float(mins[0]), float(maxs[0])),
+                'y': (float(mins[1]), float(maxs[1])),
+                'z': (float(mins[2]), float(maxs[2]))
+            }
+
+        else:
+            aabb = wv.get('aabb')
+            if aabb is not None:
+                # if no vertices stored, transform AABB corners
+                # (but obviously box grows with every rotation)
+                x, y, z = aabb['x'], aabb['y'], aabb['z']
+
+                corners = xp.array([
+                    [x[0], y[0], z[0]], [x[1], y[0], z[0]], [x[0], y[1], z[0]], [x[1], y[1], z[0]],
+                    [x[0], y[0], z[1]], [x[1], y[0], z[1]], [x[0], y[1], z[1]], [x[1], y[1], z[1]],
+                ], dtype=xp_float)
+
+                new_verts = transform_points(corners, M)
+                mins = xp.min(new_verts, axis=0)
+                maxs = xp.max(new_verts, axis=0)
+
+                # Update AABB
+                wv['aabb'] = {
+                    'x': (float(mins[0]), float(maxs[0])),
+                    'y': (float(mins[1]), float(maxs[1])),
+                    'z': (float(mins[2]), float(maxs[2]))
+                }
+
+        hull_equations = wv.get('hull_equations')
+        if hull_equations is not None:
+            eqs = xp.asarray(hull_equations, dtype=xp_float)
+
+            M_inv = invert_transform(M)
+            new_eqs = eqs @ M_inv
+
+            normals = new_eqs[:, :3]
+            norms = xp.linalg.norm(normals, axis=1, keepdims=True)
+
+            new_eqs = new_eqs / (norms + 1e-12)
+
+            wv['hull_equations'] = new_eqs.tolist()
 
     def _volume_padding(self, bounds: Dict[str, Tuple[float, float]], padding: float) -> Dict[str, Tuple[float, float]]:
         if padding <= 0:
@@ -989,14 +1024,6 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None])
         return xp.concatenate((frustum_bases, self.centers[:, None, :]), axis=1)
-
-    @synced_property
-    def working_volume(self) -> Optional[Dict[str, Tuple[float, float]]]:
-        """
-        Returns the bounding box of the calibrated working volume.
-        Returns None if no volume has been set.
-        """
-        return self.metadata.get('working_volume')
 
     # ──────────────── Plural accessors for clarity ────────────────
 
@@ -1528,13 +1555,14 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points3d: Optional[ArrayLike] = None,
             weights: Optional[ArrayLike] = None,
             errors: Optional[ArrayLike] = None,
-            error_threshold: float = 1.5,
+            error_threshold: float = 2.0,
             method: str = 'iqr',
             percentile: float = 1.0,
-            iqr_factor: float = 1.5
+            iqr_factor: float = 1.5,
+            padding: float = 0.05
     ):
         """
-        Computes and stores the calibrated working volume to the rig metadata.
+        Computes and stores the working volume (convex hull) to the rig metadata.
         Filters outliers based on reprojection error and statistical distribution.
 
         Args:
@@ -1555,113 +1583,183 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         elif points2d is not None:
             p3d = self.triangulate(points2d, weights=weights)
         else:
-            # Geometric fallback
-            p3d = self.convergence_point[None, :] if self.is_convergent else \
-                self.centers + (self.forwards * self.depths[:, None])
+            raise ValueError("Must provide either points3d or points2d.")
 
         if errors is not None:
             errs = xp.asarray(errors)
-
         elif points2d is not None:
-            # Only compute metrics if we have points2d but no pre-computed errors
+            # quick metric calc without commit
             metrics = self.compute_metrics(points2d, p3d, per_point=True, commit=False)
             errs = metrics['mre_per_point']
         else:
             errs = None
 
-        bounds_dict = compute_bounds(
+        vertices, hull_eqs, aabb = estimate_volume(
             points3d=p3d,
             errors=errs,
             error_threshold=error_threshold,
             method=method,
             percentile=percentile,
-            iqr_factor=iqr_factor
+            iqr_factor=iqr_factor,
+            padding=padding
         )
 
-        serialized_bounds = {
-            ax: (float(b[0]), float(b[1])) for ax, b in bounds_dict.items()
+        self.metadata['working_volume'] = {
+            'threshold': float(error_threshold),
+            'method': method,
+            'padding': float(padding)
         }
-        self.metadata['working_volume'] = serialized_bounds
-        self.metadata['working_volume_threshold'] = error_threshold
+
+        if vertices is not None:
+            self.metadata['working_volume']['hull_vertices'] = vertices.tolist()
+        if hull_eqs is not None:
+            self.metadata['working_volume']['hull_equations'] = hull_eqs.tolist()
+        if aabb:
+            self.metadata['working_volume']['aabb'] = aabb
+
         self._touch()
 
     @synchronized
-    def rig_bounds(self, padding: float = 0.0, method: str = 'minmax') -> Dict[str, Tuple[float, float]]:
+    def is_inside_volume(self, points3d: ArrayLike) -> xp.ndarray:
         """
-        Computes the bounding box encompassing all the cameras.
+        Checks if points are inside the working volume.
+        Uses convex hull if available, falls back to AABB, then defaults to True.
+        """
+
+        points3d = xp.asarray(points3d)
+
+        wv = self.metadata.get('working_volume', None)
+        if not wv:
+            return xp.ones(points3d.shape[:-1], dtype=bool)
+
+        # Fast pass: AABB check
+        aabb = wv.get('aabb')
+        mask_aabb = None
+        if aabb:
+            x, y, z = points3d[..., 0], points3d[..., 1], points3d[..., 2]
+            mask_aabb = (x >= aabb['x'][0]) & (x <= aabb['x'][1]) & \
+                        (y >= aabb['y'][0]) & (y <= aabb['y'][1]) & \
+                        (z >= aabb['z'][0]) & (z <= aabb['z'][1])
+
+            hull_eqs = wv.get('hull_equations')
+            if hull_eqs is None:
+                return mask_aabb
+
+        # Precise pass: convex hull equations
+        hull = xp.asarray(wv['hull_equations'], dtype=xp_float)
+        mask_hull = check_hull_inclusion(points3d, hull)
+
+        if mask_aabb is not None:
+            return mask_aabb & mask_hull
+
+        return mask_hull
+
+    @synchronized
+    def rig_bounds(self, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
+        """
+        Computes the AABB encompassing all camera centers.
 
         Args:
             padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
-            method: 'iqr', 'percentile' or 'minmax'. Defaults to 'minmax'.
+
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
+        if not self._cameras:
+            return {'x': (0.0, 0.0), 'y': (0.0, 0.0), 'z': (0.0, 0.0)}
 
-        # Treats camera centers as a point cloud with 0 error
-        bounds = compute_bounds(self.centers, method=method)
+        centers = self.centers
+        min_v = xp.min(centers, axis=0)
+        max_v = xp.max(centers, axis=0)
 
-        res = {ax: (float(bounds[ax][0]), float(bounds[ax][1])) for ax in 'xyz'}
-        return self._volume_padding(res, padding)
+        bounds = {
+            'x': (float(min_v[0]), float(max_v[0])),
+            'y': (float(min_v[1]), float(max_v[1])),
+            'z': (float(min_v[2]), float(max_v[2]))
+        }
+        return self._volume_padding(bounds, padding)
 
     @synchronized
-    def subject_bounds(self, points3d: Optional[ArrayLike] = None, padding: float = 0.0) -> Dict[str, Tuple[float, float]]:
+    def subject_bounds(self,
+            points3d: Optional[ArrayLike] = None,
+            padding: float = 0.0
+        ) -> Dict[str, Tuple[float, float]]:
         """
-        Returns the bounding box of the scene content.
+        Returns the AABB of the subject/scene content.
 
         Priority:
-            1. The working volume (calibrated space) if it exists
+            1. The rig's working volume (calibrated space) if it exists
             2. Bounding box of provided 'points3d'
             3. Geometric fallback (convergence point or forward-projected centers)
 
         Args:
-            points3d: Optional. Points to use in case the working volume is not set
-            padding: Fractional padding to add (e.g. 0.1 for 10% expansion)
+            points3d: Optional, points to use in case the working volume is not set
+            padding: Fractional padding to add to the volume
         """
 
-        # Use cached volume if it exists
-        if 'working_volume' in self.metadata:
-            return self.metadata['working_volume']
+        aabb = self.metadata.get('working_volume', {}).get('aabb')
+        if aabb:
+            return self._volume_padding(aabb, padding)
 
         self._ensure_synced()
 
         if points3d is not None:
             p3d = xp.asarray(points3d)
+            valid = xp.all(xp.isfinite(p3d), axis=1)
+            if xp.any(valid):
+                p3d = p3d[valid]
+                min_v = xp.min(p3d, axis=0)
+                max_v = xp.max(p3d, axis=0)
+                bounds = {
+                    'x': (float(min_v[0]), float(max_v[0])),
+                    'y': (float(min_v[1]), float(max_v[1])),
+                    'z': (float(min_v[2]), float(max_v[2]))
+                }
+                return self._volume_padding(bounds, padding)
+
+        # Geometric fallback
+        if self.is_convergent:
+            # small box around convergence point
+            c = self.convergence_point
+            # estimate size based on camera distance
+            avg_dist = xp.mean(self.depths)
+            size = avg_dist * 0.2  # arbitrary 20% of depth
+            min_v = c - size
+            max_v = c + size
+
         else:
-            # Geometric fallback
-            if self.is_convergent:
-                p3d = self.convergence_point[None, :]
-            else:
-                p3d = self.centers + (self.forwards * self.depths[:, None])
+            # Divergent: project from cameras
+            p3d = self.centers + (self.forwards * self.depths[:, None])
+            min_v = xp.nanmin(p3d, axis=0)
+            max_v = xp.nanmax(p3d, axis=0)
 
-        bounds = compute_bounds(p3d, method='minmax')
-        res = {ax: (float(bounds[ax][0]), float(bounds[ax][1])) for ax in 'xyz'}
-
-        return self._volume_padding(res, padding)
+        bounds = {
+            'x': (float(min_v[0]), float(max_v[0])),
+            'y': (float(min_v[1]), float(max_v[1])),
+            'z': (float(min_v[2]), float(max_v[2]))
+        }
+        return self._volume_padding(bounds, padding)
 
     @synchronized
     def scene_bounds(
             self,
             points3d: Optional[ArrayLike] = None,
-            padding_rig: float = 0.0,
-            padding_subject: float = 0.0,
-            padding_scene: float = 0.0,
+            padding: float = 0.0
         ) -> Dict[str, Tuple[float, float]]:
         """
         Convenience method: Bounding box of the full scene (union of rig volume and working volume).
 
         Args:
             points3d: Optional. Passed down to subject_bounds in case the working volume is not set
-            padding_rig: Fractional padding to add to the rig volume
-            padding_subject: Fractional padding to add to the subject volume
-            padding_scene: Fractional padding to add to the union (scene volume)
+            padding: Fractional padding to add to the volume
 
         Returns:
             Dict with 'x', 'y', 'z' tuples (min, max)
         """
         self._ensure_synced()
 
-        rb = self.rig_bounds(padding=padding_rig)
-        sb = self.subject_bounds(points3d=points3d, padding=padding_subject)
+        rb = self.rig_bounds(padding=0.0)
+        sb = self.subject_bounds(points3d=points3d, padding=0.0)
 
         union_bounds = {}
         for axis in ['x', 'y', 'z']:
@@ -1669,7 +1767,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             high = max(rb[axis][1], sb[axis][1])
             union_bounds[axis] = (low, high)
 
-        return self._volume_padding(union_bounds, padding_scene)
+        return self._volume_padding(union_bounds, padding)
 
     # ──────────────── Translation/rotation ────────────────
 

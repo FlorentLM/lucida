@@ -363,8 +363,8 @@ def run_extrinsics_pipeline(
                 if frame_idx > 0 and (frame_idx // step) % 10 == 0:
                     cov = tool.current_coverage
                     cov_str = ", ".join([f"{c:.0f}%".rjust(4) for c in cov])
-                    print(f"\r[INFO] Frame {frame_idx} | BA Samples: {tool.sample_count} | Coverage: [{cov_str}]", end="",
-                          flush=True)
+                    print(f"\r[INFO] Frame {frame_idx} | BA Samples: {tool.sample_count} | Coverage: [{cov_str}]",
+                          end="", flush=True)
 
                 if tool.sample_count >= tool.min_samples:
                     if all(c >= min_coverage for c in tool.current_coverage):
