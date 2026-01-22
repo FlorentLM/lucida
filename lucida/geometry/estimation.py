@@ -509,13 +509,18 @@ def estimate_volume(
         aabb: Dictionary {'x': (min, max), ...} representing the bounding box of the hull
     """
 
+    p3d_shape = points3d.shape[:-1]
+
     if points3d.ndim > 2:
         points3d = points3d.reshape(-1, 3)
 
     if errors is None:
         errors = xp.zeros(len(points3d))
     elif errors.ndim > 1:
-        errors = safe_nanmean(errors, axis=0)
+        if errors.shape == p3d_shape:
+            errors = errors.reshape(-1)
+        else:
+            errors = safe_nanmean(errors, axis=0)
 
     # Error filtering
     # numpy here because boolean indexing with dynamic shapes
