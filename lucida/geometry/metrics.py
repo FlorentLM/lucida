@@ -86,8 +86,47 @@ def segment_distance(
     return xp.linalg.norm(points - closest, axis=-1)
 
 
+@jit
+def epipolar_line_distance(
+        points_src: xp.ndarray,
+        points_tgt: xp.ndarray,
+        F: xp.ndarray
+) -> xp.ndarray:
+    """
+    Point-to-epipolar-line distance using fundamental matrix.
+
+    Fast algebraic method. Computes distance from target point to the
+    epipolar line induced by the source point. Works on undistorted pixels.
+
+    Note: Unlike epipolar_distance_segment, this computes distance to the
+    infinite epipolar line, not a bounded segment. This is faster but doesn't
+    account for depth bounds.
+
+    Args:
+        points_src: Source points in undistorted pixels (..., 2)
+        points_tgt: Target points in undistorted pixels (..., 2)
+        F: Fundamental matrix from source to target camera (..., 3, 3)
+
+    Returns:
+        Distances in pixels (...,)
+    """
+
+    ones = xp.ones((*points_src.shape[:-1], 1), dtype=points_src.dtype)
+    p1_h = xp.concatenate([points_src, ones], axis=-1)
+    p2_h = xp.concatenate([points_tgt, ones], axis=-1)
+
+    # Epiline in target image: l = F @ p1
+    l = xp.einsum('...ij,...j->...i', F, p1_h)
+
+    # Distance = |p2 · l| / ||l[:2]||
+    num = xp.abs(xp.sum(p2_h * l, axis=-1))
+    denom = xp.linalg.norm(l[..., :2], axis=-1) + _tiny
+
+    return num / denom
+
+
 @partial(jit, static_argnames=['depth_range'])
-def epipolar_distance(
+def epipolar_segment_distance(
         points_px_src: xp.ndarray,
         points_px_tgt: xp.ndarray,
         T_w2c_src: xp.ndarray,

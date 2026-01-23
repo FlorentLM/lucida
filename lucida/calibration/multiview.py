@@ -550,7 +550,7 @@ class MultiviewCalibrationTool:
                         covariance_extrinsics=cov_extr,
                         radial_penalty=config.radial_penalty,
                         title=s + 1,
-                        tolerance=0.1
+                        tolerance=1e-5
                     )
 
                     if not success:

@@ -22,7 +22,7 @@ DEFAULT_INTRINSICS = Intrinsics.from_specs(
     image_size=(1440, 1080),    # Basler acA1440-220um is 1440 x 1080
     focal=62.5,                 # 50 + 10 + ~2.5 mm focus breathing
     pixel_pitch=3.45,           # Sony IMX273 sensor has 3.45 μm pixels
-    distortion_model='rational' # C23-5028-5M is pretty linear, 'simple' or even 'none' would probably be fine
+    distortion_model='simple'   # C23-5028-5M is pretty linear, 'simple' or even 'none' would probably be fine
 )
 
 RIG_FILE_NAME = "camera_rig.toml"
