@@ -333,8 +333,8 @@ class MultiviewCalibrationTool:
         T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_known, T_o2c_known)
 
         # TODO: evaluate better these two options
-        # T_o2w = self._consensus_poses_strict(T_o2w_votes)
-        T_o2w = self._consensus_poses_strict(T_o2w_votes, pnp_errors=pnp_errors)
+        T_o2w = self._consensus_poses_strict(T_o2w_votes)
+        # T_o2w = self._consensus_poses_strict(T_o2w_votes, pnp_errors=pnp_errors)
 
         if T_o2w is None:
             return
@@ -549,8 +549,7 @@ class MultiviewCalibrationTool:
                         covariance_intrinsics=cov_intr,
                         covariance_extrinsics=cov_extr,
                         radial_penalty=config.radial_penalty,
-                        title=s + 1,
-                        tolerance=1e-5
+                        title=s + 1
                     )
 
                     if not success:

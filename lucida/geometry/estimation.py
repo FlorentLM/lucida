@@ -381,10 +381,13 @@ def average_qtposes(
 
     # Clean data
     finite_mask = xp.all(xp.isfinite(qt_stack), axis=1)
+    finite_mask = finite_mask.astype(xp_float)
 
     if weights is not None:
         weights = xp.array(weights, dtype=xp_float)
-    weights_init = finite_mask.astype(xp_float) * weights
+        weights_init = finite_mask * weights
+    else:
+        weights_init = finite_mask
 
     quats = qt_stack[:, :4]
     trans = qt_stack[:, 4:]
