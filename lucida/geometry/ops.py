@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Tuple, Union
 from .backend import xp, _tiny, jit
 
 
@@ -166,3 +166,57 @@ def intersect_aabb(
     p_far = xp.where(mask, p_far, nan_v)
 
     return p_near, p_far, has_intersection
+
+
+@jit
+def intersect_ray_sphere(
+        ray_origins: xp.ndarray,
+        ray_directions: xp.ndarray,
+        sphere_center: xp.ndarray,
+        sphere_radius: Union[float, xp.ndarray]
+) -> Tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+    """
+    Computes the intersection points of rays with a sphere.
+
+    Args:
+        ray_origins: Ray origins (..., 3)
+        ray_directions: Ray directions (..., 3)
+        sphere_center: Sphere center coordinates (..., 3)
+        sphere_radius: Sphere radius (...,) or scalar
+
+    Returns:
+        p1: First intersection point (..., 3). NaN where no intersection.
+        p2: Second intersection point (..., 3). NaN where no intersection.
+        has_intersection: Boolean mask (...,) indicating valid hits.
+    """
+
+    v = ray_origins - sphere_center
+
+    a = xp.sum(ray_directions * ray_directions, axis=-1)
+    b = 2.0 * xp.sum(v * ray_directions, axis=-1)
+    c = xp.sum(v * v, axis=-1) - (sphere_radius ** 2)
+
+    discriminant = (b ** 2) - (4.0 * a * c)
+
+    has_intersection = discriminant >= 0
+
+    sqrt_delta = xp.sqrt(xp.maximum(discriminant, 0.0))
+
+    safe_2a = xp.where(a < _tiny, 1.0, 2.0 * a)
+    inv_2a = 1.0 / safe_2a
+
+    # Solutions for t
+    t1 = (-b - sqrt_delta) * inv_2a
+    t2 = (-b + sqrt_delta) * inv_2a
+
+    # Compute 3D points
+    p1 = ray_origins + t1[..., None] * ray_directions
+    p2 = ray_origins + t2[..., None] * ray_directions
+
+    nan_v = xp.full_like(p1, xp.nan)
+    mask_exp = has_intersection[..., None]
+
+    p1_out = xp.where(mask_exp, p1, nan_v)
+    p2_out = xp.where(mask_exp, p2, nan_v)
+
+    return p1_out, p2_out, has_intersection
