@@ -1364,10 +1364,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 distortion_model=self.distortion_model
             )
 
+        weights_subset = weights[idx] if weights is not None else weights
+
         return triangulate_linear(
             points_norm=pts2d_norm,
             T_w2c=self._T_stack[idx],
-            weights=weights[idx]
+            weights=weights_subset
         )
 
     @synchronized
