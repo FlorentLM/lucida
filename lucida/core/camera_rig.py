@@ -1367,7 +1367,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return triangulate_linear(
             points_norm=pts2d_norm,
             T_w2c=self._T_stack[idx],
-            weights=weights
+            weights=weights[idx]
         )
 
     @synchronized
