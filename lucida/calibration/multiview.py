@@ -164,7 +164,7 @@ class MultiviewCalibrationTool:
 
     def __repr__(self) -> str:
         refined = "Refined" if self._is_refined else "Online"
-        return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.samples_count}/{self.max_samples})>"
+        return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.sample_count}/{self.max_samples})>"
 
     def rebase_to_anchor(self, new_origin_cam: Union[str, int]):
         """Moves the world origin to a specific camera."""

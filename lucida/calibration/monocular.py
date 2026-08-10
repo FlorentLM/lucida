@@ -64,7 +64,7 @@ class MonocularCalibrationTool:
     def __repr__(self) -> str:
         status = "Init" if np.isinf(self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
         return (f"<{self.__class__.__name__} "
-                f"(cam='{self.camera.name}', samples={self.samples_count}/{self.max_samples}, {status})>")
+                f"(cam='{self.camera.name}', samples={self.sample_count}/{self.max_samples}, {status})>")
 
     def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
         """
