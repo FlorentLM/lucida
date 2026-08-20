@@ -201,7 +201,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         elif isinstance(cam, CameraModel):
             return id(cam) in self._iti.keys()
 
-    # ──────────────── Factory methods ────────────────
+    # Factory methods
 
     @classmethod
     def from_circular_layout(
@@ -366,7 +366,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         rig._ensure_synced()
         return rig
 
-    # ──────────────── Internal helpers ────────────────
+    # Internal helpers
 
     def _ensure_unique_name(self, cam: 'CameraModel', existing_names: set, default_idx: int):
         """
@@ -691,7 +691,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             res[axis] = (low - span * padding, high + span * padding)
         return res
 
-    # ──────────────── Main accessors ────────────────
+    # Main accessors
 
     @synchronized
     def get_index(self, key: Union['CameraModel', int, str]) -> int:
@@ -799,7 +799,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             temp = _del(self._F_matrix_cache, axis=0)
             self._F_matrix_cache = _del(temp, axis=1)
 
-    # ──────────────── Main properties ────────────────
+    # Main properties
 
     @synced_property
     def K(self) -> xp.ndarray:
@@ -872,7 +872,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # Force cache update since D_stack size might change
         self._ensure_synced()
 
-    # ──────────────── Derived properties ────────────────
+    # Derived properties
 
     @synced_property
     def F(self) -> Optional[xp.ndarray]:
@@ -891,7 +891,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             T_w2c_pair=(self.T[:, None], self.T[:, None])
         )
 
-    # ──────────────── Rig exclusive properties ────────────────
+    # Rig exclusive properties
 
     @synced_property
     def names(self) -> Tuple[str, ...]:
@@ -1025,7 +1025,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None])
         return xp.concatenate((frustum_bases, self.centers[:, None, :]), axis=1)
 
-    # ──────────────── Plural accessors for clarity ────────────────
+    # Plural accessors for clarity
 
     @synced_property
     def centers(self) -> xp.ndarray:
@@ -1057,7 +1057,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """Returns the Euclidean distance from each camera to a target (C,)."""
         return self._distance_to(target=target, source_override=self.centers)
 
-    # ──────────────── Repurposing / disabling singular versions ────────────────
+    # Repurposing / disabling singular versions
 
     pos = position = centre = center = centroid
 
@@ -1076,7 +1076,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """Returns the Euclidean distance from the rig's centroid to a target."""
         return self._distance_to(target=target, source_override=self.centroid)
 
-    # ──────────────── Stats and metrics ────────────────
+    # Stats and metrics
 
     @synced_property
     def rms(self) -> Optional[float]:
@@ -1233,7 +1233,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return metrics
 
-    # ──────────────── Full rig methods ────────────────
+    # Full rig methods
 
     @mutates
     def uniformize_intrinsics(self, method: str = 'median') -> None:
@@ -1771,7 +1771,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return self._volume_padding(union_bounds, padding)
 
-    # ──────────────── Translation/rotation ────────────────
+    # Translation/rotation
 
     @mutates
     def translate(self, translation: ArrayLike, relative: bool = False, local: bool = False):
@@ -2028,7 +2028,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         R_delta = R_end @ R_start.T
         self.rotate(R_delta, pivot=pivot)
 
-    # ──────────────── Coord changes ────────────────
+    # Coord changes
 
     @synchronized
     def to_coordinate_system(self, target: CoordinateSystem) -> 'CameraRig':
@@ -2123,7 +2123,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return cls(cameras=cameras)
 
-    # ──────────────── (De)serialisation and copy ────────────────
+    # (De)serialisation and copy
 
     @synchronized
     def to_dict(self) -> dict:

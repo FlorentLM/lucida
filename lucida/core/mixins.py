@@ -443,7 +443,7 @@ class IntrinsicsAccessorMixin(ABC):
         """Override in composite classes to sync before reads."""
         pass
 
-    # ──────────────── Abstract properties ────────────────
+    # Abstract properties
 
     @property
     @abstractmethod
@@ -463,7 +463,7 @@ class IntrinsicsAccessorMixin(ABC):
         """Returns (width, height) or array of shape (N, 2)."""
         pass
 
-    # ──────────────── Derived properties ────────────────
+    # Derived properties
 
     @synced_property
     def fx(self) -> Union[float, xp.ndarray]:
@@ -542,7 +542,7 @@ class IntrinsicsAccessorMixin(ABC):
     def _set_height(self, value):
         raise AttributeError("height is read-only on this object")
 
-    # ──────────────── Computed (read-only) ────────────────
+    # Computed (read-only)
 
     @synced_property
     def fov(self) -> Union[Tuple[float, float], xp.ndarray]:
@@ -590,14 +590,14 @@ class IntrinsicsAccessorMixin(ABC):
 
         return xp.stack([xs, ys], axis=-1)
 
-    # ──────────────── Aliases ────────────────
+    # Aliases
 
     central_point = AliasProperty('c')
     f_px = AliasProperty('f')
     focal_px = AliasProperty('f')
     field_of_view = AliasProperty('fov')
 
-    # ──────────────── Metrics ────────────────
+    # Metrics
 
     @property
     def rms(self) -> Optional[float]:
@@ -625,7 +625,7 @@ class IntrinsicsAccessorMixin(ABC):
         else:
             self.stats.pop('mre', None)
 
-    # ──────────────── Validity checks ────────────────
+    # Validity checks
 
     @property
     def _is_valid_intrinsics(self) -> bool:
@@ -653,7 +653,7 @@ class ExtrinsicsAccessorMixin(ABC):
         """Overridden in composite classes to sync before reads."""
         pass
 
-    # ──────────────── Abstract: T must be implemented ────────────────
+    # Abstract: T must be implemented
 
     @property
     @abstractmethod
@@ -661,7 +661,7 @@ class ExtrinsicsAccessorMixin(ABC):
         """World-to-Camera Matrix. Shape (4, 4) or (N, 4, 4)."""
         pass
 
-    # ──────────────── Derived properties (world-to-camera) ────────────────
+    # Derived properties (world-to-camera)
 
     @synced_property
     def R(self) -> xp.ndarray:
@@ -687,7 +687,7 @@ class ExtrinsicsAccessorMixin(ABC):
     def _set_rvec(self, value):
         raise AttributeError("rvec is read-only on this object")
 
-    # ──────────────── Derived properties (camera-to-world) ────────────────
+    # Derived properties (camera-to-world)
 
     @synced_property
     def T_c2w(self) -> xp.ndarray:
@@ -790,7 +790,7 @@ class ExtrinsicsAccessorMixin(ABC):
     def _set_up(self, value):
         raise AttributeError("up is read-only on this object")
 
-    # ──────────────── Methods ────────────────
+    # Methods
 
     def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
         self._before_read()
@@ -800,7 +800,7 @@ class ExtrinsicsAccessorMixin(ABC):
         self._before_read()
         return transform_points(xp.asarray(points3d), self.T_c2w)
 
-    # ──────────────── Static helpers for coord systems ────────────────
+    # Static helpers for coord systems
 
     @staticmethod
     def _matrix_to_system(T: ArrayLike, target: CoordinateSystem) -> xp.ndarray:
@@ -837,7 +837,7 @@ class ExtrinsicsAccessorMixin(ABC):
             return T_conversion[None, ...] @ T_w2c_source
         return T_conversion @ T_w2c_source
 
-    # ──────────────── Aliases ────────────────
+    # Aliases
 
     t = AliasProperty('tvec')
     r = AliasProperty('rvec')
@@ -848,7 +848,7 @@ class ExtrinsicsAccessorMixin(ABC):
     w2c = world_to_cam
     c2w = cam_to_world
 
-    # ──────────────── Metrics ────────────────
+    # Metrics
 
     @property
     def rms(self) -> Optional[float]:
@@ -876,7 +876,7 @@ class ExtrinsicsAccessorMixin(ABC):
         else:
             self.stats.pop('mre', None)
 
-    # ──────────────── Validity and state ────────────────
+    # Validity and state
 
     @property
     def _is_valid_extrinsics(self) -> bool:
@@ -886,7 +886,7 @@ class ExtrinsicsAccessorMixin(ABC):
     def _is_set_extrinsics(self) -> bool:
         return self._is_valid_extrinsics and not bool(xp.allclose(self.T, self._identity, atol=1e-6))
 
-    # ──────────────── Useful methods ────────────────
+    # Useful methods
 
     def _vector_to(
             self,

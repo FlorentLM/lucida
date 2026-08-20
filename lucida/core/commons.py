@@ -205,7 +205,7 @@ class SensorConverter:
         return best_name
 
 
-# ──────────────────────────────── Coordinates transformations ────────────────────────────────
+# Coordinates transformations
 
 
 # Matrices that convert from lucida to CoordinateSystems target
