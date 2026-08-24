@@ -1,7 +1,9 @@
 from copy import deepcopy
+from pathlib import Path
+from typing import Optional, Union, Any, Tuple
 import cv2
 import numpy as np
-from typing import Optional, Union, Any, Tuple
+import rtoml
 
 
 class ChessBoard:
@@ -137,6 +139,27 @@ class ChessBoard:
     def copy(self):
         return deepcopy(self)
 
+    def to_dict(self) -> dict:
+        return {
+            'type': 'chess',
+            'rows': self.rows,
+            'cols': self.cols,
+            'square_length': self.square_length,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'ChessBoard':
+        return cls(rows=data['rows'], cols=data['cols'], square_length=data['square_length'])
+
+    def save(self, path: Union[Path, str]):
+        """Saves the board definition to a TOML file."""
+        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
+
+    @classmethod
+    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard']:
+        """Loads a ChessBoard or CharucoBoard from a TOML file (type is read from the file)."""
+        return board_from_dict(rtoml.load(Path(path)))
+
 
 class CharucoBoard(ChessBoard):
 
@@ -188,6 +211,36 @@ class CharucoBoard(ChessBoard):
         h = self.rows * side_pixels + 2 * self.margin
         s = square_size_px if square_size_px else 1
         return self.to_opencv().generateImage((w * s, h * s), marginSize=self.margin, borderBits=self.padding)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d['type'] = 'charuco'
+        d['marker_size'] = self.markers_size
+        d['margin'] = self.margin
+        d['padding'] = self.padding
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'CharucoBoard':
+        return cls(
+            rows=data['rows'], cols=data['cols'], square_length=data['square_length'],
+            marker_size=data.get('marker_size', 4),
+            margin=data.get('margin', 1),
+            padding=data.get('padding', 1),
+        )
+
+
+def board_from_dict(data: dict) -> Union['ChessBoard', 'CharucoBoard']:
+    """
+    Simply dispatches a board dict (from a standalone file, or a nested table like
+    CameraRig.metadata['board']) to ChessBoard or CharucoBoard based on its 'type' key.
+    """
+    board_type = data.get('type', 'chess')
+    if board_type == 'charuco':
+        return CharucoBoard.from_dict(data)
+    if board_type == 'chess':
+        return ChessBoard.from_dict(data)
+    raise ValueError(f"Unknown board type '{board_type}'")
 
 
 ##
