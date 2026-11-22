@@ -5,6 +5,8 @@ from lucida import DistortionModel
 from lucida.core.commons import dist_coeffs_names
 
 
+# TODO: Maybe make Covariance a class...
+
 def covariance_to_correlation(cov: np.ndarray) -> np.ndarray:
     """Converts a covariance matrix to a correlation matrix."""
 
