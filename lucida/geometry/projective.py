@@ -325,7 +325,7 @@ def remove_distortion(
         pred = apply_distortion(guess, D, distortion_model)
         error = points_norm_dist - pred
         new_guess = guess + error
-        max_err = xp.max(xp.abs(error))
+        max_err = xp.max(xp.where(xp.isfinite(error), xp.abs(error), 0.0))
         return i + 1, new_guess, max_err
 
     _, result, _ = lax.while_loop(cond_fun, body_fun, init_val)
