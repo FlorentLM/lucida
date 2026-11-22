@@ -198,6 +198,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             else:
                 raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
         self._T = set_at(self._T, (slice(3), slice(3)), arr)
+        self._T_c2w = invert_transform(self._T)
 
     @mutates
     def _set_tvec(self, value: ArrayLike):
@@ -206,6 +207,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         if arr.size != 3:
             raise ValueError(f"Translation vector must have 3 elements, got {arr.size}")
         self._T = set_at(self._T, (slice(3), 3), arr)
+        self._T_c2w = invert_transform(self._T)
 
     @mutates
     def _set_rvec(self, value: ArrayLike):
