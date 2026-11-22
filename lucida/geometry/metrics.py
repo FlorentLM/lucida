@@ -270,6 +270,14 @@ def reprojection_metrics(
     variance = (rms_euclidean ** 2) - (mre ** 2)
     std = xp.sqrt(xp.maximum(variance, 0.0))
 
+    # Nothing to measure: inf error
+    has_data = total_count > 0
+
+    rms_euclidean = xp.where(has_data, rms_euclidean, xp.inf)[()]
+    rms_component = xp.where(has_data, rms_component, xp.inf)[()]
+    mre = xp.where(has_data, mre, xp.inf)[()]
+    std = xp.where(has_data, std, xp.nan)[()]
+
     results = {
         'rms': rms_euclidean,
         'rms_euclidean': rms_euclidean,
