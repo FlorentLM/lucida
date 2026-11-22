@@ -404,6 +404,52 @@ def calibrate_camera(
         return CalibrateCameraResult(success=False, error_message=error_msg)
 
 
+def plausible_intrinsics(
+        K: np.ndarray,
+        K_ref: np.ndarray,
+        image_size_wh: np.ndarray,
+        max_f_ratio: float = 2.0,
+        max_pp_frac: float = 0.5,
+    ) -> Union[bool, np.ndarray]:
+    """
+    Check an estimated camera matrix/matrices against a reference
+
+    Args:
+        - K: Newly estimated camera matrix/matrices, (3, 3) or (C, 3, 3)
+        - K_ref: Reference camera matrix/matrices, same shape as K
+        - image_size_wh: (width, height), or (C, 2) for a stack of cameras
+        - max_f_ratio: Max allowed ratio between new and reference focal length
+        - max_pp_frac: Max allowed drift for principal point (fraction of image width/height)
+
+    Returns:
+        True/False, or (C,) bool array for a stack of cameras.
+    """
+
+    K = np.asarray(K)
+    K_ref = np.asarray(K_ref)
+    image_size_wh = np.asarray(image_size_wh)
+
+    single_cam = (K.ndim == 2)
+
+    if single_cam:
+        K = K[None]
+        K_ref = K_ref[None]
+        image_size_wh = image_size_wh[None]
+
+    f_new = (K[:, 0, 0] + K[:, 1, 1]) / 2.0
+    f_ref = (K_ref[:, 0, 0] + K_ref[:, 1, 1]) / 2.0
+
+    ratio = f_new / f_ref
+    focal_ok = (ratio <= max_f_ratio) & (ratio >= 1.0 / max_f_ratio)
+
+    cx_drift = np.abs(K[:, 0, 2] - K_ref[:, 0, 2]) / image_size_wh[:, 0]
+    cy_drift = np.abs(K[:, 1, 2] - K_ref[:, 1, 2]) / image_size_wh[:, 1]
+    pp_ok = (cx_drift <= max_pp_frac) & (cy_drift <= max_pp_frac)
+
+    ok = focal_ok & pp_ok
+    return bool(ok[0]) if single_cam else ok
+
+
 class CoverageMonitor:
     """
     Tracks distribution of detected points.

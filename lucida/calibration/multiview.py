@@ -12,7 +12,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import covariance_from_std
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment
-from lucida.calibration.calib_commons import solve_pnp, CoverageMonitor, Detection
+from lucida.calibration.calib_commons import solve_pnp, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
@@ -591,6 +591,22 @@ class MultiviewCalibrationTool:
                     distortion_model=self.rig.distortion_model
                 )
                 points3d = points3d_flat.reshape(P, N, 3)  # (P, N, 3)
+
+                plausible = plausible_intrinsics(
+                    K=current_K,
+                    K_ref=initial_K,
+                    image_size_wh=img_sizes_wh,
+                    max_f_ratio=self.profile.guard_focal_ratio,
+                    max_pp_frac=self.profile.guard_pp_frac
+                )
+
+                if not np.all(plausible):
+                    bad = [self.rig.get_name(i) for i, ok in enumerate(np.atleast_1d(plausible)) if not ok]
+
+                    logger.error(f"[BA] Rejected result: implausible intrinsics vs. reference for {bad} "
+                                 f"(focal_ratio<={self.profile.guard_focal_ratio}, "
+                                 f"pp_frac<={self.profile.guard_pp_frac}).")
+                    return False
 
                 # Compute comprehensive metrics with residuals and parallax
                 metrics = reprojection_metrics(

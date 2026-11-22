@@ -8,7 +8,7 @@ from lucida.geometry.backend import xp
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, CoverageMonitor, Detection
+from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +214,21 @@ class MonocularCalibrationTool:
         elif self._check_new_rmse(new_rms_per_view):
             update = True
             logger.info(f"[{self.camera.name}] Updated intrinsics (Better RMSE/Stability).")
+
+        if update and self._initial_intrinsics.is_set:
+
+            is_plausible = plausible_intrinsics(
+                K=calib_results.K,
+                K_ref=self._initial_intrinsics.K,
+                image_size_wh=self.camera.image_size,
+                max_f_ratio=self.profile.guard_focal_ratio,
+                max_pp_frac=self.profile.guard_pp_frac
+            )
+
+            if not is_plausible:
+                logger.warning(f"[{self.camera.name}] Rejected new intrinsics: implausible vs. reference "
+                                f"(focal_ratio<={self.profile.guard_focal_ratio}, pp_frac<={self.profile.guard_pp_frac}).")
+                update = False
 
         if update:
             with self.camera.intrinsics.locked():
