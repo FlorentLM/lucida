@@ -1767,3 +1767,5 @@ if __name__ == '__main__':
     print("\nRunning calibration tests...\n")
     test_multiview_rebase_and_anchor()
     print("\n✓ All calibration tests passed!")
+
+    # TODO: Detector tests

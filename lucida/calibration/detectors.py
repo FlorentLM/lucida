@@ -24,12 +24,15 @@ class ChessboardDetector:
         # classic chessboard detection is much slower than charuco so we kinda have to downsample
         self._downsample_size = downsample_size
 
+        self._max_irregularity = 0.1    # board is redetected at full resolution if error > this  # TODO: time it online
+
         self._detection_flags = (
                 cv2.CALIB_CB_ADAPTIVE_THRESH |
                 cv2.CALIB_CB_NORMALIZE_IMAGE |
                 cv2.CALIB_CB_FAST_CHECK |   # quickly dismisses frames with no board in view
                 cv2.CALIB_CB_FILTER_QUADS   # pre‐filters candidate quads before full points grouping
         )
+
         self._win_size = (11, 11)
         self._zero_zone = (-1, -1)
         self._subpix_criteria: Tuple[int, int, float] = (
@@ -41,15 +44,83 @@ class ChessboardDetector:
     def __repr__(self) -> str:
         return f"<{self.__class__.__name__} target={self._board!r}>"
 
-    def detect(
-            self,
-            frame: ArrayLike,
-            refine_points: bool = False,
-            **kwargs
+    def _find_corners(self, frame: np.ndarray, max_size: Optional[int], flags: int) -> Optional[np.ndarray]:
+        """
+        Find board points on the frame downsampled to max_size (None = full res)
+        """
+        h_full, w_full = frame.shape[:2]
+        max_dim = max(h_full, w_full)
+        scale = max_size / float(max_dim) if max_size is not None and max_dim > max_size else 1.0
+
+        if scale < 1.0:
+            new_w = int(w_full * scale)
+            new_h = int(h_full * scale)
+            frame_small = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        else:
+            new_w, new_h = w_full, h_full
+            frame_small = frame
+
+        found, points = cv2.findChessboardCorners(frame_small, self._n_inner_size, flags=flags)
+        if not found:
+            return None
+
+        points = points.reshape(-1, 2).astype(np.float32)
+        if scale < 1.0:
+            points[:, 0] = (points[:, 0] + 0.5) * (w_full / new_w) - 0.5
+            points[:, 1] = (points[:, 1] + 0.5) * (h_full / new_h) - 0.5
+        return points
+
+    def _grid_irregularity(self, points: np.ndarray) -> float:
+        """
+        Largest 3rd difference of the points along rows and columns (relative to their spacing).
+        (this should be small wrt perspective and distortion, but big on any misplaced point)
+        """
+        grid = points.reshape(self._n_inner_size[1], self._n_inner_size[0], 2).astype(np.float64)
+        worst = 0.0
+        for axis in (0, 1):
+            if grid.shape[axis] < 4:
+                continue
+            spacing = np.median(np.linalg.norm(np.diff(grid, axis=axis), axis=2), axis=axis, keepdims=True)
+            third = np.linalg.norm(np.diff(grid, n=3, axis=axis), axis=2)
+            worst = max(worst, float((third / np.maximum(spacing, 1e-9)).max()))
+        return worst
+
+    def _refine_corners(self, frame: np.ndarray, points: np.ndarray) -> np.ndarray:
+        """
+        Subpixel refinement (with a window adapted to the board size).
+        """
+        grid = points.reshape(self._n_inner_size[1], self._n_inner_size[0], 2).astype(np.float64)
+        spacings = [np.linalg.norm(np.diff(grid, axis=axis), axis=2) for axis in (0, 1) if grid.shape[axis] > 1]
+        min_spacing = min(float(s.min()) for s in spacings)
+
+        # Corners can be a few px off in downsampled image so wide then tight
+        wide = int(np.clip(0.4 * min_spacing, 3, 25))
+        tight = min(wide, self._win_size[0])
+
+        points = points.reshape(-1, 1, 2).astype(np.float32)
+        for win in (wide, tight):
+            points = cv2.cornerSubPix(
+                frame,
+                points,
+                winSize=(win, win),
+                zeroZone=self._zero_zone,
+                criteria=self._subpix_criteria
+            )
+        return points.reshape(-1, 2)
+
+    def detect(self,
+        frame: ArrayLike,
+        refine_points: bool = False,
+        **kwargs
     ) -> Detection:
         """
+        Args:
+            frame: image data (grayscale or RGB)
+            refine_points: False: fast detection on downsampled image.
+                           True: subpixel corners with retries at higher resolution if needed.
+
         Returns:
-            success (bool): True if the board was found.
+            success (bool): Board was found
             points (np.ndarray): (N, 2) array. Unseen points are NaN.
         """
 
@@ -59,38 +130,38 @@ class ChessboardDetector:
             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
 
         # Downsample image if needed, otherwise chessboard detection is way too slow
-        h_full, w_full = frame.shape[:2]
-        max_dim = max(h_full, w_full)
-        scale = self._downsample_size / float(max_dim) if max_dim > self._downsample_size else 1.0
+        max_dim = max(frame.shape[:2])
+        downsampled = max_dim > self._downsample_size
 
-        if scale < 1.0:
-            new_w = int(w_full * scale)
-            new_h = int(h_full * scale)
-            frame_small = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        else:
-            frame_small = frame
+        chessboard_points = self._find_corners(frame, self._downsample_size, self._detection_flags)
 
-        found, chessboard_points = cv2.findChessboardCorners(
-            frame_small if scale < 1.0 else frame,
-            self._n_inner_size,
-            flags=self._detection_flags
-        )
+        if chessboard_points is None and refine_points and downsampled:
+            # Small or very tilted boards can be lost when downsampling (full resolution is too slow though)
+            for max_size in (int(1.5 * self._downsample_size), 2 * self._downsample_size):
+                if max_size >= max_dim:
+                    break
 
-        if not found:
+                chessboard_points = self._find_corners(frame, max_size, self._detection_flags)
+                if chessboard_points is not None:
+                    break
+
+        if chessboard_points is None:
             image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
             return Detection(image_points=image_points, valid=False)
 
-        chessboard_points = chessboard_points.astype(np.float32) / scale
-
         if refine_points:
             try:
-                chessboard_points = cv2.cornerSubPix(
-                    frame,
-                    chessboard_points,
-                    winSize=self._win_size,
-                    zeroZone=self._zero_zone,
-                    criteria=self._subpix_criteria
-                )
+                refined = self._refine_corners(frame, chessboard_points)
+
+                if downsampled and self._grid_irregularity(refined) > self._max_irregularity:
+                    # A corner is misplaced (often on the outer rows at low res): try again at full res
+                    full_res = self._find_corners(frame, None, self._detection_flags & ~cv2.CALIB_CB_FAST_CHECK)
+                    if full_res is not None:
+                        full_res = self._refine_corners(frame, full_res)
+                        if self._grid_irregularity(full_res) < self._grid_irregularity(refined):
+                            refined = full_res
+
+                chessboard_points = refined
             except cv2.error as e:
                 logger.error(e)
 
