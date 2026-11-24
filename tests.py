@@ -1696,6 +1696,77 @@ def test_rig_camera_subsets():
     print("✓ test_rig_camera_subsets passed")
 
 
+def test_solve_pnp_general_points():
+    """
+    World origin can be behind the camera, flip test must never
+    prefer a pose that sends points behind the camera.
+    """
+    from lucida.calibration import solve_pnp
+    from lucida.geometry import reprojection_metrics
+
+    empty = reprojection_metrics(np.zeros((5, 2)), np.full((5, 2), np.nan))
+    assert not empty['rms'] < 1.0 and not empty['mre'] < 1.0, "No valid reprojection must not score as a low error"
+
+    rig = _wide_angle_rig(4)
+    rng = np.random.default_rng(3)
+    points3d = rng.uniform(-0.6, 0.6, size=(80, 3))
+
+    T_w2c0 = np.asarray(rig.T)[0]
+    points_in_cam0 = points3d @ T_w2c0[:3, :3].T + T_w2c0[:3, 3]
+
+    for c in range(1, 4):
+        T_gt = np.asarray(rig.T)[c] @ np.linalg.inv(T_w2c0)   # cam0 frame -> cam c
+        uv = np.asarray(rig[c].project(points3d))
+        uv = uv[0] if uv.ndim == 3 else uv
+        assert np.isfinite(uv).all()
+
+        success, T, metrics = solve_pnp(points_in_cam0, uv, rig[c].K, rig[c].D, refine_method='LM')
+        assert success, f"solve_pnp failed for camera {c} (origin depth {T_gt[2, 3]:.2f})"
+        assert float(metrics['rms_euclidean']) < 0.05, f"Camera {c}: rms {float(metrics['rms_euclidean']):.3f} px"
+        assert np.allclose(np.asarray(T), T_gt, atol=1e-3), f"Camera {c}: wrong pose"
+
+        depths = points_in_cam0 @ np.asarray(T)[2, :3] + np.asarray(T)[2, 3]
+        assert (depths > 0).all(), f"Camera {c}: points ended up behind the camera"
+
+    print("✓ test_solve_pnp_general_points passed")
+
+def test_solve_pnp_rejects_outliers():
+    """
+    A single very wrong detection must not pull the pose and clean data must lose no point.
+    """
+    from lucida.calibration import solve_pnp
+    from lucida.geometry import project_full
+
+    rng = np.random.default_rng(4)
+    K = np.array([[1500.0, 0, 960], [0, 1500.0, 600], [0, 0, 1]])
+    D = np.array([-0.4, 0.2, 0.0, 0.0, -0.05])
+    T_gt = np.asarray(compose_transform_matrix(xp.asarray([0.2, -0.3, 0.1]), xp.asarray([0.1, -0.05, 2.5])))
+
+    # Non-planar points and a planar board
+    for points3d in (rng.uniform(-0.5, 0.5, (150, 3)),
+                     np.column_stack([np.mgrid[0:7, 0:5].reshape(2, -1).T * 0.05, np.zeros(35)])):
+        uv = np.asarray(project_full(xp.asarray(points3d), xp.asarray(T_gt), xp.asarray(K), xp.asarray(D)))
+        uv = uv + rng.normal(0, 0.3, uv.shape)
+
+        ok, T, m = solve_pnp(points3d, uv, K, D, refine_method='LM')
+        assert ok and m['nb_outliers'] == 0, f"{m['nb_outliers']} points rejected from clean data"
+
+        bad = uv.copy()
+        bad[3] += [300.0, -150.0]
+        for robust, max_dt in ((False, None), (True, 2e-3)):
+            ok, T, m = solve_pnp(points3d, bad, K, D, refine_method='LM', reject_outliers=robust)
+            dt = np.linalg.norm(np.asarray(T)[:3, 3] - T_gt[:3, 3])
+            if robust:
+                assert m['nb_outliers'] == 1 and not m['inliers'][3]
+                assert dt < max_dt, f"pose off by {dt * 1000:.1f} mm despite outlier rejection"
+                assert m['rms_euclidean'] < 1.0
+            else:
+                plain_dt = dt
+        assert plain_dt > dt, "the outlier should have pulled the plain least-squares pose"
+
+    print("✓ test_solve_pnp_rejects_outliers passed")
+
+
 def test_estimate_volume_without_hull():
     """Points with no convex hull (coplanar) should still give a bounding box."""
     from lucida.geometry.estimation import estimate_volume
@@ -1707,6 +1778,7 @@ def test_estimate_volume_without_hull():
     assert aabb['x'][0] < -0.5 and aabb['x'][1] > 0.5 and aabb['z'] == (0.0, 0.0)
 
     print("✓ test_estimate_volume_without_hull passed")
+
 
 if __name__ == '__main__':
 
