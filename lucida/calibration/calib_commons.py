@@ -1,4 +1,3 @@
-from itertools import repeat
 from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
 from dataclasses import dataclass, field
 import cv2
@@ -332,26 +331,23 @@ def calibrate_camera(
     # TODO: More DistortionModel support
 
     try:
-        if type(board) == CharucoBoard:
-            (component_rms, K_new, D_new, rvecs, tvecs,
-             std_intr, _, pve_opencv) = cv2.aruco.calibrateCameraCharucoExtended(
-                charucoCorners=clean_points,
-                charucoIds=clean_ids,
-                board=board.to_opencv(),
-                imageSize=image_size_wh,
-                cameraMatrix=K.copy() if K is not None else None,
-                distCoeffs=D.copy() if D is not None else None,
-                flags=calib_flags
-            )
+        # TODO: OpenCV 5 changes the API a lot
+        if isinstance(board, ChessBoard):   # (CharucoBoard is a ChessBoard too)
 
-        elif type(board) == ChessBoard:
-            # Regular chessboard needs the points tiled
-            object_points_stack = list(repeat(board.object_points, len(clean_points)))
+            board_points = np.asarray(board.object_points, dtype=np.float32)
+            object_points_stack = [board_points[np.asarray(ids, dtype=np.int64).ravel()] for ids in clean_ids]
+            image_points_stack = [np.asarray(p, dtype=np.float32).reshape(-1, 1, 2) for p in clean_points]
+
+            for obj, img in zip(object_points_stack, image_points_stack):
+                if len(obj) != len(img):
+                    return CalibrateCameraResult(
+                        success=False,
+                        error_message=f"A view has {len(img)} image points for {len(obj)} point ids.")
 
             (component_rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
                 objectPoints=object_points_stack,
-                imagePoints=clean_points,
+                imagePoints=image_points_stack,
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
                 distCoeffs=D.copy() if D is not None else None,
@@ -361,6 +357,10 @@ def calibrate_camera(
             # TODO: Support more calibration objects
             return CalibrateCameraResult(
                 success=False, error_message=f"Unsupported calibration object: '{type(board).__name__}'.")
+
+        # OpenCV's output shapes can vary
+        D_new = np.asarray(D_new, dtype=np.float64).ravel()
+        std_intr = np.asarray(std_intr, dtype=np.float64).ravel()
 
         # Check for invalid results
         invalid_vals = not (np.isfinite(K_new).all() and np.isfinite(D_new).all())
@@ -413,7 +413,7 @@ def calibrate_camera(
         # So: RMS_euclidean = RMS_component * sqrt(2)
 
         rms_euclidean = component_rms * np.sqrt(2.0)
-        rms_euclidean_per_view = pve_opencv.squeeze() * np.sqrt(2.0)
+        rms_euclidean_per_view = np.asarray(pve_opencv).ravel() * np.sqrt(2.0)
 
         # Package results
         rvecs_xp = xp.asarray([r.squeeze() for r in rvecs])
@@ -424,7 +424,7 @@ def calibrate_camera(
         return CalibrateCameraResult(
             success=True,
             K=K_new.squeeze(),
-            D=D_new.squeeze(),
+            D=D_new,
             poses=poses_stack,
             rms_euclidean=rms_euclidean,
             rms_per_view=rms_euclidean_per_view,
