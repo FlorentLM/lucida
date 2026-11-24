@@ -1613,6 +1613,19 @@ def test_multiview_rebase_and_anchor():
     print("✓ test_multiview_rebase_and_anchor passed")
 
 
+
+def test_estimate_volume_without_hull():
+    """Points with no convex hull (coplanar) should still give a bounding box."""
+    from lucida.geometry.estimation import estimate_volume
+
+    rng = np.random.default_rng(0)
+    coplanar = np.column_stack([rng.uniform(-1, 1, 50), rng.uniform(-1, 1, 50), np.zeros(50)])
+    vertices, hull_equations, aabb = estimate_volume(points3d=xp.asarray(coplanar), method='minmax', padding=0.0)
+    assert hull_equations is None
+    assert aabb['x'][0] < -0.5 and aabb['x'][1] > 0.5 and aabb['z'] == (0.0, 0.0)
+
+    print("✓ test_estimate_volume_without_hull passed")
+
 if __name__ == '__main__':
 
     print("\nRunning projective geometry tests...\n")

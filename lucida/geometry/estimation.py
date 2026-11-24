@@ -582,7 +582,7 @@ def estimate_volume(
 
     except Exception:
         # Fallback if hull fails (collinear points, etc)
-        hull_vertices = None
+        hull_equations = None
         vertices = inliers
 
         min_v = safe_nanmin(inliers, axis=0)
