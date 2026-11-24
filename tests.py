@@ -3,9 +3,10 @@ import threading
 import time
 import tempfile
 import os
+from pathlib import Path
 import numpy as np
 
-from lucida.calibration import CharucoBoard, MultiviewCalibrationTool, Detection
+from lucida.calibration import CharucoBoard, ChessBoard, MultiviewCalibrationTool, Detection
 from lucida.calibration.multiview import Observation
 from lucida.core.commons import SensorConverter
 from lucida.geometry.backend import xp
@@ -16,6 +17,14 @@ from lucida.geometry.projective import (
     world_to_norm,
     triangulate_linear,
 )
+from lucida.geometry import (
+    lookat_matrix,
+    rotation_matrix,
+    compose_transform_matrix,
+    invert_transform,
+    project_object_to_views,
+)
+from lucida.calibration import run_bundle_adjustment
 from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
 
 
