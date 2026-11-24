@@ -1614,6 +1614,88 @@ def test_multiview_rebase_and_anchor():
 
 
 
+
+def _wide_angle_rig(nb_cams: int = 4) -> CameraRig:
+    """
+    Convergent rig of wide-angle cameras with sizeable distortion (k1 ~-0.43, similar to real ~4 mm C-mount lenses).
+    """
+
+    D = [-0.424, 0.272, -1e-4, -5e-5, -0.129]
+    K = [[1606.0, 0.0, 927.0], [0.0, 1611.0, 588.0], [0.0, 0.0, 1.0]]
+
+    intr = Intrinsics(K=K, D=D, image_size=(1920, 1200), distortion_model='standard')
+    rig = CameraRig.from_circular_layout(nb_cams, radius=5.0, target=(0.0, 0.0, 0.0), intrinsics=intr)
+    rig._ensure_synced()
+
+    return rig
+
+
+def test_undistortion_ignores_missing():
+    """
+    A NaN anywhere in a batch must not stop the iterative undistortion.
+    """
+    D = xp.asarray([-0.424, 0.272, -1e-4, -5e-5, -0.129])
+    K = xp.asarray([[1606.0, 0.0, 927.0], [0.0, 1611.0, 588.0], [0.0, 0.0, 1.0]])
+
+    gx, gy = np.meshgrid(np.linspace(150, 1770, 12), np.linspace(120, 1080, 8))
+    pixels = xp.asarray(np.stack([gx.ravel(), gy.ravel()], axis=-1))
+
+    reference = np.asarray(undistort_to_norm(pixels, K, D, 'standard'))
+
+    # Re-distorting should give the pixels back
+    redistorted = np.asarray(norm_to_px(apply_distortion(xp.asarray(reference), D, 'standard'), K))
+    assert np.abs(redistorted - np.asarray(pixels)).max() < 1e-2, "Undistortion did not converge"
+
+    with_missing = np.array(pixels)
+    with_missing[5] = np.nan
+    result = np.asarray(undistort_to_norm(xp.asarray(with_missing), K, D, 'standard'))
+
+    assert np.isnan(result[5]).all()
+    keep = np.arange(len(result)) != 5
+    assert np.abs(result[keep] - reference[keep]).max() < 1e-9, \
+        "Undistortion of valid points changed because another point of the batch is NaN"
+
+    print("✓ test_undistortion_ignores_missing passed")
+
+
+def test_rig_camera_subsets():
+
+    rig = _wide_angle_rig(5)
+    rng = np.random.default_rng(1)
+    points3d = rng.uniform(-0.5, 0.5, size=(20, 3))
+    uvs = np.array(rig.project(points3d))
+
+    assert rig[np.int64(2)].name == rig[2].name
+    assert rig.get_index(np.int32(3)) == 3
+
+    subset = np.array([0, 2, 3])  # numpy integers
+    from_full = np.asarray(rig.triangulate(uvs, cameras=subset))
+    from_subset = np.asarray(rig.triangulate(uvs[subset], cameras=list(subset)))
+    by_name = np.asarray(rig.triangulate(uvs, cameras=[rig.names[i] for i in subset]))
+
+    for res in (from_full, from_subset, by_name):
+        assert res.shape == (20, 3)
+        assert np.linalg.norm(res - points3d, axis=1).max() < 1e-4
+
+    # Weights too
+    weights = np.ones(uvs.shape[:2])
+    weighted = np.asarray(rig.triangulate(uvs, weights=weights, cameras=subset))
+    assert np.linalg.norm(weighted - points3d, axis=1).max() < 1e-4
+
+    # single point (C, 2) -> (3,)
+    single = np.asarray(rig.triangulate(uvs[:, 0], cameras=subset))
+    assert single.shape == (3,)
+    assert np.linalg.norm(single - points3d[0]) < 1e-4
+
+    try:
+        rig.triangulate(uvs[:2], cameras=subset)
+        assert False, "A wrong number of views should raise"
+    except ValueError:
+        pass
+
+    print("✓ test_rig_camera_subsets passed")
+
+
 def test_estimate_volume_without_hull():
     """Points with no convex hull (coplanar) should still give a bounding box."""
     from lucida.geometry.estimation import estimate_volume

@@ -559,10 +559,10 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def _resolve_idx(self, key: Union[int, str]) -> int:
         """Note: Caller must hold self._lock."""
 
-        if isinstance(key, int):
+        if isinstance(key, (int, np.integer)):
             if key < 0 or key >= len(self._cameras):
                 raise IndexError(f"Index {key} out of range.")
-            return key
+            return int(key)
 
         idx = self._nti.get(key)
 
@@ -576,6 +576,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if cameras is None:
             return xp.arange(len(self), dtype=xp.int32)
         return xp.array([self._resolve_idx(c) for c in cameras], dtype=xp.int32)
+
+    def _subset_views(self, data: xp.ndarray, idx: xp.ndarray, label: str) -> xp.ndarray:
+        """Per-camera data restricted to subset 'idx'."""
+
+        if data.shape[0] == len(self):
+            return data[idx]
+        if data.shape[0] == len(idx):
+            return data
+
+        raise ValueError(f"{label} has {data.shape[0]} views, expected {len(self)} or {len(idx)}.")
 
     def _expand_F_cache(self, new_cam: 'CameraModel'):
         """
@@ -1342,35 +1352,45 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Triangulates 3D points from 2D observations across all cameras.
 
         Args:
-            points2d: 2D observations (C, N, 2). Use NaN for missing observations.
-            weights: Optional confidence weights (C, N)
-            cameras: Optional, subset of cameras to use
+            points2d: 2D observations (C, N, 2), or (C, 2) for a single point.
+                      Use NaN for missing observations.
+            weights: Optional confidence weights (C, N), or (C,) for a single point
+            cameras: Optional, subset of cameras to use (points2d and weights passed only for the subset)
             undistorted: If True, input is already undistorted pixels
 
         Returns:
-            points3d: Triangulated 3D points in world coordinates (N, 3)
+            points3d: Triangulated 3D points in world coordinates (N, 3), or (3,) for a single point
         """
         self._ensure_synced()
 
         idx = self._resolve_subset_indices(cameras)
 
+        points2d = self._subset_views(xp.asarray(points2d), idx, 'points2d')
+        if weights is not None:
+            weights = self._subset_views(xp.asarray(weights), idx, 'weights')
+
+        single_point = (points2d.ndim == 2)
+        if single_point:
+            points2d = points2d[:, None, :]
+            if weights is not None and weights.ndim == 1:
+                weights = weights[:, None]
+
         if undistorted:
-            pts2d_norm = px_to_norm(xp.asarray(points2d), self._K_stack[idx][:, None, :, :])
+            pts2d_norm = px_to_norm(points2d, self._K_stack[idx][:, None, :, :])
         else:
             pts2d_norm = undistort_to_norm(
-                points_dist=xp.asarray(points2d),
+                points_dist=points2d,
                 K=self._K_stack[idx][:, None, :, :],  # (C, 1, 3, 3) for broadcasting
                 D=self._D_stack[idx][:, None, :],  # (C, 1, D)
                 distortion_model=self.distortion_model
             )
 
-        weights_subset = weights[idx] if weights is not None else weights
-
-        return triangulate_linear(
+        points3d = triangulate_linear(
             points_norm=pts2d_norm,
             T_w2c=self._T_stack[idx],
-            weights=weights_subset
+            weights=weights
         )
+        return points3d[0] if single_point else points3d
 
     @synchronized
     def undistort(
