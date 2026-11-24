@@ -2007,8 +2007,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         else:
             raise ValueError(f"Unknown target: {target}")
 
-        T_old2new = invert_transform(M)
-        self.transform(T_old2new)
+        T_old2new = M
+        self.transform(invert_transform(M))
 
         self.metadata['origin'] = orig_desc
         self.metadata['axes'] = systems_axes_desc.get(self.metadata.get('coordinate_system', 'lucida'), 'unknown')
