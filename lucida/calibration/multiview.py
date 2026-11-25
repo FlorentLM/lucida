@@ -736,7 +736,7 @@ class MultiviewCalibrationTool:
                     f"above max_sample_rms)."
                 )
 
-                self._apply_results_to_rig(
+                self._apply_results(
                     K_stack=current_K,
                     D_stack=current_D,
                     T_c2w_stack=current_T_c2w,
@@ -966,7 +966,7 @@ class MultiviewCalibrationTool:
 
         return success, simple
 
-    def _apply_results_to_rig(
+    def _apply_results(
         self,
         K_stack,
         D_stack,
