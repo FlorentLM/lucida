@@ -158,7 +158,13 @@ class ChessBoard:
     @classmethod
     def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard']:
         """Loads a ChessBoard or CharucoBoard from a TOML file (type is read from the file)."""
-        return board_from_dict(rtoml.load(Path(path)))
+        data = rtoml.load(Path(path))
+        board_type = data.get('type', 'chess')
+        if board_type == 'charuco':
+            return CharucoBoard.from_dict(data)
+        if board_type == 'chess':
+            return ChessBoard.from_dict(data)
+        raise ValueError(f"Unknown board type '{board_type}'")
 
 
 class CharucoBoard(ChessBoard):
@@ -228,19 +234,6 @@ class CharucoBoard(ChessBoard):
             margin=data.get('margin', 1),
             padding=data.get('padding', 1),
         )
-
-
-def board_from_dict(data: dict) -> Union['ChessBoard', 'CharucoBoard']:
-    """
-    Simply dispatches a board dict (from a standalone file, or a nested table like
-    CameraRig.metadata['board']) to ChessBoard or CharucoBoard based on its 'type' key.
-    """
-    board_type = data.get('type', 'chess')
-    if board_type == 'charuco':
-        return CharucoBoard.from_dict(data)
-    if board_type == 'chess':
-        return ChessBoard.from_dict(data)
-    raise ValueError(f"Unknown board type '{board_type}'")
 
 
 ##

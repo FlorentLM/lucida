@@ -43,6 +43,11 @@ dev = [
     "isort"
 ]
 
+[project.scripts]
+lucida-calibrate = "lucida.cli.calibrate:main"
+lucida-report = "lucida.cli.report:main"
+lucida-board = "lucida.cli.board:main"
+
 [project.urls]
 Homepage = "https://github.com/FlorentLM/lucida"
 
