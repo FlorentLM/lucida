@@ -10,7 +10,7 @@ Coordinate spaces:
 from functools import partial
 from typing import Tuple, Union, Optional
 from .backend import xp, jit, lax, _tiny, align_batch_dims
-from .ops import homogenize, dehomogenize, skew_symmetric
+from .ops import homogenize, dehomogenize, skew_symmetric, safe_det
 from .transforms import invert_intrinsics
 
 
@@ -287,6 +287,30 @@ def apply_distortion(
     return coords * radial + tangential
 
 
+def _distortion_jacobian(
+        points_norm: xp.ndarray,
+        D: xp.ndarray,
+        distortion_model: str,
+        distorted: Optional[xp.ndarray] = None
+) -> xp.ndarray:
+    """
+    Jacobian of apply_distortion at points_norm (forward differences, for every model).
+
+    Returns:
+        J (..., 2, 2), with J[..., i, j] = d distorted_i / d x_j
+    """
+    if distorted is None:
+        distorted = apply_distortion(points_norm, D, distortion_model)
+
+    h = float(xp.finfo(points_norm.dtype).eps) ** 0.5
+    columns = [
+        (apply_distortion(points_norm + offset, D, distortion_model) - distorted) / h
+            for offset in h * xp.eye(2, dtype=points_norm.dtype)
+    ]
+
+    return xp.stack(columns, axis=-1)
+
+
 @partial(jit, static_argnames=['distortion_model', 'max_iters', 'tol'])
 def remove_distortion(
         points_norm_dist: xp.ndarray,
@@ -296,40 +320,77 @@ def remove_distortion(
         tol: float = 1e-6
 ) -> xp.ndarray:
     """
-    Remove lens distortion from normalised coordinates (using Newton-Raphson iteration).
+    Remove lens distortion from normalised coordinates (damped Newton iteration, per point).
+    This operates in normalised space.
 
-    This operates entirely in normalised space.
+    Uninvertible points, and any that do not converge, are returned as NaN.
+
+    A solution counts if its residual is within tol and the model is not folded there (positive Jacobian determinant).
 
     Args:
         points_norm_dist: Distorted normalised coordinates (..., 2)
         D: Distortion coefficients (..., N)
         distortion_model: Distortion model string
         max_iters: Maximum iterations for the solver
-        tol: Convergence tolerance in normalised units
+        tol: Convergence tolerance in normalised units (floored by float precision)
 
     Returns:
-        Undistorted normalized coordinates (..., 2)
+        Undistorted normalised coordinates (..., 2), NaN where the model cannot be inverted
     """
 
     if distortion_model == 'none':
         return points_norm_dist
 
-    init_val = (0, points_norm_dist, xp.array(1e9, dtype=points_norm_dist.dtype))
+    dtype = points_norm_dist.dtype
 
-    def cond_fun(val):
-        i, _, max_err = val
-        return (i < max_iters) & (max_err > tol)
+    eps = float(xp.finfo(dtype).eps)
+    tol = max(float(tol), 50.0 * eps)
 
-    def body_fun(val):
-        i, guess, _ = val
-        pred = apply_distortion(guess, D, distortion_model)
-        error = points_norm_dist - pred
-        new_guess = guess + error
+    # Iterate further than tol: model is flat near the fold
+    # (so a residual of tol can still mean a much larger error on the undistorted point)
+    target = max(1e-3 * tol, 50.0 * eps)
+
+    identity = xp.eye(2, dtype=dtype)
+
+    # First guess: same division step(as OpenCV's first iteration
+    # (NaN / inf ratios fail the range test and fal back to 1)
+    r_d = xp.linalg.norm(points_norm_dist, axis=-1, keepdims=True)
+    r_f = xp.linalg.norm(apply_distortion(points_norm_dist, D, distortion_model), axis=-1, keepdims=True)
+
+    ratio = r_d / xp.maximum(r_f, _tiny)
+    ratio = xp.where((r_d > _tiny) & (ratio > 0.2) & (ratio < 5.0), ratio, 1.0)
+
+    def cond_fun(state):
+        i, _, max_err = state
+        return (i < max_iters) & (max_err > target)
+
+    def body_fun(state):
+        i, guess, _ = state
+        distorted = apply_distortion(guess, D, distortion_model)
+        error = distorted - points_norm_dist
+        J = _distortion_jacobian(guess, D, distortion_model, distorted)
+
+        # Newton step J^-1 @ error: where the model is folded (det <= 0) Newton would go the wrong way,
+        # so solve against identity instead
+        folded = ~(safe_det(J) > _tiny)[..., None, None]
+        step = xp.linalg.solve(xp.where(folded, identity, J), error[..., None])[..., 0]
+
+        # Damping: a step is at most a fraction of current radius (+ a floor near the centre)
+        max_len = 0.5 * xp.linalg.norm(guess, axis=-1, keepdims=True) + 0.05
+        step = step * xp.minimum(1.0, max_len / xp.maximum(xp.linalg.norm(step, axis=-1, keepdims=True), _tiny))
+
         max_err = xp.max(xp.where(xp.isfinite(error), xp.abs(error), 0.0))
-        return i + 1, new_guess, max_err
+        return i + 1, guess - step, max_err
 
-    _, result, _ = lax.while_loop(cond_fun, body_fun, init_val)
-    return result
+    _, result, _ = lax.while_loop(cond_fun, body_fun, (0, points_norm_dist * ratio, xp.array(1e9, dtype=dtype)))
+
+    # Keep converged and invertible only
+    distorted = apply_distortion(result, D, distortion_model)
+    converged = xp.linalg.norm(distorted - points_norm_dist, axis=-1) <= tol
+    unfolded = safe_det(_distortion_jacobian(result, D, distortion_model, distorted)) > 0.0
+    valid = converged & unfolded & xp.all(xp.isfinite(result), axis=-1)
+
+    return xp.where(valid[..., None], result, xp.nan)
 
 
 @partial(jit, static_argnames=['distortion_model'])
@@ -385,6 +446,47 @@ def undistort_to_norm(
     """
     norm_dist = px_to_norm(points_dist, K)
     return remove_distortion(norm_dist, D, distortion_model)
+
+
+def uninvertible_image_fraction(
+        K: xp.ndarray,
+        D: xp.ndarray,
+        image_size_wh,
+        distortion_model: str = 'standard',
+        samples_per_side: int = 32
+) -> xp.ndarray:
+    """
+    Fraction of the image border that can't be undistorted: non-zero
+    when the distortion model folds over inside the image.
+     
+    Pixels beyond the fold have no valid ray, so no valid undistortion.
+
+    Args:
+        K: Camera intrinsics (3, 3) or (C, 3, 3)
+        D: Distortion coefficients (N,) or (C, N)
+        image_size_wh: (w, h), or (C, 2)
+        distortion_model: Distortion model string
+        samples_per_side: Points sampled along each side of the image
+
+    Returns:
+        Fraction in [0, 1], () or (C,)
+    """
+
+    K = xp.asarray(K)
+    single = K.ndim == 2
+    K = xp.atleast_3d(K) if not single else K[None]
+    D = xp.asarray(D).reshape(K.shape[0], -1)
+    sizes = xp.broadcast_to(xp.asarray(image_size_wh, dtype=K.dtype).reshape(-1, 2), (K.shape[0], 2))
+
+    t = xp.linspace(0.0, 1.0, samples_per_side)
+    unit = xp.concatenate([xp.stack([t, xp.zeros_like(t)], -1), xp.stack([t, xp.ones_like(t)], -1),
+                           xp.stack([xp.zeros_like(t), t], -1), xp.stack([xp.ones_like(t), t], -1)])   # (4S, 2)
+    pixels = unit[None] * (sizes[:, None, :] - 1.0)                                                       # (C, 4S, 2)
+
+    norm = undistort_to_norm(pixels, K[:, None], D[:, None], distortion_model)
+    frac = xp.mean(xp.any(~xp.isfinite(norm), axis=-1).astype(K.dtype), axis=-1)
+
+    return frac[0] if single else frac
 
 
 @partial(jit, static_argnames=['distortion_model'])

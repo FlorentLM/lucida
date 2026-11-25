@@ -18,6 +18,8 @@ from lucida.calibration.covariance import covariance_to_infmat, infmat_to_SRIM
 from lucida.utils.general import CallbackOutputStream
 from lucida.geometry.backend import USE_JAX
 from lucida.geometry import compose_transform_matrix, decompose_transform_matrix, transform_points
+from lucida.geometry.projective import uninvertible_image_fraction, undistort_to_norm
+
 
 if TYPE_CHECKING:
     from lucida.core.commons import DistortionModel
@@ -32,6 +34,7 @@ if not USE_JAX:
         raise ImportError(f'Bundle Adjustment requires JAX to be installed.')
     print(f'[INFO] Lucida math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
 
+
 DEFAULT_TOLERANCE = 1e-5
 QUICKMODE_TOLERANCE = 1e-4
 
@@ -42,6 +45,10 @@ MAX_COVARIANCE_PARAMS = 6000       # for the dense posterior covariance
 
 # for the sparse solver: use Cholesky on dense normal equations up to this, sparse LU above this
 DENSE_NORMAL_EQUATIONS_MAX_PARAMS = 1000
+
+# Fraction of points allowed beyond the distortion model's fold (these points can't be undistorted)
+MAX_UNINVERTIBLE_OBSERVED = 0.01
+
 
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Pure JAX geometry kernel
@@ -1406,6 +1413,8 @@ def run_bundle_adjustment(
         - covariance_intrinsics: Posterior intrinsics covariance
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
         - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
+        - uninvertible_image_fraction: Fraction of image (border) beyond the distortion model's fold.
+        - uninvertible_points_fraction: Fraction of observed points beyond the distortion model's fold.
     """
 
     if not 0.0 < edge_weight <= 1.0:
@@ -1722,5 +1731,38 @@ def run_bundle_adjustment(
     if diagnostics:
         warnings.warn(f"[BA] Distortion coefficient(s) close to their bounds: {', '.join(diagnostics)}. These "
                       f"are either poorly observable, or the profile's [distortion_bounds] are too tight.")
+
+    # Distortion models that fold over observations: these points can't be undistorted.
+    # (folding in image corners is generally fine)
+    try:
+        K_opt, D_opt = np.asarray(results['K_opt']), np.asarray(results['D_opt'])
+
+        results['uninvertible_image_fraction'] = np.atleast_1d(
+            np.asarray(
+                uninvertible_image_fraction(K_opt, D_opt, np.asarray(images_sizes_wh), distortion_model),
+                dtype=np.float64
+            )
+        )
+
+        obs, vis = np.asarray(points2d_observed, dtype=np.float64), np.asarray(visibility_mask) > 0
+        observed = np.zeros(len(K_opt))
+
+        for c in range(len(K_opt)):
+            pts = obs[c][vis[c]].reshape(-1, 2)
+            if len(pts):
+                norm = np.asarray(undistort_to_norm(pts, K_opt[c], D_opt[c], distortion_model))
+                observed[c] = float(np.mean(~np.isfinite(norm).all(axis=-1)))
+
+        results['uninvertible_points_fraction'] = observed
+
+        folded = [f"cam {i}: {100 * f:.1f}%" for i, f in enumerate(observed) if f > MAX_UNINVERTIBLE_OBSERVED]
+        if folded:
+            warnings.warn(
+                f"[BA] The distortion model folds over some observations ({', '.join(folded)} of "
+                f"observed points can't be undistorted). This model is probably not adapted for the lens."
+            )
+
+    except Exception as e:
+        warnings.warn(f"[BA] Could not check where the distortion model is invertible: {e}")
 
     return res.success, results

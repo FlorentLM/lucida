@@ -11,6 +11,8 @@ from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.calibration.profiles import Profile
 from lucida.calibration.covariance import intrinsics_covariance_from_opencv
+from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
+from lucida.geometry.projective import undistort_to_norm
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +279,31 @@ class MonocularCalibrationTool:
                         inflation=self.profile.monocular.std_inflation
                     )
                     _ = self.camera.intrinsics.std_err  # trigger std update
+
+        # Only in final solve: warning if the model folds over observations (these points cant be undistorted)
+        #   Note: folding in corners without observations is generally fine
+        if update and not keep_samples:
+            pts = np.concatenate([np.asarray(p, dtype=np.float64).reshape(-1, 2) for p in self._image_points_stack])
+            pts = pts[np.isfinite(pts).all(axis=1)]
+
+            if len(pts):
+                norm = np.asarray(
+                    undistort_to_norm(
+                        points_dist=pts,
+                        K=np.asarray(calib_results.K),
+                        D=np.asarray(calib_results.D),
+                        distortion_model=self.camera.distortion_model
+                    )
+                )
+
+                folded = float(np.mean(~np.isfinite(norm).all(axis=-1)))
+
+                if folded > MAX_UNINVERTIBLE_OBSERVED:
+                    logger.warning(
+                        f"[{self.camera.name}] The distortion model folds over some observations "
+                        f"({100 * folded:.1f}% of detected points can't be undistorted). "
+                        f"This model is probably not adapted for the lens."
+                    )
 
         if not keep_samples:
             self.clear_samples()
