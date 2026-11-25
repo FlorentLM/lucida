@@ -593,8 +593,6 @@ class MultiviewCalibrationTool:
         best_anchor_idx = self._identify_best_anchor()
         ba_anchor_name = self.rig.get_name(best_anchor_idx)
 
-        # Re-base the rig to this anchor
-        self.rebase_to_anchor(best_anchor_idx)
         snapshot = self._snapshot_state()
 
         def give_up(message: str) -> bool:
@@ -621,13 +619,8 @@ class MultiviewCalibrationTool:
                 if not success:
                     logger.warning("[BA] The bundle adjustment reported failure/no-convergence.")
 
-                    current_K = results['K_opt']
-                    current_D = results['D_opt']
-                    current_T_c2w = results['camera_poses_opt']
-                    current_obj_poses = results['object_poses_opt']
-                    cov_intr_final = results.get('covariance_intrinsics')
-                    cov_extr_final = results.get('covariance_extrinsics')
                 current_K = results['K_opt']
+                current_D = results['D_opt']
 
                 current_T_c2w = results['camera_poses_opt']
                 current_obj_poses = results['object_poses_opt']
@@ -641,7 +634,7 @@ class MultiviewCalibrationTool:
                 current_T_w2c = invert_transform(current_T_c2w)
 
                 # Camera centers in world coordinates (for parallax computation)
-                camera_centers = current_T_c2w[:, :3, 3]  # (C, 3)
+                camera_centers = current_T_c2w[:, :3, 3]
 
                 # Project object points through optimised poses into optimised cameras
                 reproj_object = project_object_to_views(
@@ -695,12 +688,6 @@ class MultiviewCalibrationTool:
                                    f"(max_focal_ratio = {self.profile.sanity_checks.max_focal_ratio}, "
                                    f"max_pp_drift = {self.profile.sanity_checks.max_pp_drift}%).")
 
-                    logger.error(f"[BA] Rejected result: implausible intrinsics vs. reference for {bad} "
-                                 f"(focal_ratio<={self.profile.guard_focal_ratio}, "
-                                 f"pp_frac<={self.profile.guard_pp_frac}).")
-                    return False
-
-                # Compute comprehensive metrics with residuals and parallax
                 metrics = reprojection_metrics(
                     points_observed=self._ba_points2d,
                     points_reprojected=reproj_object,
@@ -711,6 +698,28 @@ class MultiviewCalibrationTool:
                     view_axis=0,
                     points3d=points3d,
                     camera_centers=camera_centers
+                )
+
+                # Result only kept if it explains the samples better than the starting point
+                final = dict(K=current_K, D=current_D, T_c2w=current_T_c2w, T_o2w=current_obj_poses)
+                rms_final = self._ba_data_rms(**final)
+
+                if not np.isfinite(rms_final) or not rms_final < rms_start:
+                    return give_up(f"Rejected result: reprojection RMS {rms_final:.2f} px is not better than "
+                                   f"the start ({rms_start:.2f} px).")
+
+                rms_per_sample = self._ba_data_rms(**final, per_sample=True)
+                median_sample_rms = float(np.median(rms_per_sample))
+
+                if not median_sample_rms <= self._max_sample_rms:
+                    return give_up(f"Rejected result: median sample reprojection RMS {median_sample_rms:.2f} px is "
+                                   f"above max_sample_rms ({self._max_sample_rms:.2f} px).")
+
+                nb_off = int(np.sum(~(rms_per_sample <= self._max_sample_rms)))
+                logger.info(
+                    f"[BA] Reprojection RMS {rms_start:.2f} px -> {rms_final:.2f} px "
+                    f"(median sample {median_sample_rms:.2f} px, {nb_off} of {len(rms_per_sample)} samples "
+                    f"above max_sample_rms)."
                 )
 
                 self._apply_results_to_rig(

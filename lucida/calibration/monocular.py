@@ -252,11 +252,11 @@ class MonocularCalibrationTool:
             update = True
             logger.info(f"[{self.camera.name}] Updated intrinsics (Better RMSE/Stability).")
 
-        if update and self._initial_intrinsics.is_set:
         checks = self.profile.sanity_checks
 
         K_ref = self._initial_intrinsics.K if self._initial_intrinsics.is_set else seed_K
 
+        if update and K_ref is None and self.camera.distortion_model != 'fisheye':
             # Nothing to compare with -> use at least a FOV that the polynomial models can represent
             hfov = float(np.degrees(2 * np.arctan(self.camera.image_size[0] / 2.0 / float(calib_results.K[0, 0]))))
 
