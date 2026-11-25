@@ -5,7 +5,7 @@ import numpy as np
 from scipy.spatial import ConvexHull
 
 from .backend import jit, xp, lax, USE_JAX, vmap, _tiny, xp_float
-from .ops import homogenize
+from .ops import homogenize, safe_det
 from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
@@ -68,7 +68,7 @@ def align_rigid(
     R = xp.matmul(xp.swapaxes(Vt, -1, -2), xp.swapaxes(U, -1, -2))
 
     # Reflection Correction (if det(R) < 0)
-    det_R = xp.linalg.det(R)
+    det_R = safe_det(R)
 
     # Need to scale the last column of U by sign(det_R) * 1.0 (since det is -1 or 1 usually)
     ones = xp.ones_like(det_R)

@@ -59,6 +59,24 @@ def normalize_vector(
 
 
 @jit
+def safe_det(
+        M: xp.ndarray
+) -> xp.ndarray:
+    """
+    Determinant of a stack of square matrices, NaN (without a warning) for any matrix with a non-finite entry.
+
+    Args:
+        M: Square matrices (..., N, N)
+
+    Returns:
+        Determinants (...)
+    """
+    finite = xp.all(xp.isfinite(M), axis=(-2, -1))
+    filled = xp.where(finite[..., None, None], M, xp.eye(M.shape[-1], dtype=M.dtype))
+    return xp.where(finite, xp.linalg.det(filled), xp.nan)
+
+
+@jit
 def skew_symmetric(v: xp.ndarray) -> xp.ndarray:
     """
     Returns the skew-symmetric cross-product matrix of vector v.
