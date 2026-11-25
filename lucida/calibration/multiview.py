@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Dict, Optional, List, Union, Tuple, Any
 import gc
 import numpy as np
+from scipy.sparse.csgraph import minimum_spanning_tree, connected_components
 
 from lucida.geometry.backend import xp
 from lucida.core.camera_rig import CameraRig
@@ -105,9 +106,10 @@ class MultiviewCalibrationTool:
         self.coverage_monitors = [CoverageMonitor(grid_cells=20, image_size=cam.image_size) for cam in self.rig]
         self._min_new_area = -1.0
 
-        self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
-        self._translational_thresh = translational_thresh
+        # Number of samples shared by each camera pair
+        self._link_counts = np.zeros((self._nb_cameras, self._nb_cameras), dtype=int)
         settings = self.profile.multiview
+        self._min_shared_samples = int(settings.min_shared_samples)
 
         # Online consensus thresholds
         self._max_rotation_disagreement_rad = np.deg2rad(settings.max_rotation_disagreement)
@@ -284,6 +286,66 @@ class MultiviewCalibrationTool:
             points = sample.image_points[i]
             self.coverage_monitors[cam_idx].update(points, remove=remove)
 
+        cams = np.asarray(sample.cam_indices)
+        self._link_counts[np.ix_(cams, cams)] += -1 if remove else 1
+
+    def _weakest_pair_link(self, cam_indices) -> float:
+        """
+        Smallest number of samples shared by a pair of these cameras (or inf).
+        """
+
+        cams = np.asarray(cam_indices)
+        if self._min_shared_samples <= 0 or len(cams) < 2:
+            return np.inf
+
+        counts = self._link_counts[np.ix_(cams, cams)]
+        return counts[~np.eye(len(cams), dtype=bool)].min()
+
+    def _evict_one_sample(self):
+        """
+        Drop a sample:
+            Oldest that no weak link depends on, and that does not cover an image cell alone.
+            Otherwise, oldest that no weak link depends on.
+            Otherwise, just the oldest.
+        """
+
+        fallback = None
+        for victim, sample in enumerate(self._samples_stack):
+            if self._weakest_pair_link(sample.cam_indices) <= self._min_shared_samples:
+                continue
+
+            if not any(self.coverage_monitors[c].covers_alone(np.asarray(sample.image_points[i]))
+                       for i, c in enumerate(sample.cam_indices)):
+                break
+            if fallback is None:
+                fallback = victim
+        else:
+            victim = fallback if fallback is not None else 0
+
+        popped = self._samples_stack[victim]
+        del self._samples_stack[victim]
+
+        self._update_monitors(popped, remove=True)
+
+    @property
+    def link_strength(self) -> Tuple[int, Optional[Tuple[int, int]]]:
+        """
+        How strongly the samples link cameras.
+        Returns the weakest link of the maximum spanning tree of shared samples counts, and the camera pair.
+        """
+        if self._nb_cameras < 2 or len(self.link_groups()) > 1:
+            return 0, None
+        tree = minimum_spanning_tree(-self._link_counts).tocoo()
+        k = int(np.argmax(tree.data))
+        return int(-tree.data[k]), (int(tree.row[k]), int(tree.col[k]))
+
+    def link_groups(self) -> List[List[int]]:
+        """
+        Groups of cameras connected through shared samples.
+        """
+        nb_groups, labels = connected_components(self._link_counts > 0, directed=False)
+        return [np.flatnonzero(labels == g).tolist() for g in range(nb_groups)]
+
     def _estimate_poses(self, detections: List[Observation]):
         """
         Estimates object pose from consensus and updates CameraRig.
@@ -302,8 +364,8 @@ class MultiviewCalibrationTool:
             logger.info(f"Tool bootstrapped origin using camera: {self.rig.get_name(self._anchor_cam_idx)}")
 
         sample = self._pack_observations(detections)
-        # Identify which detecting cameras are already positioned in the rig
-        # (we only use 'positioned' cameras to vote for the object pose)
+
+        # Only positioned cameras vote for object pose
         active_indices = sample.cam_indices
         is_known = positioned_cams[active_indices]  # this mask is relative to active_indices
 
@@ -327,15 +389,17 @@ class MultiviewCalibrationTool:
         # T_o2w = self._consensus_poses_strict(T_o2w_votes, pnp_errors=pnp_errors)
 
         if T_o2w is None:
+            self._keep_if_linking(sample)
             return
 
-        # Calculate new camera extrinsics (T_c2w) based on the agreed object pose
+        # Calculate new camera extrinsics (T_c2w) based on agreed object pose
         T_c2o_detected = invert_transform(sample.T_o2c)
         T_c2w_detected = T_o2w @ T_c2o_detected
 
         # Quality control
         if not self._validate_frame_quality(sample, T_o2w, T_c2w_detected):
             self._current_object_pose = None
+            self._keep_if_linking(sample)
             return
 
         # Depth consistency: assume all cameras are within _DEPTH_CONSISTENCY_RATIO from the board
@@ -346,14 +410,18 @@ class MultiviewCalibrationTool:
             (board_distances <= ref_distance * self._max_depth_ratio)
         )
 
-        for i, cam_idx in enumerate(sample.cam_indices):
-            points = sample.image_points[i]
-            predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points)
+        # Only keep sample if it strengthens a weak link or adds new info to at least 1 camera
+        should_add = self._weakest_pair_link(sample.cam_indices) < self._min_shared_samples
 
-            should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
+        if not should_add:
+            for i, cam_idx in enumerate(sample.cam_indices):
+                points = sample.image_points[i]
+                predicted_gain = self.coverage_monitors[cam_idx].predict_gain(points)
 
-            if should_add:
-                break  # found a camera that benefits, so the whole frame is kept
+                should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
+
+                if should_add:
+                    break  # found a camera that benefits, so the whole frame is kept
 
         self._current_object_pose = T_o2w  # current object pose is updated in all cases
 
@@ -373,14 +441,23 @@ class MultiviewCalibrationTool:
 
                 self._commit_camera_position(cam_idx, T_c2w_detected[i], positioned_cams[cam_idx])
 
-        # Store for BA with rolling buffer management
+        self._store_sample(sample)
+
+    def _store_sample(self, sample: MultiviewSample):
         if len(self._samples_stack) == self._samples_stack.maxlen:
-            # Buffer full: remove oldest and decrement coverage
-            popped = self._samples_stack.popleft()
-            self._update_monitors(popped, remove=True)
+            self._evict_one_sample()
 
         self._samples_stack.append(sample)  # TODO: Maybe only store the disambiguated poses???
         self._update_monitors(sample, remove=False)
+
+    def _keep_if_linking(self, sample: MultiviewSample):
+        """
+        Stores a sample that disagrees with current camera poses if it links weakly linked cameras.
+        """
+        cams = np.asarray(sample.cam_indices)
+        if np.all(self.positioned_mask[cams]) and self._weakest_pair_link(cams) < self._min_shared_samples:
+            logger.debug(f"[LINK_KEPT] Frame {sample.frame_idx} disagrees with the camera poses, kept for the BA.")
+            self._store_sample(sample)
 
     def _commit_camera_position(self, cam_idx: int, T_c2w_candidate: xp.ndarray, already_positioned: bool):
         """
@@ -474,6 +551,20 @@ class MultiviewCalibrationTool:
         if len(self._samples_stack) < self._min_samples:
             logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_samples}).")
             return False
+
+        # Groups of cameras that never see the board together have an undetermined relative pose
+        if self._nb_cameras > 1:
+            strength, weakest = self.link_strength
+            if strength == 0:
+                groups = [', '.join(self.rig.get_name(i) for i in g) for g in self.link_groups()]
+                logger.error(f"[BA] The samples do not link all the cameras: {' | '.join(groups)} never see "
+                             f"the board together.")
+                return False
+
+            if strength < self._min_shared_samples:
+                a, b = (self.rig.get_name(i) for i in weakest)
+                logger.warning(f"[BA] Weakly linked cameras: '{a}' and '{b}' share only {strength} samples "
+                               f"(min_shared_samples = {self._min_shared_samples}).")
 
         logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
@@ -1081,6 +1172,7 @@ class MultiviewCalibrationTool:
             m.reset()
         self._samples_stack.clear()
         self._object_poses_stack.clear()
+        self._link_counts[:] = 0
 
     @property
     def sample_count(self) -> int:

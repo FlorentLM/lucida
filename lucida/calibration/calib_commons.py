@@ -679,6 +679,11 @@ class CoverageMonitor:
 
         return float(novel_weight / total_weight) * 100.0
 
+    def covers_alone(self, points: np.ndarray) -> bool:
+        """True if these (already counted) points are the only ones in some cell."""
+        rows, cols = self._get_active_cells(points)
+        return bool(len(rows) and np.any(self._grid_counts[rows, cols] <= 1))
+
     def update(self, points: np.ndarray, remove: bool = False):
         """
         Increments or decrements the grid counts based on the points.
