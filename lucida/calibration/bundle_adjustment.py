@@ -1617,17 +1617,23 @@ def run_bundle_adjustment(
 
     with ExitStack() as stack:
         if not silent:
-            bar = stack.enter_context(
-                alive_bar(title=title_str, length=20, force_tty=True, stats=False, monitor=False, spinner=None)
-            )
-            stack.enter_context(
-                CallbackOutputStream(
-                    bar,
-                    pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
-                    refresh_rate=5,  # update text every 5 evals
-                    formatter=status_formatter
+            try:
+                bar = stack.enter_context(
+                    alive_bar(title=title_str, length=20, force_tty=True, stats=False, monitor=False, spinner=None)
                 )
-            )
+            except Exception:
+                # alive_progress refuses nested bars
+                bar = None
+
+            if bar is not None:
+                stack.enter_context(
+                    CallbackOutputStream(
+                        bar,
+                        pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
+                        refresh_rate=5,
+                        formatter=status_formatter
+                    )
+                )
 
         # Optimize
         if use_sparse:
