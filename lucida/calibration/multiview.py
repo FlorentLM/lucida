@@ -486,7 +486,9 @@ class MultiviewCalibrationTool:
                 cov_extr_final = results.get('covariance_extrinsics')
                 cov_intr_final = results.get('covariance_intrinsics')
 
-                # Get the world-to-camera transforms from the optimised c2w poses
+                if cov_intr_final is not None and scenario.fix_aspect_ratio and not scenario.fix_intrinsics:
+                    cov_intr_final = expand_intrinsics_covariance(cov_intr_final)   # back to [fx, fy, ...]
+
                 current_T_w2c = invert_transform(current_T_c2w)
 
                 # Camera centers in world coordinates (for parallax computation)
@@ -648,6 +650,8 @@ class MultiviewCalibrationTool:
             )
 
             cov_intr = synth_intr
+            if fit_model == model:
+                cov_intr = self._intrinsics_prior(prior_intr, scenario.fix_aspect_ratio, fallback=synth_intr)
 
         return False
             cov_extr = prior_extr if prior_extr is not None else synth_extr
@@ -681,6 +685,20 @@ class MultiviewCalibrationTool:
         """
         coeffs = dist_coeffs_names(model)
         return len(coeffs) > 4 and coeffs[:4] == dist_coeffs_names('simple')
+
+    @staticmethod
+    def _intrinsics_prior(prior_intr, fix_aspect_ratio: bool, fallback: np.ndarray) -> np.ndarray:
+        """
+        Real intrinsics covariance (in the BA's layout) if usable, otherwise the fallback.
+        """
+        if prior_intr is None or has_placeholder_variance(prior_intr):
+            return fallback
+
+        cov = np.asarray(prior_intr)
+        if fix_aspect_ratio:
+            cov = reduce_intrinsics_covariance(cov)     # [fx, fy, ...] -> [f, ...]
+
+        return cov if cov.shape == fallback.shape else fallback
 
     def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], shared_intrinsics: bool,
                                  label: str) -> Tuple[bool, Dict]:

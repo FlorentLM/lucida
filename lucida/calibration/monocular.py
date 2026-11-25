@@ -10,6 +10,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.calibration.profiles import Profile
+from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 
 logger = logging.getLogger(__name__)
 
@@ -236,8 +237,13 @@ class MonocularCalibrationTool:
             )
 
             if not is_plausible:
-                logger.warning(f"[{self.camera.name}] Rejected new intrinsics: implausible vs. reference "
-                                f"(focal_ratio<={self.profile.guard_focal_ratio}, pp_frac<={self.profile.guard_pp_frac}).")
+                ref_name = 'reference' if self._initial_intrinsics.is_set else 'focal search'
+
+                logger.warning(
+                    f"[{self.camera.name}] Rejected new intrinsics: implausible vs. {ref_name} "
+                    f"(f = {float(calib_results.K[0, 0]):.0f} vs {float(np.asarray(K_ref)[0, 0]):.0f} px, "
+                    f"max_focal_ratio = {checks.max_focal_ratio}, max_pp_drift = {checks.max_pp_drift}%)."
+                )
                 update = False
 
         # Views cant determine the focal length (board too small, not tilted enough?): large std dev
@@ -262,6 +268,15 @@ class MonocularCalibrationTool:
 
                 # Overall calibration quality
                 self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
+
+                if self.profile.monocular.std_inflation > 0 and std_devs is not None:
+
+                    self.camera.intrinsics.covariance = intrinsics_covariance_from_opencv(
+                        std_devs=std_devs,
+                        K=calib_results.K,
+                        inflation=self.profile.monocular.std_inflation
+                    )
+                    _ = self.camera.intrinsics.std_err  # trigger std update
 
         if not keep_samples:
             self.clear_samples()
