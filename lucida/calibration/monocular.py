@@ -8,11 +8,17 @@ from lucida.geometry.backend import xp
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.calibration.profiles import Profile
+from lucida.calibration.calib_commons import (
+    solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection, search_focal
+)
 from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
 from lucida.geometry.projective import undistort_to_norm
+
+
+DEFAULT_FOV_DEG = 60.0   # if nothing can be estimated
+MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,10 @@ class MonocularCalibrationTool:
         # Current frame state
         self._current_detection: Optional[Detection] = None
         self._pose_valid: bool = False
+
+        self.last_result_accepted: bool = False
+        self.last_focal_search: Optional[dict] = None
+        self._seed_K: Optional[np.ndarray] = None
 
         # Deques to store all samples
         self._image_points_stack: deque = deque(maxlen=self._max_samples)
@@ -189,7 +199,12 @@ class MonocularCalibrationTool:
         Args:
             fix_aspect_ratio: Keep fx/fy ratio of current intrinsics (if any)
             keep_samples: Keep accumulated samples afterwards
+
+        Returns True if optimisation ran (even if teh result was rejected),
+        last_result_accepted tells whether the camera was updated.
         """
+
+        self.last_result_accepted = False
 
         if fix_aspect_ratio is None:
             fix_aspect_ratio = self.profile.monocular.fix_aspect_ratio
@@ -197,15 +212,26 @@ class MonocularCalibrationTool:
         if len(self._image_points_stack) < self._min_samples:
             return False
 
+        # Nothing known about this camera -> focal search
+        has_guess = self.camera.intrinsics.is_set
+        seed_K = None if (has_guess or self._initial_intrinsics.is_set) else self._search_seed()
+
+        if has_guess:
+            K_guess, D_guess = self.camera.K, self.camera.D
+        elif seed_K is not None:
+            K_guess, D_guess = seed_K, np.zeros_like(np.asarray(self.camera.D, dtype=np.float64).ravel())
+        else:
+            K_guess, D_guess = None, None
+
         calib_results = calibrate_camera(
             board=self.calibration_board,
             image_points_samples=self._image_points_stack,
             image_points_ids_samples=self._points_ids_stack,
             image_size_wh=self.camera.image_size,
-            K=self.camera.K if self.camera.intrinsics.is_set else None,
-            D=self.camera.D if self.camera.intrinsics.is_set else None,
+            K=K_guess,
+            D=D_guess,
             distortion_model=self.camera.distortion_model,
-            fix_aspect_ratio=fix_aspect_ratio and self.camera.intrinsics.is_set
+            fix_aspect_ratio=fix_aspect_ratio and K_guess is not None
         )
 
         if not calib_results.success:
@@ -229,10 +255,24 @@ class MonocularCalibrationTool:
         if update and self._initial_intrinsics.is_set:
         checks = self.profile.sanity_checks
 
+        K_ref = self._initial_intrinsics.K if self._initial_intrinsics.is_set else seed_K
+
+            # Nothing to compare with -> use at least a FOV that the polynomial models can represent
+            hfov = float(np.degrees(2 * np.arctan(self.camera.image_size[0] / 2.0 / float(calib_results.K[0, 0]))))
+
+            if not hfov <= MAX_HFOV_UNREFERENCED_DEG:
+                logger.warning(
+                    f"[{self.camera.name}] Rejected new intrinsics: horizontal FOV {hfov:.0f}° "
+                    f"(f = {float(calib_results.K[0, 0]):.0f} px) is beyond what the "
+                    f"'{self.camera.distortion_model}' model represents."
+                )
+                update = False
+
+        if update and K_ref is not None:
 
             is_plausible = plausible_intrinsics(
                 K=calib_results.K,
-                K_ref=self._initial_intrinsics.K,
+                K_ref=K_ref,
                 image_size_wh=self.camera.image_size,
                 max_focal_ratio=checks.max_focal_ratio,
                 max_pp_drift=checks.max_pp_drift
@@ -261,6 +301,8 @@ class MonocularCalibrationTool:
                 update = False
 
         if update:
+            self.last_result_accepted = True
+
             with self.camera.intrinsics.locked():
 
                 self.camera.intrinsics.K = calib_results.K
@@ -366,6 +408,170 @@ class MonocularCalibrationTool:
 
         return proj_points
 
+    def _buffered_views(self):
+
+        board_points = np.asarray(self.calibration_board.object_points, dtype=np.float64)
+        obj = []
+        img = []
+
+        for pts, ids in zip(self._image_points_stack, self._points_ids_stack):
+            p = np.asarray(pts, dtype=np.float64).reshape(-1, 2)
+            i = np.asarray(ids).ravel().astype(np.int64)
+
+            keep = np.isfinite(p).all(axis=1)
+
+            if keep.sum() >= self._min_pts:
+                obj.append(board_points[i[keep]])
+                img.append(p[keep])
+
+        return obj, img
+
+    def _search_seed(self) -> Optional[np.ndarray]:
+        """
+        Starting K, from the focal search.
+        """
+
+        if self._seed_K is None:
+            obj, img = self._buffered_views()
+            r = search_focal(obj, img, self.camera.image_size) if obj else None
+
+            if r is None or not r['informative']:
+                return None
+
+            w, h = self.camera.image_size
+            f = r['f']
+
+            self._seed_K = np.array([[f, 0.0, (w - 1) / 2.0], [0.0, f, (h - 1) / 2.0], [0.0, 0.0, 1.0]])
+
+            logger.info(f"[{self.camera.name}] No starting intrinsics: starting from the focal search, f = {f:.0f} px.")
+
+        return self._seed_K
+
+    def check_focal_guess(self) -> Optional[str]:
+        """
+        For a camera that keeps a starting guess (e.g. from lens specs: no covariance, no rms),
+        compare the focal length with the focal search on the buffered views.
+
+        Returns 'kept', 'replaced', or None (no usable search).
+        """
+
+        obj, img = self._buffered_views()
+
+        r = search_focal(obj, img, self.camera.image_size) if obj else None
+        self.last_focal_search = r
+
+        if r is None or not r['informative']:
+            return None
+
+        K = np.array(self.camera.K, dtype=np.float64)
+        f_guess = 0.5 * (K[0, 0] + K[1, 1])
+        lo, hi = r['f_range'][0], (r['f_range'][1] if r['bounded_above'] else np.inf)
+
+        verdict = 'kept'
+        if not lo <= f_guess <= hi:
+            logger.warning(
+                f"[{self.camera.name}] The starting focal length ({f_guess:.0f} px) does not fit the board "
+                f"views (they fit {lo:.0f} to " + (f"{hi:.0f} px" if np.isfinite(hi) else "any longer focal")
+                + f", best {r['f']:.0f} px): check the lens specs (focal length, pixel pitch, extension). "
+                f"Starting from {r['f']:.0f} px instead."
+            )
+
+            K[0, 0] *= r['f'] / f_guess
+            K[1, 1] *= r['f'] / f_guess
+
+            verdict = 'replaced'
+
+        with self.camera.intrinsics.locked():
+            self.camera.intrinsics.K = K
+            self.camera.intrinsics.stats['focal_range_min'] = float(r['f_range'][0])
+
+            if r['bounded_above']:
+                self.camera.intrinsics.stats['focal_range_max'] = float(r['f_range'][1])
+
+        return verdict
+
+    def fallback_intrinsics(self, allow_default: bool = True) -> Optional[str]:
+        """
+        A rough untrusted estimate from the buffered views, for when compute_intrinsics() gives nothing usable:
+
+            - Focal length that best reprojects the board, principal point at image centre, no distortion.
+                With near-orthographic views (long lenses) the views only bound the focal from below,
+                so the minimum of a flat curve is used.
+
+            - Otherwise, if no view can be used or the search has no usable minimum (and allow_default = True),
+                returns a 60° horizontal FOV, no distortion.
+
+        This estimate has no covariance, so the extrinsics pass re-estimates the intrinsics instead
+        of using them as a prior. Samples are kept. The search result is kept in last_focal_search.
+
+        Returns which was used ('focal_search', 'default_fov') or None (camera unchanged).
+        """
+
+        w, h = self.camera.image_size
+        centre = ((w - 1) / 2.0, (h - 1) / 2.0)
+        f_default = (w / 2.0) / np.tan(np.radians(DEFAULT_FOV_DEG / 2.0))
+
+        obj, img = self._buffered_views()
+
+        chosen = None
+        self.last_focal_search = search_focal(obj, img, (w, h)) if obj else None
+
+        if self.last_focal_search is not None and self.last_focal_search['informative']:
+
+            r = self.last_focal_search
+            f = r['f']
+
+            chosen = (
+                'focal_search',
+                np.array([[f, 0.0, centre[0]], [0.0, f, centre[1]], [0.0, 0.0, 1.0]]),
+                np.zeros(5)
+            )
+
+            hfov = np.degrees(2 * np.arctan(w / 2.0 / f))
+            lo_fov = np.degrees(2 * np.arctan(w / 2.0 / r['f_range'][0]))
+
+            logger.info(
+                f"[{self.camera.name}] Focal search: f = {f:.0f} px ({hfov:.1f}°), "
+                + (f"between {r['f_range'][0]:.0f} and {r['f_range'][1]:.0f} px" if r['bounded_above']
+                   else f"at least {r['f_range'][0]:.0f} px (field of view {lo_fov:.1f}° or less): "
+                        f"near-orthographic views: focal length only bounded from below")
+                + f" ({r['rms']:.2f} px)."
+            )
+
+        if chosen is None and allow_default:
+            chosen = ('default_fov', np.array([[f_default, 0.0, centre[0]], [0.0, f_default, centre[1]],
+                                               [0.0, 0.0, 1.0]]), np.zeros(5))
+        if chosen is None:
+            return None
+
+        name, K, D = chosen
+        n_coeffs = len(np.asarray(self.camera.D).ravel()) if self.camera.intrinsics.is_set else None
+
+        if n_coeffs is not None and n_coeffs != 5:
+            D = np.pad(D, (0, max(0, n_coeffs - 5)))[:n_coeffs]
+
+        with self.camera.intrinsics.locked():
+            self.camera.intrinsics.K = K
+            self.camera.intrinsics.D = D
+            self.camera.intrinsics.covariance = None
+            self.camera.intrinsics.stats.clear()    # No rms or std devs (they would describe a rejected solve)
+
+            if name == 'focal_search':
+                # All focals that work with the views:
+                #   - The multiview plausibility guard will measure against this range (rather than the single value)
+                #   - Removed once the extrinsics pass has refined the intrinsics
+                r = self.last_focal_search
+                self.camera.intrinsics.stats['focal_range_min'] = float(r['f_range'][0])
+                if r['bounded_above']:
+                    self.camera.intrinsics.stats['focal_range_max'] = float(r['f_range'][1])
+
+        logger.warning(
+            f"[{self.camera.name}] Using fallback intrinsics ({name}): f = {K[0, 0]:.0f} px, "
+            f"k = {np.round(D[:2], 3).tolist()}. Not trusted. Extrinsics pass will re-estimate them."
+        )
+
+        return name
+
     def clear_samples(self):
         self.coverage_monitor.reset()
         self._image_points_stack.clear()
@@ -375,6 +581,14 @@ class MonocularCalibrationTool:
     def sample_count(self) -> int:
         """Number of frames accepted for calibration."""
         return len(self._image_points_stack)
+
+    @property
+    def initial_intrinsics(self):
+        """
+        Intrinsics as when this tool was instantiated
+        (reference for the plausibility guard)
+        """
+        return self._initial_intrinsics
 
     @property
     def min_samples(self):

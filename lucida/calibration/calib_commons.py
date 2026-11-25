@@ -279,6 +279,121 @@ def solve_pnp(
     return True, T_final, metrics_dict_final
 
 
+FOCAL_SEARCH_FOVS = np.geomspace(0.5, 170.0, 60)   # horizontal FOVs tried (degrees)
+FOCAL_SEARCH_CENTRAL = 0.5                         # keep points within this fraction of the half diagonal
+FOCAL_SEARCH_TOLERANCE = 0.1                       # relative RMS slack defining 'f_range'
+FOCAL_SEARCH_ABS_SLACK = 0.05                      # absolute RMS slack (px) added on top
+
+
+def search_focal(
+        object_points: Sequence[ArrayLike],
+        image_points: Sequence[ArrayLike],
+        image_size_wh: Sequence[int],
+        max_views: int = 50,
+        fovs_deg: Optional[ArrayLike] = None,
+        central: float = FOCAL_SEARCH_CENTRAL,
+    ) -> Optional[dict]:
+    """
+    Estimate the focal length from board views by scanning several FOVs.
+
+    Solve views poses for each candidate focal and measure the reprojection RMS.
+    Only central points are used and no distortion (to limit the bias from the unknown distortion).
+    Near-orthographic views only bound the focal from below.
+
+    Returns None or a dict:
+        f, rms:         best focal (px) and its RMS
+        f_range:        (min, max) focals within tolerance of the best
+        bounded_above:  False if f_range reaches the longest focal tried
+        informative:    False if the minimum sits at an end of the grid (-> don't trust 'f')
+        curve:          (n, 2) array of (f, rms)
+    """
+
+    w, h = int(image_size_wh[0]), int(image_size_wh[1])
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    radius = central * np.hypot(w / 2.0, h / 2.0)
+
+    central_views = []
+    full_views = []
+
+    for obj, img in zip(object_points, image_points):
+
+        obj = np.asarray(obj, dtype=np.float64).reshape(-1, 3)
+        img = np.asarray(img, dtype=np.float64).reshape(-1, 2)
+
+        valid = np.isfinite(img).all(axis=1) & np.isfinite(obj).all(axis=1)
+
+        obj, img = obj[valid], img[valid]
+        if len(img) < 6:
+            continue
+
+        full_views.append((obj, img))
+
+        near = np.hypot(img[:, 0] - cx, img[:, 1] - cy) <= radius
+        if near.sum() >= 6:
+            central_views.append((obj[near], img[near]))
+
+    # Drop off-centre views (distortion would bias the focal)
+    views = central_views or full_views
+    if not views:
+        return None
+    if len(views) > max_views:
+        views = [views[i] for i in np.linspace(0, len(views) - 1, max_views).astype(int)]
+
+    no_dist = np.zeros(5)
+
+    def rms_at(f: float) -> float:
+        K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]])
+        sq_sum, n_pts = 0.0, 0
+
+        for obj, img in views:
+            # No outlier rejection: at a wrong focal everything should fit badly, rejecting would flatten the curve
+            ok, _, m = solve_pnp(obj, img, K, no_dist, refine_method='LM', reject_outliers=False)
+            if ok:
+                sq_sum += float(m['rms']) ** 2 * len(img)
+                n_pts += len(img)
+
+        return float(np.sqrt(sq_sum / n_pts)) if n_pts else np.inf
+
+    fovs = np.asarray(FOCAL_SEARCH_FOVS if fovs_deg is None else fovs_deg, dtype=np.float64)
+    focals = np.sort((w / 2.0) / np.tan(np.radians(fovs) / 2.0))
+
+    rms = np.array([rms_at(f) for f in focals])
+    if not np.isfinite(rms).any():
+        return None
+
+    # Refine between the grid point's neighbours on log f
+    i = int(np.argmin(rms))
+    lo, hi = np.log(focals[max(i - 1, 0)]), np.log(focals[min(i + 1, len(focals) - 1)])
+    g = (np.sqrt(5.0) - 1.0) / 2.0   # golden section
+    a, b = hi - g * (hi - lo), lo + g * (hi - lo)
+    rms_a, rms_b = rms_at(np.exp(a)), rms_at(np.exp(b))
+    for _ in range(12):
+        if rms_a < rms_b:
+            hi, b, rms_b = b, a, rms_a
+            a = hi - g * (hi - lo)
+            rms_a = rms_at(np.exp(a))
+        else:
+            lo, a, rms_a = a, b, rms_b
+            b = lo + g * (hi - lo)
+            rms_b = rms_at(np.exp(b))
+
+    log_f, rms_best = min((a, rms_a), (b, rms_b), key=lambda t: t[1])
+    f_best = float(np.exp(log_f))
+    if rms[i] < rms_best:
+        f_best, rms_best = float(focals[i]), float(rms[i])
+
+    within = focals[rms <= (1.0 + FOCAL_SEARCH_TOLERANCE) * rms_best + FOCAL_SEARCH_ABS_SLACK]
+
+    return {
+        'f': f_best,
+        'rms': rms_best,
+        'f_range': (float(within.min()), float(within.max())),
+        'bounded_above': bool(within.max() < focals[-1]),
+        'informative': 0 < i < len(focals) - 1,
+        'curve': np.column_stack([focals, rms]),
+    }
+
+
 def calibrate_camera(
         board: Union['ChessBoard', 'CharucoBoard'],
         image_points_samples: Sequence[np.ndarray],
