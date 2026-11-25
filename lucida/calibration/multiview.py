@@ -666,9 +666,24 @@ class MultiviewCalibrationTool:
                 )
                 points3d = points3d_flat.reshape(P, N, 3)  # (P, N, 3)
 
+                # A camera started from the focal search has a range of focals (not a single value):
+                # measure the focal against the nearest point of that range
+                ref_K = initial_K.copy()
+
+                for i, cam in enumerate(self.rig):
+                    lo = cam.intrinsics.stats.get('focal_range_min')
+
+                    if lo is not None:
+                        hi = cam.intrinsics.stats.get('focal_range_max', np.inf)
+                        f_now = 0.5 * (float(current_K[i][0, 0]) + float(current_K[i][1, 1]))
+                        f_ref = 0.5 * (ref_K[i, 0, 0] + ref_K[i, 1, 1])
+                        f_near = float(np.clip(f_now, lo, hi))
+                        ref_K[i, 0, 0] *= f_near / f_ref
+                        ref_K[i, 1, 1] *= f_near / f_ref
+
                 plausible = plausible_intrinsics(
                     K=current_K,
-                    K_ref=initial_K,
+                    K_ref=ref_K,
                     image_size_wh=img_sizes_wh,
                     max_focal_ratio=self.profile.sanity_checks.max_focal_ratio,
                     max_pp_drift=self.profile.sanity_checks.max_pp_drift
@@ -732,6 +747,11 @@ class MultiviewCalibrationTool:
                 self._final_points2d[~np.asarray(self._ba_visibility)] = np.nan
 
                 self._is_refined = True
+
+                # Intrinsics now refined: focal search range no longer describes them
+                for cam in self.rig:
+                    cam.intrinsics.stats.pop('focal_range_min', None)
+                    cam.intrinsics.stats.pop('focal_range_max', None)
 
                 self.clear_samples()
 
