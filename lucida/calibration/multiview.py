@@ -1,3 +1,4 @@
+import copy
 import logging
 from collections import deque
 from dataclasses import dataclass
@@ -542,6 +543,9 @@ class MultiviewCalibrationTool:
             trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
             quick: If True, use a relaxed solver tolerance (e.g. for a preview, not for a final calibration).
                    (ignored if using a refine() scenario that sets solver_tolerance)
+
+        Returns:
+            True if the result was kept. Otherwise the rig (and the tool) are left unchanged.
         """
 
         if not np.all(self.positioned_mask):
@@ -591,12 +595,24 @@ class MultiviewCalibrationTool:
 
         # Re-base the rig to this anchor
         self.rebase_to_anchor(best_anchor_idx)
+        snapshot = self._snapshot_state()
+
+        def give_up(message: str) -> bool:
+            logger.error(f"[BA] {message} Rig unchanged.")
+            self._restore_state(snapshot)
+            return False
 
         # try loop to avoid crashes on low memory
         while current_P >= self._min_samples:
             try:
-                # Prepare data
+                self._restore_state(snapshot)
+                self.rebase_to_anchor(best_anchor_idx)
+
                 self._prepare_ba_data(current_P)
+                rms_start = self._ba_data_rms()
+
+                if prior_extr is None and self._init_poses_from_samples():
+                    self._prepare_ba_data(current_P)
 
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 initial_K = np.array(self.rig.K)    # reference for the plausibility guard
@@ -660,6 +676,9 @@ class MultiviewCalibrationTool:
 
                 if not np.all(plausible):
                     bad = [self.rig.get_name(i) for i, ok in enumerate(np.atleast_1d(plausible)) if not ok]
+                    return give_up(f"Rejected result: implausible intrinsics vs. reference for {bad} "
+                                   f"(max_focal_ratio = {self.profile.sanity_checks.max_focal_ratio}, "
+                                   f"max_pp_drift = {self.profile.sanity_checks.max_pp_drift}%).")
 
                     logger.error(f"[BA] Rejected result: implausible intrinsics vs. reference for {bad} "
                                  f"(focal_ratio<={self.profile.guard_focal_ratio}, "
@@ -688,23 +707,26 @@ class MultiviewCalibrationTool:
                     cov_extr_stack=cov_extr_final,
                 )
 
-                # Store residuals and parallax for later diagnostics
-                self._final_residuals = metrics.get('residuals')  # (C, P, N, 2)
-                self._final_parallax = metrics.get('parallax_score')  # (P, N)
-                self._final_points3d = points3d  # (P, N, 3)
+                # Store for diagnostics
+                self._final_residuals = metrics.get('residuals')
+                self._final_parallax = metrics.get('parallax_score')
+                self._final_points3d = points3d
 
-                self.rig.set_working_volume(
-                    points3d=points3d,
-                    errors=metrics.get('mre_per_point'),
-                    error_threshold=2.5
-                )
+                try:
+                    self.rig.set_working_volume(
+                        points3d=points3d,
+                        errors=metrics.get('mre_per_point'),
+                        error_threshold=2.5
+                    )
+                except ValueError as e:
+                    logger.warning(f"[BA] Could not estimate the working volume: {e}")
 
-                # Normalise: move from the 'mathematical anchor' to a 'logical origin'
+                # Normalise: move from 'mathematical anchor' to 'logical origin'
                 self.rig.set_origin()
                 self._anchor_cam_idx = None  # no more temporary anchor
                 self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
-                # Persist data used for this successful refinement
+                # Persist data for this successful refinement
                 self._refined_object_poses = current_obj_poses
                 self._final_points2d = np.array(self._ba_points2d).copy()
                 self._final_points2d[~np.asarray(self._ba_visibility)] = np.nan
@@ -720,8 +742,10 @@ class MultiviewCalibrationTool:
                 current_P = int(current_P * 0.9)
 
             except RuntimeError as e:
-                logger.error(str(e))
-                return False
+                return give_up(str(e))
+
+        return give_up(f"Not enough memory for the bundle adjustment, even with {self._min_samples} samples.")
+
     def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr, quick: bool) -> Tuple[bool, Dict]:
         """
         Bundle adjustment for one refine() scenario.
@@ -786,7 +810,6 @@ class MultiviewCalibrationTool:
             if fit_model == model:
                 cov_intr = self._intrinsics_prior(prior_intr, scenario.fix_aspect_ratio, fallback=synth_intr)
 
-        return False
             cov_extr = prior_extr if prior_extr is not None else synth_extr
 
             return dict(
@@ -1112,6 +1135,59 @@ class MultiviewCalibrationTool:
         logger.info(f"Selected camera {self.rig.get_name(best_idx)} as BA anchor (Score: {scores[best_idx]:.2f})")
         return best_idx
 
+    def _snapshot_state(self) -> Dict[str, Any]:
+        """
+        Everything refine() might change, to restore if it fails.
+        """
+
+        with self.rig.locked():
+
+            cameras = [{
+                'K': np.array(cam.intrinsics.K), 'D': np.array(cam.intrinsics.D),
+                'cov_intr': None if cam.intrinsics.covariance is None else np.array(cam.intrinsics.covariance),
+                'stats_intr': copy.deepcopy(cam.intrinsics.stats),
+                'T_c2w': np.array(cam.extrinsics.T_c2w),
+                'cov_extr': None if cam.extrinsics.covariance is None else np.array(cam.extrinsics.covariance),
+                'stats_extr': copy.deepcopy(cam.extrinsics.stats),
+                'stats_model': copy.deepcopy(cam._stats),
+            } for cam in self.rig]
+
+            return {
+                'cameras': cameras,
+                'metadata': copy.deepcopy(self.rig.metadata),
+                'stats': copy.deepcopy(self.rig.stats),
+                'anchor': self._anchor_cam_idx,
+                'current_object_pose': self._current_object_pose,
+                'object_poses_stack': list(self._object_poses_stack),
+                'refined_object_poses': self._refined_object_poses,
+                'pending_positions': dict(self._pending_positions),
+            }
+
+    def _restore_state(self, state: Dict[str, Any]):
+
+        with self.rig.locked():
+
+            for cam, saved in zip(self.rig, state['cameras']):
+                cam.intrinsics.K = saved['K']
+                cam.intrinsics.D = saved['D']
+                cam.intrinsics.covariance = saved['cov_intr']
+                cam.intrinsics.stats = copy.deepcopy(saved['stats_intr'])
+                cam.extrinsics.T_c2w = saved['T_c2w']
+                cam.extrinsics.covariance = saved['cov_extr']
+                cam.extrinsics.stats = copy.deepcopy(saved['stats_extr'])
+                cam._stats = copy.deepcopy(saved['stats_model'])
+
+            self.rig.metadata.clear()
+            self.rig.metadata.update(copy.deepcopy(state['metadata']))
+            self.rig.stats.clear()
+            self.rig.stats.update(copy.deepcopy(state['stats']))
+
+        self._anchor_cam_idx = state['anchor']
+        self._current_object_pose = state['current_object_pose']
+        self._object_poses_stack = deque(state['object_poses_stack'], maxlen=self._object_poses_stack.maxlen)
+        self._refined_object_poses = state['refined_object_poses']
+        self._pending_positions = dict(state['pending_positions'])
+
     @staticmethod
     def _strict_rms(observed, reprojected, visible) -> float:
         """
@@ -1126,6 +1202,25 @@ class MultiviewCalibrationTool:
         sq = np.sum((reprojected - observed)[visible] ** 2, axis=-1)
 
         return float(np.sqrt(np.mean(sq))) if np.all(np.isfinite(sq)) else np.inf
+
+    def _ba_data_rms(self, K=None, D=None, T_c2w=None, T_o2w=None, per_sample: bool = False):
+        """
+        Reprojection RMS (px) of the prepared BA data.
+        """
+
+        reproj = project_object_to_views(
+            object_points=self._object_points,
+            T_w2c=invert_transform(self.rig.T_c2w if T_c2w is None else T_c2w),
+            T_o2w=self._ba_object_poses if T_o2w is None else T_o2w,
+            K=self.rig.K if K is None else K,
+            D=self.rig.D if D is None else D,
+            distortion_model=self.rig.distortion_model
+        )
+        if not per_sample:
+            return self._strict_rms(self._ba_points2d, reproj, self._ba_visibility)
+
+        obs, rep, vis = (np.asarray(a) for a in (self._ba_points2d, reproj, self._ba_visibility))  # (C, P, N, ...)
+        return np.array([self._strict_rms(obs[:, p], rep[:, p], vis[:, p]) for p in range(obs.shape[1])])
 
     def _sample_object_pose(self, sample: MultiviewSample, T_c2w_all: xp.ndarray) -> Tuple[xp.ndarray, float]:
         """
@@ -1292,7 +1387,10 @@ class MultiviewCalibrationTool:
         return True
 
     def _prepare_ba_data(self, P):
-        """Unpacks sample deque into dense arrays for backend."""
+        """
+        Unpacks sample deque into dense arrays for backend.
+        """
+
         C = self._nb_cameras
         N = self._object_points.shape[0]
         samples = list(self._samples_stack)[-P:]
