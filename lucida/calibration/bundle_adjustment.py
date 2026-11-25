@@ -183,11 +183,17 @@ def _jax_project(points3d, T_w2c, K, D, dist_model_idx):
     return jnp.stack([u, v], axis=-1), z
 
 
-def _jax_residual_weights(points2d, visibility_mask, K, gamma=2.0):
+def _jax_residual_weights(points2d, visibility_mask, K, edge_weight=0.5, edge_falloff=2.0):
     """
     Pure JAX computation of weights for BA residuals, based on points visibility mask,
     radial distance from principal point (downweight edges) and view count weighting
     to trust multi-view features more.
+
+    Radial weight = 1 at the principal point
+    Radial weight = edge_weight at the corners
+    With:
+        w = 1 / (1 + (1 / edge_weight - 1) * (d / d_max) ** edge_falloff)
+    (larger edge_falloff -> weight drops closer to the corners)
     """
     cx = K[:, 0, 2][:, None, None]
     cy = K[:, 1, 2][:, None, None]
@@ -200,7 +206,7 @@ def _jax_residual_weights(points2d, visibility_mask, K, gamma=2.0):
     dist_sq = jnp.square(points2d_safe[..., 0] - cx) + jnp.square(points2d_safe[..., 1] - cy)
     dist = jnp.sqrt(dist_sq)
     max_dist = jnp.sqrt(jnp.square(cx) + jnp.square(cy)) + 1e-8
-    radial_weight = 1.0 / (1.0 + (dist / max_dist) ** gamma)
+    radial_weight = 1.0 / (1.0 + (1.0 / edge_weight - 1.0) * (dist / max_dist) ** edge_falloff)
 
     # View count weighting
     # visibility_mask is (C, P, N) or (C, N), sum across cameras
@@ -959,10 +965,8 @@ def jacobian_sparsity(spec, prior_info: Optional[PriorInfo]) -> csr_matrix:
 
     curr_row = nb_residuals + nb_depth_residuals
 
-    # Add sparsity for covariance-based priors
+    # Sparsity for covariance-based priors
     if prior_info is not None:
-        # Extrinsics priors: each camera's 6 residuals depend on all 6 extrinsics params
-        # But with SRIM, each residual element depends on the full 6-vector
         if prior_info.extrinsics_srim is not None and 'extrinsics' in spec['blocks']:
             nb_optim_cams = len(optim_cam_indices)
             info = spec['blocks']['extrinsics']
@@ -1341,7 +1345,8 @@ def run_bundle_adjustment(
         fix_object_poses: bool = True,
         fix_aspect_ratio: bool = False,
         shared_intrinsics: bool = False,
-        radial_penalty: float = 2.0,
+        edge_weight: float = 0.5,
+        edge_falloff: float = 2.0,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
         k_radial_bound: float = 0.1,
@@ -1375,7 +1380,10 @@ def run_bundle_adjustment(
         fix_object_poses: If True, don't optimize object poses
         fix_aspect_ratio: If True, fix fx = fy
         shared_intrinsics: If True, share intrinsics across cameras
-        radial_penalty: Weight for radial distance penalty (radial distance from cx, cy)
+        edge_weight: Weight for points in the image corners, relative to points at the principal point
+                    (so 1 = uniform weights)
+        edge_falloff: Exponent of weight falloff with distance to the principal point
+                      (2 = quadratic, larger values drop weights closer to the corners)
         covariance_intrinsics: Optional covariance matrix for intrinsics. If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
         k_radial_bound: Bound for k1, k2, k3
@@ -1399,6 +1407,11 @@ def run_bundle_adjustment(
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
         - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
     """
+
+    if not 0.0 < edge_weight <= 1.0:
+        raise ValueError(f"edge_weight must be in (0, 1], got {edge_weight}.")
+    if not edge_falloff > 0.0:
+        raise ValueError(f"edge_falloff must be > 0, got {edge_falloff}.")
 
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
@@ -1505,7 +1518,8 @@ def run_bundle_adjustment(
         points2d=img_pts_jax,
         visibility_mask=jnp.array(points_weights_np),
         K=jnp.array(K),
-        gamma=radial_penalty
+        edge_weight=edge_weight,
+        edge_falloff=edge_falloff
     )
 
     fixed_params = {
