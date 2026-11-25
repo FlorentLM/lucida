@@ -79,6 +79,9 @@ class MultiviewSettings:
     max_rotation_disagreement: float = 10.0   # Degrees
     max_position_disagreement: float = 50.0   # % of the board diagonal
 
+    # Max depth range between the board and all cameras (both directions)
+    max_depth_ratio: float = 2.0
+
     # Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
     max_sample_rms: float = 5.0
 

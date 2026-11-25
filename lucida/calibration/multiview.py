@@ -125,6 +125,9 @@ class MultiviewCalibrationTool:
         self._detection_buffer: List[Dict[int, Observation]] = [{} for _ in range(self._nb_cameras)]
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
+        # First-sighting positions of cameras (not yet positioned) waiting for confirmation
+        self._pending_positions: Dict[int, xp.ndarray] = {}
+
         # Samples for BA
         self._min_samples = min_samples if min_samples is not None else settings.min_samples
         self._max_samples = max_samples if max_samples is not None else settings.max_samples
@@ -174,6 +177,8 @@ class MultiviewCalibrationTool:
 
         if self._refined_object_poses is not None:
             self._refined_object_poses = T_old2new @ self._refined_object_poses
+
+        self._pending_positions = {idx: T_old2new @ T for idx, T in self._pending_positions.items()}
 
         logger.info(f"[MultiviewTool] Origin updated. Rig metadata volume was transformed.")
 
@@ -309,7 +314,7 @@ class MultiviewCalibrationTool:
         T_c2w_known = self.rig.T_c2w[active_indices[is_known]]
         T_o2c_known = sample.T_o2c[is_known]
 
-        # Get pno errors to weight the quaternion averaging
+        # Get pnp errors to weight the quaternion averaging
         pnp_errors = sample.pnp_errors[is_known]
 
         T_o2w_votes = T_c2w_known @ T_o2c_known
@@ -333,8 +338,13 @@ class MultiviewCalibrationTool:
             self._current_object_pose = None
             return
 
-        # Coverage Filter: Only keep this frame if it adds new info to at least one camera
-        should_add = False
+        # Depth consistency: assume all cameras are within _DEPTH_CONSISTENCY_RATIO from the board
+        board_distances = xp.linalg.norm(sample.T_o2c[:, :3, 3], axis=-1)
+        ref_distance = xp.median(board_distances[is_known])
+        depth_plausible = (
+            (board_distances >= ref_distance / self._max_depth_ratio) &
+            (board_distances <= ref_distance * self._max_depth_ratio)
+        )
 
         for i, cam_idx in enumerate(sample.cam_indices):
             points = sample.image_points[i]
@@ -352,16 +362,16 @@ class MultiviewCalibrationTool:
 
         self._object_poses_stack.append(T_o2w)  # only added to the stack if novel enough
 
-        # Update CameraRig extrinsics
         with self.rig.locked():
             for i, cam_idx in enumerate(active_indices):
                 if cam_idx == self._anchor_cam_idx:
                     continue  # dont update origin
 
-                # T_c2w_detected[i] is the new world position for camera cam_idx
-                self.rig[cam_idx].extrinsics.T_c2w = T_c2w_detected[i]
+                if not depth_plausible[i]:
+                    logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': inconsistent distance to the board.")
+                    continue
 
-                # TODO: Maybe a running average would be better than overwriting here ??
+                self._commit_camera_position(cam_idx, T_c2w_detected[i], positioned_cams[cam_idx])
 
         # Store for BA with rolling buffer management
         if len(self._samples_stack) == self._samples_stack.maxlen:
@@ -371,6 +381,38 @@ class MultiviewCalibrationTool:
 
         self._samples_stack.append(sample)  # TODO: Maybe only store the disambiguated poses???
         self._update_monitors(sample, remove=False)
+
+    def _commit_camera_position(self, cam_idx: int, T_c2w_candidate: xp.ndarray, already_positioned: bool):
+        """
+        Apply a camera position (unless it jumps further than max_position_disagreement).
+        A camera positioned for the first time needs 2 consistent sightings.
+        """
+        new_center = T_c2w_candidate[:3, 3]
+
+        if already_positioned:
+            current_center = self.rig[cam_idx].extrinsics.T_c2w[:3, 3]
+            if float(xp.linalg.norm(new_center - current_center)) > self._max_position_disagreement:
+                logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': position jump above threshold.")
+                return
+
+            self._pending_positions.pop(cam_idx, None)
+            self.rig[cam_idx].extrinsics.T_c2w = T_c2w_candidate
+            return
+
+        pending = self._pending_positions.get(cam_idx)
+        if pending is None:
+            self._pending_positions[cam_idx] = T_c2w_candidate
+            return
+
+        if float(xp.linalg.norm(new_center - pending[:3, 3])) > self._max_position_disagreement:
+            logger.debug(f"[DEPTH_PENDING] '{self.rig.get_name(cam_idx)}': first sightings disagree.")
+            self._pending_positions[cam_idx] = T_c2w_candidate
+            return
+
+        self.rig[cam_idx].extrinsics.T_c2w = T_c2w_candidate
+        del self._pending_positions[cam_idx]
+
+        logger.info(f"Camera '{self.rig.get_name(cam_idx)}' positioned.")
 
     def _get_priors(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
         """
