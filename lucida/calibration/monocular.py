@@ -206,6 +206,7 @@ class MonocularCalibrationTool:
         )
 
         if not calib_results.success:
+            logger.warning(f"[{self.camera.name}] Intrinsics calibration failed: {calib_results.error_message}")
             return False
 
         new_rms_per_view = calib_results.rms_per_view
@@ -237,6 +238,18 @@ class MonocularCalibrationTool:
             if not is_plausible:
                 logger.warning(f"[{self.camera.name}] Rejected new intrinsics: implausible vs. reference "
                                 f"(focal_ratio<={self.profile.guard_focal_ratio}, pp_frac<={self.profile.guard_pp_frac}).")
+                update = False
+
+        # Views cant determine the focal length (board too small, not tilted enough?): large std dev
+        std_devs = calib_results.std_devs_intrinsics
+        if update and checks.max_focal_std > 0 and std_devs is not None and len(std_devs) >= 2:
+            focal_std = 100 * float(np.max(std_devs[:2] / np.diag(calib_results.K)[:2]))
+
+            if not focal_std <= checks.max_focal_std:
+                logger.warning(
+                    f"[{self.camera.name}] Rejected new intrinsics: undetermined focal length "
+                    f"(std dev {focal_std:.0f}% > max_focal_std = {checks.max_focal_std}%)."
+                )
                 update = False
 
         if update:
