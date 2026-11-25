@@ -1739,6 +1739,43 @@ def test_solve_pnp_general_points():
 
     print("✓ test_solve_pnp_general_points passed")
 
+
+def test_intrinsics_covariance_layouts():
+    """
+    [fx, fy, cx, cy, d...] (stored in Intrinsics) <-> [f, cx, cy, d...] (optimised when fx == fy).
+    """
+    from lucida.calibration.covariance import (
+        reduce_intrinsics_covariance, expand_intrinsics_covariance,
+        has_placeholder_variance, intrinsics_covariance_from_opencv
+    )
+
+    rng = np.random.default_rng(0)
+    A = rng.normal(size=(2, 7, 7))
+    cov_single_f = A @ np.swapaxes(A, -1, -2)   # (2, 7, 7): f, cx, cy + 4 coefficients
+
+    full = expand_intrinsics_covariance(cov_single_f)
+    assert full.shape == (2, 8, 8)
+    assert np.allclose(full[:, 0, 0], full[:, 1, 1]) and np.allclose(full[:, 0, 0], full[:, 0, 1])   # fx == fy
+    assert np.allclose(full[:, 2:, 2:], cov_single_f[:, 1:, 1:])
+    assert np.allclose(reduce_intrinsics_covariance(full), cov_single_f)
+    assert not has_placeholder_variance(full)
+
+    # A covariance padded by Intrinsics (parameters not estimated) is not a usable prior
+    intr = Intrinsics(K=np.array([[1000.0, 0, 500], [0, 1000.0, 400], [0, 0, 1]]), D=np.zeros(4),
+                      image_size=(1000, 800), distortion_model='simple')
+    intr.covariance = cov_single_f[0]   # one row/column short: padded
+    assert has_placeholder_variance(np.asarray(intr.covariance))
+
+    # OpenCV std devs. With a fixed fx/fy ratio it reports 0 for fx
+    std = np.array([0.0, 0.4, 0.3, 0.3, 1e-3, 2e-3, 1e-4, 1e-4])
+    K = np.array([[1010.0, 0, 500], [0, 1000.0, 400], [0, 0, 1]])
+    cov = intrinsics_covariance_from_opencv(std, K=K, inflation=3.0)
+    assert np.isclose(np.sqrt(cov[1, 1]), 1.2) and np.isclose(np.sqrt(cov[0, 0]), 1.2 * 1.01)
+    assert np.isclose(cov[0, 1] / np.sqrt(cov[0, 0] * cov[1, 1]), 1.0)   # fully correlated
+    assert np.isclose(np.sqrt(reduce_intrinsics_covariance(cov)[0, 0]), 1.2 * 1.005)
+
+    print("✓ test_intrinsics_covariance_layouts passed")
+
 def test_solve_pnp_rejects_outliers():
     """
     A single very wrong detection must not pull the pose and clean data must lose no point.

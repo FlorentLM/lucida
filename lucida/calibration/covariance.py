@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple, Union
 import numpy as np
 from scipy.linalg import cholesky
 from lucida import DistortionModel
@@ -26,7 +26,7 @@ def covariance_to_infmat(covariance_matrix: np.ndarray, regularization: float = 
     Converts covariance matrix to information matrix (inverse).
 
     Args:
-        regularization: Small regularization added to diagonal for numerical stability.
+        regularization: Small regularisation added to diagonal for numerical stability.
     """
     reg_cov = covariance_matrix.copy()
 
@@ -68,66 +68,118 @@ def infmat_to_SRIM(information_matrix: np.ndarray) -> np.ndarray:
         return srim_flat.reshape(batch_shape + (n, n))
 
 
-def covariance_from_std(
+def synthetic_prior_covariances(
         nb_cameras: int,
         distortion_model: 'DistortionModel',
         fix_aspect_ratio: bool,
         shared_intrinsics: bool,
-        sigma_f: float = 100.0,  # TODO: tune these for our cameras + lenses combinations
-        sigma_c: float = 10.0,
-        sigma_d: float = 0.1,
-        sigma_r: float = 0.1,
-        sigma_t: float = 10.0
-) -> Tuple[np.ndarray, np.ndarray]:
+        sigma_f: Union[float, np.ndarray],
+        sigma_c: Union[float, np.ndarray],
+        sigma_d: float,
+        sigma_r: float,
+        sigma_t: float
+    ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Creates diagonal covariance matrices from scalar standard deviations.
-    This is useful for the first BA run when no prior covariance is available.
+    Diagonal covariance matrices from standard deviations, for BA runs without an actual prior covariance.
 
     Args:
         nb_cameras: Number of cameras
-        nb_dist_coeffs: Number of distortion coefficients
-        fix_aspect_ratio: Whether aspect ratio is fixed (affects K size)
+        distortion_model: Distortion model
+        fix_aspect_ratio: Whether fx == fy
         shared_intrinsics: Whether intrinsics are shared across cameras
-        sigma_f: Standard deviation for focal length (in pixels)
-        sigma_c: Standard deviation for principal point (in pixels)
-        sigma_d: Standard deviation for distortion coefficients
-        sigma_r: Standard deviation for rotation (in radians)
-        sigma_t: Standard deviation for translation (in scene units)
+        sigma_f: Focal length (px), scalar or one per intrinsics set
+        sigma_c: Principal point (px), scalar or one per intrinsics set
+        sigma_d: Distortion coefficients
+        sigma_r: Rotation (radians)
+        sigma_t: Translation (scene units)
 
     Returns:
-        Extrinsics covariance and Intrinsics covariance arrays
+        Extrinsics covariance (C-1, 6, 6) and intrinsics covariance (nb_sets, dim, dim)
     """
 
-    nb_optim_cams = nb_cameras - 1
     nb_intr_sets = 1 if shared_intrinsics else nb_cameras
-
-    # Tiny epsilon to avoid singular matrices if any sigma passed is 0
     eps = 1e-9
 
-    # Extrinsics: (C-1, 6, 6) diagonal (each camera has rvec, tvec)
-    extr_variances = np.array([sigma_r ** 2 + eps] * 3 + [sigma_t ** 2 + eps] * 3)
-    extrinsics_cov = np.zeros((nb_optim_cams, 6, 6))
-    for i in range(nb_optim_cams):
-        extrinsics_cov[i] = np.diag(extr_variances)
+    extr_variances = np.array([sigma_r] * 3 + [sigma_t] * 3) ** 2 + eps
+    extrinsics_cov = np.tile(np.diag(extr_variances), (nb_cameras - 1, 1, 1))
 
-    # Intrinsics
-    nb_K = 3 if fix_aspect_ratio else 4
-    nb_dist_coeffs = len(dist_coeffs_names(distortion_model))
-    intrinsics_dim = nb_K + nb_dist_coeffs
-
-    # Build variance vector for one intrinsics set
-    if fix_aspect_ratio:
-        intr_variances = np.array([sigma_f ** 2 + eps, sigma_c ** 2 + eps, sigma_c ** 2 + eps])
-    else:
-        intr_variances = np.array([sigma_f ** 2 + eps, sigma_f ** 2 + eps, sigma_c ** 2 + eps, sigma_c ** 2 + eps])
-
-    # Add distortion variances
-    if nb_dist_coeffs > 0:
-        intr_variances = np.concatenate([intr_variances, np.full(nb_dist_coeffs, sigma_d ** 2 + eps)])
-
-    intrinsics_cov = np.zeros((nb_intr_sets, intrinsics_dim, intrinsics_dim))
-    for i in range(nb_intr_sets):
-        intrinsics_cov[i] = np.diag(intr_variances)
+    nb_f = 1 if fix_aspect_ratio else 2
+    sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, nb_f))
+    sigma_c = np.broadcast_to(np.asarray(sigma_c, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, 2))
+    sigma_d = np.full((nb_intr_sets, len(dist_coeffs_names(distortion_model))), sigma_d)
+    intr_variances = np.concatenate([sigma_f, sigma_c, sigma_d], axis=1) ** 2 + eps
+    intrinsics_cov = intr_variances[:, :, None] * np.eye(intr_variances.shape[1])
 
     return extrinsics_cov, intrinsics_cov
 
+
+PLACEHOLDER_VARIANCE = 1000.0
+
+
+def reduce_intrinsics_covariance(cov: np.ndarray) -> np.ndarray:
+    """
+    Convert intrinsics covariance(s) from the [fx, fy, ...] layout to the fx == fy
+    layout [f, ...] (with f = (fx + fy) / 2).
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    n = cov.shape[-1]
+
+    A = np.zeros((n - 1, n))
+    A[0, 0] = A[0, 1] = 0.5
+    A[1:, 2:] = np.eye(n - 2)
+
+    return A @ cov @ A.T
+
+
+def expand_intrinsics_covariance(cov: np.ndarray) -> np.ndarray:
+    """
+    Convert intrinsics covariance(s) from the fx == fy layout [f, ...] to the [fx, fy, ...]
+    layout (fx and fy fully correlated).
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    n = cov.shape[-1]
+
+    B = np.zeros((n + 1, n))
+    B[0, 0] = B[1, 0] = 1.0
+    B[2:, 1:] = np.eye(n - 1)
+
+    return B @ cov @ B.T
+
+
+def has_placeholder_variance(cov: np.ndarray) -> bool:
+    """
+    True if a covariance matrix has a parameter padded with PLACEHOLDER_VARIANCE
+    (i.e. it was never estimated)
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    cov = cov.reshape((-1,) + cov.shape[-2:])
+
+    diag = np.diagonal(cov, axis1=-2, axis2=-1)
+    off_diag = np.abs(cov).sum(axis=-1) - np.abs(diag)
+
+    return bool(np.any((diag == PLACEHOLDER_VARIANCE) & (off_diag == 0.0)))
+
+
+def intrinsics_covariance_from_opencv(
+        std_devs: np.ndarray,
+        K: Optional[np.ndarray] = None,
+        inflation: float = 1.0
+    ) -> np.ndarray:
+    """
+    Intrinsics covariance [fx, fy, cx, cy, d...] from OpenCV's std devs of a monocular calibration.
+
+    Args:
+        std_devs: Standard deviations [fx, fy, cx, cy, d...]
+        K: Camera matrix. Needed with a fixed fx/fy ratio (fx is then fully correlated to fy)
+        inflation: Factor applied to the standard deviations (OpenCV's are too optimistic)
+    """
+    std = np.asarray(std_devs, dtype=np.float64).ravel() * float(inflation)
+    cov = np.diag(std ** 2)
+
+    if K is not None and len(std) >= 2 and std[0] == 0.0 and std[1] > 0.0:
+        K = np.asarray(K, dtype=np.float64)
+        ratio = K[0, 0] / K[1, 1]
+        cov[0, 0] = (ratio * std[1]) ** 2
+        cov[0, 1] = cov[1, 0] = ratio * std[1] ** 2
+
+    return cov
