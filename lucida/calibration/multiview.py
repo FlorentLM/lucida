@@ -252,17 +252,31 @@ class MultiviewCalibrationTool:
         return True
 
     def _flush_frames(self):
-        """Process stale frames with overlap."""
-        for frame_num in self._find_stale_frames():
-            # Collect all cameras that detected this frame
-            detections = []
-            for i in range(self._nb_cameras):
-                if frame_num in self._detection_buffer[i]:
-                    detections.append(self._detection_buffer[i].pop(frame_num))
+        """
+        Process stale frames with overlap.
+        """
+        for frame_num in sorted(self._find_stale_frames()):
+            self._process_frame(frame_num)
 
-            # Need at least 2 cameras to do stereo consensus
-            if len(detections) >= 2:
-                self._estimate_poses(detections)
+    def _process_frame(self, frame_num: int):
+
+        # Collect all cameras that detected this frame
+        detections = []
+        for i in range(self._nb_cameras):
+            if frame_num in self._detection_buffer[i]:
+                detections.append(self._detection_buffer[i].pop(frame_num))
+
+        # Need at least 2 cameras to do stereo consensus
+        if len(detections) >= 2:
+            self._estimate_poses(detections)
+
+    def flush(self, up_to: Optional[int] = None):
+        """
+        Processes buffered detections (optionally up to a frame).
+        """
+        pending = {f for buf in self._detection_buffer for f in buf if up_to is None or f <= up_to}
+        for frame_num in sorted(pending):
+            self._process_frame(frame_num)
 
     def _find_stale_frames(self) -> List[int]:
         valid_indices = self._current_frame_indices[self._current_frame_indices >= 0]
