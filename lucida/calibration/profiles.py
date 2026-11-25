@@ -1,0 +1,217 @@
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Union
+import rtoml
+
+
+PRESETS_DIR = Path(__file__).parent / 'presets'
+
+
+@dataclass
+class RefineSettings:
+    """
+    Bundle adjustment settings for one refine() scenario
+    """
+
+    focal_change: float         # % of the focal length
+    pp_change: float            # % of the image size (largest side)
+    distortion_change: float    # Coefficient values
+    rotation_change: float      # Degrees
+    position_change: float      # % of the typical camera-to-board distance
+
+    edge_weight: float = 1.0
+    edge_falloff: float = 2.0
+
+    # Scale of the Cauchy loss in px: residuals above it count as outliers
+    # (rough start scenarios generally need more than this default)
+    outlier_scale: float = 2.5
+    shared_intrinsics: bool = False
+
+    # TODO: every scenario currently optimises everything but the board geometry
+    fix_intrinsics: bool = False
+    fix_extrinsics: bool = False
+    fix_object_points: bool = True
+    fix_object_poses: bool = False
+    fix_aspect_ratio: bool = True
+
+    # Solver params
+    solver_max_evaluations: int = 500
+    solver_tolerance: Optional[float] = None  # None = default (or quick mode) tolerance
+
+    # Optional label for progress/log output
+    label: Optional[str] = None
+
+    def __post_init__(self):
+        if not 0.0 < self.edge_weight <= 1.0:
+            raise ValueError(f"edge_weight must be in (0, 1], got {self.edge_weight}")
+        if not self.edge_falloff > 0.0:
+            raise ValueError(f"edge_falloff must be > 0, got {self.edge_falloff}")
+        if not self.outlier_scale > 0.0:
+            raise ValueError(f"outlier_scale must be > 0, got {self.outlier_scale}")
+
+
+@dataclass
+class MonocularSettings:
+    """Single camera calibration."""
+
+    min_samples: int = 15
+    max_samples: int = 100
+
+    # With initial intrinsics: keep the fx/fy ratio
+    fix_aspect_ratio: bool = True
+
+    # Store std devs x this factor (used as the intrinsics covariance in multiview tool)
+    std_inflation: float = 3.0   # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
+
+
+@dataclass
+class MultiviewSettings:
+    """Multi-camera calibration."""
+
+    min_samples: int = 100
+    max_samples: int = 300
+    min_shared_samples: int = 50    # Min samples shared by linked cameras (0 disables)
+
+    # Online consensus: max disagreement between two estimates of the same pose
+    max_rotation_disagreement: float = 10.0   # Degrees
+    max_position_disagreement: float = 50.0   # % of the board diagonal
+
+    # Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
+    max_sample_rms: float = 5.0
+
+
+@dataclass
+class DistortionBounds:
+    """Optimiser bounds for the distortion coefficients."""
+
+    k_radial: float = 0.1       # k1, k2, k3
+    k_higher: float = 0.05      # k4, k5, k6
+    p_tangential: float = 0.05  # p1, p2
+
+
+@dataclass
+class SanityChecks:
+    """Reject a calibration result that ends too far from what it started."""
+
+    max_focal_ratio: float = 2.0    # Max new/reference focal length ratio (both directions)
+    max_pp_drift: float = 50.0      # Max principal point drift, % of (largest) image side
+    max_focal_std: float = 2.0      # Max std dev of focal length in monocular calibration, % (0 disables)
+
+
+@dataclass
+class RefineScenarios:
+    """Bundle adjustment settings for the three refine() scenarios."""
+
+    from_scratch: RefineSettings = field(
+        default_factory=lambda: RefineSettings(     # No priors
+            focal_change=7.0,
+            pp_change=0.05,
+            distortion_change=0.1,
+            rotation_change=570,
+            position_change=100,
+            edge_weight=0.5,
+            edge_falloff=4.0,
+            outlier_scale=5.0,
+            solver_tolerance=1e-6,
+            label='From scratch'
+        )
+    )
+
+    trusted_intrinsics: RefineSettings = field(
+        default_factory=lambda: RefineSettings(     # With intrinsics prior
+            focal_change=0.03,
+            pp_change=0.025,
+            distortion_change=0.01,
+            rotation_change=570,
+            position_change=100,
+            edge_weight=0.5,
+            edge_falloff=4.0,
+            solver_tolerance=1e-6,
+            label='Pose estimation'
+        )
+    )
+
+    trusted_all: RefineSettings = field(
+        default_factory=lambda: RefineSettings(     # With intrinsics and extrinsics priors
+            focal_change=0.03,
+            pp_change=0.025,
+            distortion_change=0.01,
+            rotation_change=0.6,
+            position_change=0.05,
+            edge_weight=1.0,
+            outlier_scale=5.0,
+            solver_tolerance=1e-6,
+            label='Refinement')
+    )
+
+
+def _from_table(cls, table, where: str):
+    try:
+        return cls(**table)
+    except TypeError as e:
+        raise ValueError(f'{where}: {e}') from None
+
+
+@dataclass
+class Profile:
+    """All calibration parameters for one kind of rig / lens setup."""
+
+    name: str
+
+    monocular: MonocularSettings = field(default_factory=MonocularSettings)
+    multiview: MultiviewSettings = field(default_factory=MultiviewSettings)
+
+    distortion_bounds: DistortionBounds = field(default_factory=DistortionBounds)
+    sanity_checks: SanityChecks = field(default_factory=SanityChecks)
+
+    refine: RefineScenarios = field(default_factory=RefineScenarios)
+
+    @staticmethod
+    def is_preset(name: str) -> bool:
+        """True if 'name' is a preset (i.e. not a path)."""
+        return (PRESETS_DIR / f'{name}.toml').is_file()
+
+    @classmethod
+    def load(cls, name_or_path: Union[str, Path]) -> 'Profile':
+        """
+        Loads a calibration profile from a TOML file.
+
+        Args:
+            name_or_path: Name of a preset (e.g. 'macro', 'generic'),
+                or a path to a custom TOML file.
+        """
+
+        path = PRESETS_DIR / f'{name_or_path}.toml'
+
+        if not path.is_file():
+            path = Path(name_or_path)
+
+        if not path.is_file():
+            available = sorted(p.stem for p in PRESETS_DIR.glob('*.toml'))
+            raise FileNotFoundError(f"No such calibration profile '{name_or_path}'. Available presets: {available}")
+
+        data = dict(rtoml.load(path))
+        data.setdefault('name', path.stem)
+
+        tables = {
+            'monocular': MonocularSettings,
+            'multiview': MultiviewSettings,
+            'distortion_bounds': DistortionBounds,
+            'sanity_checks': SanityChecks
+        }
+
+        for key, settings_cls in tables.items():
+            if key in data:
+                data[key] = _from_table(settings_cls, data[key], f"{path} [{key}]")
+
+        if 'refine' in data:
+            if not isinstance(data['refine'], dict):
+                raise ValueError(f"{path}: 'refine' must be a table")
+
+            scenarios = {
+                scenario: _from_table(RefineSettings, table, f"{path} [refine.{scenario}]")
+                         for scenario, table in data['refine'].items()
+            }
+            data['refine'] = _from_table(RefineScenarios, scenarios, f"{path} [refine]")
+
+        return _from_table(cls, data, str(path))
