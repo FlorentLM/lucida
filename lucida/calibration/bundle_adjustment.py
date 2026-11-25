@@ -14,6 +14,7 @@ from lucida.calibration.covariance import covariance_to_infmat, infmat_to_SRIM
 from lucida.utils.general import CallbackOutputStream
 from lucida.geometry.backend import USE_JAX
 from lucida.geometry import compose_transform_matrix, invert_transform, transform_points, decompose_transform_matrix
+from lucida.geometry import compose_transform_matrix, decompose_transform_matrix, transform_points
 
 if TYPE_CHECKING:
     from lucida.core.commons import DistortionModel
@@ -230,9 +231,9 @@ class PriorInfo:
     intrinsics_srim: Optional[jnp.ndarray] = None  # (nb_intr_sets, n_K + n_D, n_K + n_D), or None
     intrinsics_mean: Optional[jnp.ndarray] = None  # (nb_intr_sets, n_K + n_D)
 
-    # Extrinsics priors (per-camera, excluding origin)
-    extrinsics_srim: Optional[jnp.ndarray] = None  # (C-1, 6, 6), or None
-    extrinsics_mean: Optional[jnp.ndarray] = None  # (C-1, 6), rvec, tvec concatenated
+    # Extrinsics priors (excluding origin camera if there is one)
+    extrinsics_srim: Optional[jnp.ndarray] = None  # (nb_optim_cams, 6, 6), or None
+    extrinsics_mean: Optional[jnp.ndarray] = None  # (nb_optim_cams, 6), rvec, tvec concatenated
 
 
 def prepare_prior_info(
@@ -249,6 +250,7 @@ def prepare_prior_info(
         initial_params: Dictionary with initial parameter values (for means)
         covariance_intrinsics: Covariance matrix for intrinsics. Shape depends on distortion model
         covariance_extrinsics: Covariance matrix for extrinsics. Shape (C-1, 6, 6) because origin camera is fixed
+                               (or (C, 6, 6) without origin camera)
 
     Returns:
         PriorInfo object with SRIMs and means, or None if no priors
@@ -257,7 +259,7 @@ def prepare_prior_info(
         return None
 
     cfg = spec['config']
-    origin_cam_idx = cfg['origin_cam_idx']
+    optim_cams = list(cfg['optim_cam_indices'])
 
     extr_srim = None
     extr_mean = None
@@ -269,16 +271,19 @@ def prepare_prior_info(
         extr_info = covariance_to_infmat(covariance_extrinsics)
         extr_srim = jnp.array(infmat_to_SRIM(extr_info))
 
+        if np.shape(covariance_extrinsics)[0] != len(optim_cams):
+            raise ValueError(f"covariance_extrinsics has {np.shape(covariance_extrinsics)[0]} entries, "
+                             f"expected one per optimised camera ({len(optim_cams)}).")
+
         # Build mean from initial rvecs/tvecs (excluding origin)
         camera_rvecs = initial_params['camera_rvecs']
         camera_tvecs = initial_params['camera_tvecs']
-        mask = np.arange(cfg['nb_cams']) != origin_cam_idx
 
         # Concatenate rvec and tvec for each camera
         extr_mean = jnp.concatenate([
-            jnp.array(camera_rvecs[mask]),
-            jnp.array(camera_tvecs[mask])
-        ], axis=-1)  # (C-1, 6)
+            jnp.array(camera_rvecs[optim_cams]),
+            jnp.array(camera_tvecs[optim_cams])
+        ], axis=-1)  # (nb_optim_cams, 6)
 
     # Intrinsics priors
     if covariance_intrinsics is not None:
@@ -353,6 +358,9 @@ def _get_parameter_spec(
     spec['blocks'] = {}
     current_offset = 0
 
+    optim_cam_indices = tuple(c for c in range(nb_cams) if origin_cam_idx is None or c != origin_cam_idx)
+    spec['config']['optim_cam_indices'] = optim_cam_indices
+
     is_shared = shared_intrinsics and nb_cams > 1
     nb_intr_sets = 1 if is_shared else nb_cams
 
@@ -378,7 +386,7 @@ def _get_parameter_spec(
             current_offset += size_dist
 
     if not fix_extrinsics:
-        nb_optim_cams = nb_cams - 1
+        nb_optim_cams = len(optim_cam_indices)
         spec['blocks']['extrinsics'] = {'offset': current_offset, 'size': 6 * nb_optim_cams}
         current_offset += 6 * nb_optim_cams
 
@@ -394,7 +402,35 @@ def _get_parameter_spec(
     return spec
 
 
-def _get_parameter_scales(spec, initial_params, images_sizes_wh):
+def scene_scale(cameras_poses, object_points, object_poses, visibility_mask) -> Optional[float]:
+    """
+    Pure NumPy. Median distance between cameras and the points they see (or None).
+
+    Args:
+        cameras_poses: Camera-to-world poses (C, 4, 4)
+        object_points: 3D points (N, 3), or (P * N, 3) in world coordinates
+        object_poses: Object-to-world poses (P, 4, 4), or None if the points are in world coordinates
+        visibility_mask: (C, P, N)
+    """
+
+    if object_points is None:
+        return None
+
+    X = np.asarray(object_points, dtype=np.float64)
+    if object_poses is not None:
+        X = np.asarray(transform_points(X, np.asarray(object_poses, dtype=np.float64)))
+    else:
+        X = X.reshape(-1, np.shape(visibility_mask)[-1], 3)
+
+    centres = np.asarray(cameras_poses, dtype=np.float64)[:, :3, 3]
+    dist = np.linalg.norm(X[None] - centres[:, None, None], axis=-1)
+    dist = np.broadcast_to(dist, np.shape(visibility_mask))[np.asarray(visibility_mask) > 0]
+    scale = float(np.median(dist)) if dist.size else 0.0
+
+    return scale if scale > 0 else None
+
+
+def _get_parameter_scales(spec, initial_params, images_sizes_wh, depth: float):
     """Pure NumPy. Computes characteristic scales for optimiser."""
 
     cfg = spec['config']
@@ -414,8 +450,8 @@ def _get_parameter_scales(spec, initial_params, images_sizes_wh):
             cam_idx = 0 if is_shared else i
             w, h = images_sizes_wh[cam_idx]
             offset = info['offset'] + i * size_per_set
-            f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 1000.0
-            f_scale = max(100.0, float(f_val))
+            f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 0.0
+            f_scale = max(float(f_val), 0.1 * max(w, h))
 
             if cfg['fix_aspect_ratio']:
                 scales[offset:offset + 3] = [f_scale, w, h]
@@ -424,14 +460,13 @@ def _get_parameter_scales(spec, initial_params, images_sizes_wh):
 
     if 'extrinsics' in spec['blocks']:
         info = spec['blocks']['extrinsics']
-        nb_optim_cams = C - 1
+        nb_optim_cams = len(cfg['optim_cam_indices'])
         t_scales = np.ones(3 * nb_optim_cams)
 
-        # Try to guess scale from initial translation magnitude
+        # Spread of the cameras (unless very close together)
         if 'camera_tvecs' in initial_params:
-            t_std = np.std(initial_params['camera_tvecs'], axis=0)
-            t_avg = np.mean(t_std) if np.mean(t_std) > 1e-4 else 1.0
-            t_scales[:] = t_avg
+            spread = float(np.mean(np.std(initial_params['camera_tvecs'], axis=0)))
+            t_scales[:] = max(spread, 0.01 * depth)
 
         scales[info['offset']:info['offset'] + info['size']] = np.concatenate(
             [np.full(3 * nb_optim_cams, 0.1), t_scales])
@@ -439,12 +474,16 @@ def _get_parameter_scales(spec, initial_params, images_sizes_wh):
     if 'object_poses' in spec['blocks']:
         info = spec['blocks']['object_poses']
         scales[info['offset']:info['offset'] + info['size']] = np.concatenate([np.full(3 * P, 0.1),
-                                                                               np.ones(3 * P)])
+                                                                               np.full(3 * P, 0.01 * depth)])
+
+    if 'object_points' in spec['blocks']:
+        info = spec['blocks']['object_points']
+        scales[info['offset']:info['offset'] + info['size']] = 0.01 * depth
 
     return scales
 
 
-def _get_bounds(spec, images_sizes_wh):
+def _get_bounds(spec, images_sizes_wh, k_lim: float = 0.1, k_higher: float = 0.05, p_lim: float = 0.05):
     """
     Pure NumPy. Computes bounds for optimiser.
     """
@@ -477,20 +516,6 @@ def _get_bounds(spec, images_sizes_wh):
         nb_sets = 1 if cfg['shared_intrinsics'] else cfg['nb_cams']
         model = cfg['distortion_model']
 
-        # Create bounds
-
-        # TODO: These should be configurable based on type of lens
-
-        # This works well for our Basler cameras + Basler 50 mm lenses + 10 mm extender rings
-        k_lim = 0.1
-        p_lim = 0.05
-        k_higher = 0.05
-
-        # Generic bounds that should work for most industrial lenses
-        # k_lim = 0.5
-        # p_lim = 0.05
-        # k_higher = 0.05
-
         if model == 'fisheye':
             # k1, k2, k3, k4
             dist_bounds_map = [(-k_lim, k_lim)] * 4
@@ -517,6 +542,35 @@ def _get_bounds(spec, images_sizes_wh):
         ub[info['offset']:info['offset'] + info['size']] = dist_ub
 
     return lb, ub
+
+
+def _distortion_near_bounds(spec, x, lb, ub, near_bound_fraction=0.8):
+    """
+    Pure NumPy. Lists the distortion coefficients that ended up close to their bounds.
+    """
+
+    if 'D' not in spec['blocks']:
+        return []
+
+    cfg = spec['config']
+    info = spec['blocks']['D']
+    nb_sets = 1 if cfg['shared_intrinsics'] else cfg['nb_cams']
+    nb_coeffs = info['size'] // nb_sets
+    coeff_names = dist_coeffs_names(cfg['distortion_model'])
+
+    messages = []
+    for s in range(nb_sets):
+        label = 'shared' if (nb_sets == 1 and cfg['nb_cams'] > 1) else f'cam {s}'
+
+        for j in range(nb_coeffs):
+            idx = info['offset'] + s * nb_coeffs + j
+            lo, hi = lb[idx], ub[idx]
+            frac = abs(x[idx] - 0.5 * (hi + lo)) / (0.5 * (hi - lo))  # 0 at centre, 1 at a bound
+
+            if frac >= near_bound_fraction:
+                messages.append(f"{label}: {coeff_names[j]}={x[idx]:+.4f} "
+                                f"at {100 * frac:.0f}% of its bounds [{lo:g}, {hi:g}]")
+    return messages
 
 
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -548,10 +602,9 @@ def _pack_params_numpy(spec, K, D, camera_rvecs, camera_tvecs, object_points, ob
         parts.append(np.mean(block, axis=0) if is_shared else block.ravel())
 
     if 'extrinsics' in spec['blocks']:
-        origin = cfg['origin_cam_idx']
-        mask = np.arange(cfg['nb_cams']) != origin
-        parts.append(camera_rvecs[mask].ravel())
-        parts.append(camera_tvecs[mask].ravel())
+        optim_cams = list(cfg['optim_cam_indices'])
+        parts.append(camera_rvecs[optim_cams].ravel())
+        parts.append(camera_tvecs[optim_cams].ravel())
 
     if 'object_poses' in spec['blocks']:
         parts.append(object_rvecs.ravel())
@@ -612,11 +665,11 @@ def _unpack_params_jax(spec, x, fixed_params):
     if 'extrinsics' in spec['blocks']:
         info = spec['blocks']['extrinsics']
         vals = x[info['offset']:info['offset'] + info['size']]
-        nb_opt = C - 1
+        nb_opt = len(cfg['optim_cam_indices'])
         r_opt = vals[:3 * nb_opt].reshape(nb_opt, 3)
         t_opt = vals[3 * nb_opt:].reshape(nb_opt, 3)
 
-        optim_indices = jnp.delete(jnp.arange(C), cfg['origin_cam_idx'])
+        optim_indices = jnp.array(cfg['optim_cam_indices'], dtype=jnp.int32)
         camera_rvecs = camera_rvecs.at[optim_indices].set(r_opt)
         camera_tvecs = camera_tvecs.at[optim_indices].set(t_opt)
 
@@ -744,11 +797,10 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
 
     # Depth barrier
     # If Z < near_plane, add a cost (near_plane - Z): this pushes points in front of the camera
-    near_plane = fixed_params['near_plane']
-    depth_violation = jnp.maximum(0.0, near_plane - z_depths)
+    depth_violation = jnp.maximum(0.0, fixed_params['near_plane'] - z_depths)
 
     # Weight this heavily so the optimizer prioritizes validity over pixel error
-    depth_penalty = depth_violation * 1000.0 * points_weights
+    depth_penalty = depth_violation * fixed_params['depth_weight'] * points_weights
 
     # We only care about this for points that *should* be visible
     # (points_weights already contains the visibility mask from inputs)
@@ -782,17 +834,16 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
 
         # Extrinsics priors using SRIM
         if prior_info.extrinsics_srim is not None:
-            all_indices = jnp.arange(cfg['nb_cams'])
-            optim_indices = jnp.delete(all_indices, cfg['origin_cam_idx'])
+            optim_indices = jnp.array(cfg['optim_cam_indices'], dtype=jnp.int32)
 
-            # Current extrinsics for optimizable cameras: (C-1, 6)
+            # Current extrinsics for optimizable cameras: (nb_optim_cams, 6)
             current_extr = jnp.concatenate([camera_rvecs[optim_indices], camera_tvecs[optim_indices]], axis=-1)
 
             # Deviation from prior mean
             delta = current_extr - prior_info.extrinsics_mean
 
             # Apply SRIM: residual = SRIM @ delta for each camera
-            # extrinsics_srim is (C-1, 6, 6), delta is (C-1, 6)
+            # extrinsics_srim is (nb_optim_cams, 6, 6), delta is (nb_optim_cams, 6)
             extr_residuals = jnp.einsum('cij,cj->ci', prior_info.extrinsics_srim, delta)
             all_residuals.append(extr_residuals.ravel())
 
@@ -986,7 +1037,8 @@ def covariance_from_jacobian(
     Returns:
         full_covariance: Full parameter covariance matrix
         covariance_intrinsics: Optional per-set intrinsics covariance (nb_sets, dim, dim), or None
-        covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6), or None
+        covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6) (or (C, 6, 6) without
+                               origin camera), or None
     """
     cfg = spec['config']
 
@@ -1021,7 +1073,7 @@ def covariance_from_jacobian(
     # Extrinsics covariance
     if 'extrinsics' in spec['blocks']:
         info = spec['blocks']['extrinsics']
-        nb_optim_cams = C - 1
+        nb_optim_cams = len(cfg['optim_cam_indices'])
 
         extr_cov = np.zeros((nb_optim_cams, 6, 6))
 
@@ -1088,7 +1140,7 @@ def run_bundle_adjustment(
         visibility_mask: jnp.ndarray,
         object_points: Optional[jnp.ndarray] = None,
         object_poses: Optional[jnp.ndarray] = None,
-        origin_cam_idx: int = 0,
+        origin_cam_idx: Optional[int] = 0,
         distortion_model: 'DistortionModel' = 'standard',
         fix_intrinsics: bool = False,
         fix_extrinsics: bool = False,
@@ -1099,6 +1151,9 @@ def run_bundle_adjustment(
         radial_penalty: float = 2.0,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
+        k_radial_bound: float = 0.1,
+        k_higher_bound: float = 0.05,
+        p_tangential_bound: float = 0.05,
         tolerance: float = 1e-6,
         max_nfev: int = 500,
         f_scale: float = 2.5,
@@ -1117,7 +1172,8 @@ def run_bundle_adjustment(
         visibility_mask: Visibility mask (C, P, N)
         object_points: Initial 3D points (N, 3), or None
         object_poses: Initial object poses as T matrices (P, 4, 4), or None
-        origin_cam_idx: Index of camera used as world origin (fixed pose)
+        origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
+                        the world frame: fixed 3D points (fix_object_points and fix_object_poses), or extrinsics priors
         distortion_model: Distortion model type
         fix_intrinsics: If True, don't optimize intrinsics
         fix_extrinsics: If True, don't optimize extrinsics
@@ -1128,6 +1184,9 @@ def run_bundle_adjustment(
         radial_penalty: Weight for radial distance penalty (radial distance from cx, cy)
         covariance_intrinsics: Optional covariance matrix for intrinsics. If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
+        k_radial_bound: Bound for k1, k2, k3
+        k_higher_bound: Bound for k4, k5, k6
+        p_tangential_bound: Bound for p1, p2
         tolerance: Convergence tolerance
         max_nfev: Maximum function evaluations
         f_scale: Value of soft margin between inlier and outlier residuals. Default is 2.5.
@@ -1140,12 +1199,24 @@ def run_bundle_adjustment(
         - camera_poses_opt: Optimized camera poses (C, 4, 4)
         - object_poses_opt: Optimized object poses (P, 4, 4), or None
         - object_points_opt: Optimized 3D points, or None
-        - covariance_intrinsics: Posterior extrinsics covariance
-        - covariance_extrinsics: Posterior intrinsics covariance
+        - covariance_intrinsics: Posterior intrinsics covariance
+        - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
+        - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
     """
 
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
+
+    if origin_cam_idx is None:
+        fixed_points = object_points is not None and fix_object_points and fix_object_poses
+        if not (fix_extrinsics or fixed_points or covariance_extrinsics is not None):
+            raise ValueError("origin_cam_idx=None needs fixed 3D points or extrinsics priors to define the world frame.")
+
+    elif not 0 <= origin_cam_idx < C:
+        raise ValueError(f"origin_cam_idx must be in [0, {C - 1}] or None, got {origin_cam_idx}.")
+
+    else:
+        origin_cam_idx = int(origin_cam_idx)
 
     camera_rvecs, camera_tvecs = decompose_transform_matrix(cameras_poses)
     object_rvecs, object_tvecs = decompose_transform_matrix(object_poses) if object_poses is not None else (None, None)
@@ -1195,17 +1266,38 @@ def run_bundle_adjustment(
         object_tvecs=object_tvecs
     )
 
+    depth = scene_scale(cameras_poses, object_points, object_poses, visibility_mask) or 1.0
+
     # Determine parameters scales
     scales = _get_parameter_scales(
         spec=spec,
         initial_params=initial_params,
-        images_sizes_wh=images_sizes_wh
+        images_sizes_wh=images_sizes_wh,
+        depth=depth
     )
 
     lb, ub = _get_bounds(
         spec=spec,
-        images_sizes_wh=images_sizes_wh
+        images_sizes_wh=images_sizes_wh,
+        k_lim=k_radial_bound,
+        k_higher=k_higher_bound,
+        p_lim=p_tangential_bound
     )
+
+    # Initial values outside the bounds are clipped (bounds too tight?)
+    out_of_bounds = np.nonzero((x0 < lb) | (x0 > ub))[0]
+    if len(out_of_bounds):
+        names = {j: f'param {j}' for j in out_of_bounds}
+        if 'D' in spec['blocks']:
+            info = spec['blocks']['D']
+            coeff_names = dist_coeffs_names(distortion_model)
+            names.update({j: coeff_names[(j - info['offset']) % len(coeff_names)] for j in out_of_bounds
+                          if 0 <= j - info['offset'] < info['size']})
+
+        clipped = ', '.join(f"{names[j]}={x0[j]:+.4f} -> [{lb[j]:g}, {ub[j]:g}]" for j in out_of_bounds)
+        warnings.warn(f"[BA] Initial values outside the bounds were clipped: {clipped}. "
+                      f"Maybe the profile's [distortion_bounds] are too tight?")
+
     x0 = np.clip(x0, lb, ub)
 
     # Prepare fixed params and weights (JAX-ready)
@@ -1220,28 +1312,6 @@ def run_bundle_adjustment(
         gamma=radial_penalty
     )
 
-    # Compute near_plane for barrier loss: median Z depth of the initial points relative to the origin camera
-    near_plane = 1e-3
-    if object_points is not None:
-        try:
-            # Get world -> camera transform for the origin camera
-            T_w2c_origin = invert_transform(cameras_poses[origin_cam_idx])
-
-            # with object poses, points have to be transformed to world
-            if object_poses is not None:
-                T_o2w_0 = object_poses[0]
-                pts_world = transform_points(object_points[:50], T_o2w_0)
-                pts_cam = transform_points(pts_world, T_w2c_origin)
-            else:
-                # Scaffolding mode: points are already in world
-                pts_cam = transform_points(object_points[:50], T_w2c_origin)
-
-            median_z = float(np.median(pts_cam[:, 2]))
-            if median_z > 0.1:  # Ensure looking at a board in front
-                near_plane = median_z * 0.05  # Barrier at 5% of distance
-        except Exception:
-            near_plane = 1e-3
-
     fixed_params = {
         'K': jnp.array(K),
         'D': jnp.array(D),
@@ -1250,7 +1320,9 @@ def run_bundle_adjustment(
         'object_rvecs': jnp.array(object_rvecs) if object_rvecs is not None else None,
         'object_tvecs': jnp.array(object_tvecs) if object_tvecs is not None else None,
         'object_points': jnp.array(object_points) if object_points is not None else None,
-        'near_plane': near_plane
+        # Depth barrier: points closer than 1% of the typical distance are pushed away
+        'near_plane': 0.01 * depth,
+        'depth_weight': 1e5 / depth
     }
 
     # Prepare prior information from covariances
@@ -1375,6 +1447,7 @@ def run_bundle_adjustment(
         'nb_obs': int(n_valid),
         'rms_per_view': rms_per_view,
         'rms_per_camera': rms_per_camera,
+        'cost': float(res.cost),
         'status': res.status,
         'message': res.message
     }
@@ -1391,5 +1464,13 @@ def run_bundle_adjustment(
 
     except Exception as e:
         warnings.warn(f"Failed to estimate covariance: {e}")
+
+    # Coefficients close to their bounds: poorly observable or bounds too tight
+    diagnostics = _distortion_near_bounds(spec, np.asarray(res.x), lb, ub)
+    results['distortion_diagnostics'] = diagnostics
+
+    if diagnostics:
+        warnings.warn(f"[BA] Distortion coefficient(s) close to their bounds: {', '.join(diagnostics)}. These "
+                      f"are either poorly observable, or the profile's [distortion_bounds] are too tight.")
 
     return res.success, results
