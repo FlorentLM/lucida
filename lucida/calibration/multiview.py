@@ -806,6 +806,7 @@ class MultiviewCalibrationTool:
 
         args = ba_args(fit_model, start, f'{label} (simple model)' if nested else label)
         best = run_bundle_adjustment(D=D0, **args)
+        best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
 
         if nested:
             best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
@@ -832,6 +833,27 @@ class MultiviewCalibrationTool:
             cov = reduce_intrinsics_covariance(cov)     # [fx, fy, ...] -> [f, ...]
 
         return cov if cov.shape == fallback.shape else fallback
+
+    @staticmethod
+    def _retry_from_barrel_k1(scenario: RefineSettings, D0: np.ndarray, ba_args: dict,
+                              best: Tuple[bool, Dict], label: str) -> Tuple[bool, Dict]:
+        """
+        If a camera starts from zero, rerun with all the cameras' k1 at barrel values
+        (2 and 4 times distortion_change) and keep the lowest cost.
+        """
+
+        D_start = np.array(D0, dtype=np.float64)
+        if scenario.fix_intrinsics or D_start.size == 0 or D_start.any(axis=-1).all():
+            return best
+
+        for k1 in (-2 * scenario.distortion_change, -4 * scenario.distortion_change):
+            D_start[:, 0] = k1
+            ok, res = run_bundle_adjustment(D=D_start, **ba_args)
+            if res['cost'] < best[1]['cost']:
+                logger.info(f"[BA] {label}: lower cost starting from k1 = {k1}")
+                best = ok, res
+
+        return best
 
     def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], shared_intrinsics: bool,
                                  label: str) -> Tuple[bool, Dict]:
@@ -995,32 +1017,6 @@ class MultiviewCalibrationTool:
 
         return xp.where(mask, T_o2w_alt, T_o2w_votes)
 
-    def _consensus_poses_lenient(self, T_o2w_votes: xp.ndarray) -> xp.ndarray:
-
-        r, t = decompose_transform_matrix(T_o2w_votes)
-        q_stack = quaternion_from_vector(r)
-
-        # Rough reference (median for T, eigen mean for Q)
-        t_ref = xp.median(t, axis=0)
-        q_ref = quaternion_average(q_stack)
-
-        d_trans = xp.linalg.norm(t - t_ref, axis=1)
-        d_rot = quaternion_distance(q_stack, q_ref)
-
-        # Bit larger thresholds
-        is_inlier = (d_trans < self._translational_thresh * 1.5) & (d_rot < self._angular_thresh_rad * 1.5)
-
-        # Re-calculate average using only inliers
-        if xp.sum(is_inlier) >= 2:
-            q_avg = quaternion_average(q_stack[is_inlier])
-            t_avg = xp.mean(t[is_inlier], axis=0)  # mean is more precise than median for clean data
-        else:
-            # Fallback: data is noisy, just return the rough estimate
-            q_avg = q_ref
-            t_avg = t_ref
-
-        return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
-
     def _consensus_poses_strict(self,
             T_o2w_votes: xp.ndarray,
             pnp_errors: Optional[xp.ndarray] = None
@@ -1116,6 +1112,185 @@ class MultiviewCalibrationTool:
         logger.info(f"Selected camera {self.rig.get_name(best_idx)} as BA anchor (Score: {scores[best_idx]:.2f})")
         return best_idx
 
+    @staticmethod
+    def _strict_rms(observed, reprojected, visible) -> float:
+        """
+        Reprojection RMS (px), with infs for points that don't project.
+        """
+
+        observed, reprojected = np.asarray(observed, dtype=np.float64), np.asarray(reprojected, dtype=np.float64)
+        visible = np.asarray(visible, dtype=bool) & np.isfinite(observed).all(axis=-1)
+        if not visible.any():
+            return np.inf
+
+        sq = np.sum((reprojected - observed)[visible] ** 2, axis=-1)
+
+        return float(np.sqrt(np.mean(sq))) if np.all(np.isfinite(sq)) else np.inf
+
+    def _sample_object_pose(self, sample: MultiviewSample, T_c2w_all: xp.ndarray) -> Tuple[xp.ndarray, float]:
+        """
+        Object pose (in world coordinates) of one sample, for the given camera poses, and its reprojection
+        RMS (px) over the cameras of the sample.
+
+        Only averages votes that agree with the one that reprojects best (to avoid planar pose ambiguity).
+        """
+        cams = np.asarray(sample.cam_indices)
+        T_c2w = np.asarray(T_c2w_all, dtype=np.float64)[cams]
+        votes = T_c2w @ np.asarray(sample.T_o2c, dtype=np.float64)
+
+        K, D = self.rig.K[cams], self.rig.D[cams]
+        T_w2c = invert_transform(xp.asarray(T_c2w, dtype=xp.float32))
+        observed = np.asarray(sample.image_points, dtype=np.float64)
+        visible = np.isfinite(observed).all(axis=-1)
+
+        def rms(T_o2w) -> float:
+            world_points = transform_points(self._object_points, xp.asarray(T_o2w, dtype=xp.float32))
+            reproj = np.asarray(project_to_views(
+                points_world=world_points,
+                T_w2c=T_w2c,
+                K=K,
+                D=D,
+                distortion_model=self.rig.distortion_model
+            ))
+            return self._strict_rms(observed, reproj, visible)
+
+        errors = np.array([rms(v) for v in votes])
+        best = int(np.argmin(errors))
+        best_pose, best_rms = votes[best], float(errors[best])
+
+        if len(votes) > 1:
+            d_rot = np.asarray(quaternion_distance(
+                quaternion_from_matrix(xp.asarray(votes[:, :3, :3])),
+                quaternion_from_matrix(xp.asarray(best_pose[:3, :3]))
+            ))
+
+            d_trans = np.linalg.norm(votes[:, :3, 3] - best_pose[:3, 3], axis=-1)
+            agree = (d_rot < self._max_rotation_disagreement_rad) & (d_trans < self._max_position_disagreement)
+
+            if agree.sum() >= 2:
+                q = quaternion_average(quaternion_from_matrix(xp.asarray(votes[agree][:, :3, :3])))
+                mean_pose = np.asarray(
+                    compose_transform_matrix(
+                        rvec=vector_from_quaternion(q),
+                        tvec=xp.asarray(votes[agree][:, :3, 3].mean(axis=0))
+                    ), dtype=np.float64)
+
+                mean_rms = rms(mean_pose)
+                if mean_rms < best_rms:
+                    best_pose, best_rms = mean_pose, mean_rms
+
+        return xp.asarray(best_pose, dtype=xp.float32), best_rms
+
+    def _consensus_camera_poses(self, samples: List[MultiviewSample]) -> Optional[np.ndarray]:
+        """
+        Camera poses (C, 4, 4, camera-to-world, anchor at origin) from the consensus of all the samples.
+
+        Each sample gives an estimate of the relative pose of each pair of cameras.
+        For each pair, the estimate most others agree with is averaged with them,
+        and the cameras are chained to the anchor through the best supported pairs.
+
+        Cameras that cannot be reached keep their current pose.
+        """
+
+        C = self._nb_cameras
+        candidates: Dict[Tuple[int, int], List[np.ndarray]] = {}
+
+        for sample in samples:
+            cams = np.asarray(sample.cam_indices)
+            T_o2c = np.asarray(sample.T_o2c, dtype=np.float64)
+            T_c2o = np.asarray(invert_transform(T_o2c))
+
+            for a in range(len(cams)):
+                for b in range(len(cams)):
+                    if cams[a] < cams[b]:
+                        # pose of camera b in the frame of camera a
+                        candidates.setdefault((int(cams[a]), int(cams[b])), []).append(T_o2c[a] @ T_c2o[b])
+
+        if not candidates:
+            return None
+
+        edges = {}
+
+        for pair, stack in candidates.items():
+
+            M = np.stack(stack)
+
+            quats, t = quaternion_from_matrix(xp.asarray(M[:, :3, :3])), M[:, :3, 3]
+
+            d_rot = np.asarray(quaternion_distance(quats[:, None], quats[None]))
+            d_trans = np.linalg.norm(t[:, None, :] - t[None, :, :], axis=-1)
+
+            # an angular error of the board pose moves the other camera proportionnaly to its distance
+            trans_thresh = (self._max_position_disagreement
+                            + self._max_rotation_disagreement_rad * float(np.median(np.linalg.norm(t, axis=-1))))
+
+            agree = (d_rot < self._max_rotation_disagreement_rad) & (d_trans < trans_thresh)
+            support = agree.sum(axis=1)
+            members = agree[int(np.argmax(support))]
+
+            q = quaternion_average(quats[members])
+            T = np.asarray(compose_transform_matrix(vector_from_quaternion(q), xp.asarray(t[members].mean(axis=0))),
+                           dtype=np.float64)
+
+            edges[pair] = (T, int(members.sum()))
+
+        # Chain cameras to anchor
+        poses = np.asarray(self.rig.T_c2w, dtype=np.float64).copy()
+        anchor = self._anchor_cam_idx
+        poses[anchor] = np.eye(4)
+
+        reached = {anchor}
+
+        while len(reached) < C:
+            best = None
+
+            for (i, j), (T, support) in edges.items():
+                if (i in reached) != (j in reached) and (best is None or support > best[2]):
+                    best = (i, j, support, T)
+
+            if best is None:
+                break
+
+            i, j, _, T_j2i = best
+
+            if i in reached:
+                poses[j] = poses[i] @ T_j2i
+                reached.add(j)
+            else:
+                poses[i] = poses[j] @ np.asarray(invert_transform(T_j2i))
+                reached.add(i)
+
+        return poses
+
+    def _init_poses_from_samples(self) -> bool:
+        """
+        Replaces camera poses by their consensus over all samples (if lower median RMS).
+        """
+
+        samples = list(self._samples_stack)
+        consensus = self._consensus_camera_poses(samples)
+        if consensus is None:
+            return False
+
+        current = np.asarray(self.rig.T_c2w, dtype=np.float64)
+        rms_current = float(np.median([self._sample_object_pose(s, current)[1] for s in samples]))
+        rms_consensus = float(np.median([self._sample_object_pose(s, consensus)[1] for s in samples]))
+
+        if not rms_consensus < rms_current:
+            logger.debug(f"[BA] Keeping online camera poses as starting point "
+                         f"(median sample RMS {rms_current:.2f} px, consensus poses {rms_consensus:.2f} px).")
+            return False
+
+        logger.info(f"[BA] Starting from consensus camera poses ({len(samples)} samples, "
+                    f"median sample RMS {rms_consensus:.2f} px, online poses {rms_current:.2f} px).")
+
+        with self.rig.locked():
+            for cam_idx in range(self._nb_cameras):
+                if cam_idx != self._anchor_cam_idx:
+                    self.rig[cam_idx].extrinsics.T_c2w = xp.asarray(consensus[cam_idx], dtype=xp.float32)
+
+        return True
+
     def _prepare_ba_data(self, P):
         """Unpacks sample deque into dense arrays for backend."""
         C = self._nb_cameras
@@ -1138,11 +1313,7 @@ class MultiviewCalibrationTool:
                 pts[c_idx, p, :, :] = clean_points
                 vis[c_idx, p, :] = mask
 
-            T_c2w = self.rig.T_c2w[sample.cam_indices]
-            votes = T_c2w @ sample.T_o2c
-            avg_pose = self._consensus_poses_lenient(votes)
-
-            poses.append(avg_pose)
+            poses.append(self._sample_object_pose(sample, self.rig.T_c2w)[0])
 
         self._ba_points2d = xp.asarray(pts)
         self._ba_visibility = xp.asarray(vis)
