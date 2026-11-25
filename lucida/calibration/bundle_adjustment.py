@@ -2,8 +2,12 @@ import warnings
 from contextlib import ExitStack
 
 import numpy as np
-from scipy.optimize import least_squares
-from scipy.sparse import lil_matrix, csr_matrix
+from scipy.optimize import least_squares, OptimizeResult
+from scipy.linalg import cho_factor, cho_solve, LinAlgError
+from scipy.sparse import (
+    csr_matrix, issparse, diags as sparse_diags, identity as sparse_identity, vstack as sparse_vstack
+)
+from scipy.sparse.linalg import splu
 from typing import TYPE_CHECKING, Tuple, Dict, Optional, Any
 from functools import partial
 from dataclasses import dataclass
@@ -13,7 +17,6 @@ from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.covariance import covariance_to_infmat, infmat_to_SRIM
 from lucida.utils.general import CallbackOutputStream
 from lucida.geometry.backend import USE_JAX
-from lucida.geometry import compose_transform_matrix, invert_transform, transform_points, decompose_transform_matrix
 from lucida.geometry import compose_transform_matrix, decompose_transform_matrix, transform_points
 
 if TYPE_CHECKING:
@@ -29,10 +32,20 @@ if not USE_JAX:
         raise ImportError(f'Bundle Adjustment requires JAX to be installed.')
     print(f'[INFO] Lucida math backend is set to NumPy. JAX will be enabled for Bundle Adjustment only.')
 
+DEFAULT_TOLERANCE = 1e-5
+QUICKMODE_TOLERANCE = 1e-4
+
+SPARSE_JACOBIAN_THRESHOLD = 2.5e8  # Size of J (2.5e8 float32 = 1 GB)
+DENSE_SOLVE_COST_LIMIT = 5e8       # jacobian_mode='auto' goes sparse above this
+
+MAX_COVARIANCE_PARAMS = 6000       # for the dense posterior covariance
+
+# for the sparse solver: use Cholesky on dense normal equations up to this, sparse LU above this
+DENSE_NORMAL_EQUATIONS_MAX_PARAMS = 1000
+
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Pure JAX geometry kernel
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-# We define specific JAX geometric primitives here to avoid dependency on the global backend state of 'lucida.geometry'
 
 _eps = 1e-5
 _tiny = 1e-12
@@ -877,81 +890,72 @@ def jacobian_sparsity(spec, prior_info: Optional[PriorInfo]) -> csr_matrix:
     """
     cfg = spec['config']
     C, P, N = cfg['nb_cams'], cfg['nb_frames'], cfg['nb_points']
-    origin_cam_idx = cfg.get('origin_cam_idx', 0)
+    optim_cam_indices = np.array(cfg['optim_cam_indices'], dtype=np.int64)
 
     nb_residuals = 2 * P * C * N
+    nb_depth_residuals = P * C * N
     nb_params = spec['total_size']
-    S = lil_matrix((nb_residuals, nb_params), dtype=bool)
 
     is_shared = cfg['shared_intrinsics'] and C > 1
     nb_intr_sets = 1 if is_shared else C
-    optim_cam_indices = np.delete(np.arange(C), origin_cam_idx)
-    cam_idx_to_optim_pos = {cam_idx: pos for pos, cam_idx in enumerate(optim_cam_indices)}
 
-    # Reprojection error dependencies
-    for c in range(C):
-        for p in range(P):
-            for n in range(N):
-                row = 2 * (c * P * N + p * N + n)
-                intr_set_idx = 0 if is_shared else c
+    # One observation per (camera, frame, point), same order as residuals
+    nb_obs = C * P * N
+    obs = np.arange(nb_obs)
+    c_idx, p_idx, n_idx = np.unravel_index(obs, (C, P, N))
 
-                # Dependency on camera intrinsics
-                if 'K' in spec['blocks']:
-                    info = spec['blocks']['K']
-                    size_per_set = info['size'] // nb_intr_sets
-                    col = info['offset'] + intr_set_idx * size_per_set
-                    S[row:row + 2, col:col + size_per_set] = 1
+    obs_rows, obs_cols = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
 
-                if 'D' in spec['blocks']:
-                    info = spec['blocks']['D']
-                    size_per_set = info['size'] // nb_intr_sets
-                    col = info['offset'] + intr_set_idx * size_per_set
-                    S[row:row + 2, col:col + size_per_set] = 1
+    def depends(rows, first_cols, width):
+        obs_rows.append(np.repeat(rows, width))
+        obs_cols.append((np.asarray(first_cols)[:, None] + np.arange(width)[None, :]).ravel())
 
-                # Dependency on camera extrinsics
-                if 'extrinsics' in spec['blocks'] and c != origin_cam_idx:
-                    optim_pos = cam_idx_to_optim_pos[c]
-                    info = spec['blocks']['extrinsics']
-                    nb_optim_cams = C - 1
-                    r_col = info['offset'] + optim_pos * 3
-                    t_col = info['offset'] + (nb_optim_cams * 3) + optim_pos * 3
-                    S[row:row + 2, r_col:r_col + 3] = 1
-                    S[row:row + 2, t_col:t_col + 3] = 1
+    # Dependency on camera intrinsics
+    intr_set_idx = np.zeros(nb_obs, dtype=np.int64) if is_shared else c_idx
 
-                # Dependency on structure poses
-                if 'object_poses' in spec['blocks']:
-                    info = spec['blocks']['object_poses']
-                    r_col = info['offset'] + p * 3
-                    t_col = info['offset'] + (P * 3) + p * 3
-                    S[row:row + 2, r_col:r_col + 3] = 1
-                    S[row:row + 2, t_col:t_col + 3] = 1
+    for block in ('K', 'D'):
+        if block in spec['blocks']:
+            info = spec['blocks'][block]
+            size_per_set = info['size'] // nb_intr_sets
+            depends(obs, info['offset'] + intr_set_idx * size_per_set, size_per_set)
 
-                # Dependency on 3D points
-                if 'object_points' in spec['blocks']:
-                    info = spec['blocks']['object_points']
+    # Dependency on camera extrinsics
+    if 'extrinsics' in spec['blocks']:
+        info = spec['blocks']['extrinsics']
+        nb_optim_cams = len(optim_cam_indices)
+        optim_pos = np.full(C, -1, dtype=np.int64)
+        optim_pos[optim_cam_indices] = np.arange(nb_optim_cams)
 
-                    if not cfg['fix_object_poses']:
-                        # Rigid object (calibration board) whose poses are optimized: all frames refer to same N points
-                        point_idx_in_optim_vector = n
+        movable = optim_pos[c_idx] >= 0
+        pos = optim_pos[c_idx[movable]]
+        depends(obs[movable], info['offset'] + pos * 3, 3)
+        depends(obs[movable], info['offset'] + nb_optim_cams * 3 + pos * 3, 3)
 
-                    else:
-                        # For both scaffolding and non-rigid objects (animal): each frame has a unique set of N points
-                        point_idx_in_optim_vector = p * N + n
+    # Dependency on structure poses
+    if 'object_poses' in spec['blocks']:
+        info = spec['blocks']['object_poses']
+        depends(obs, info['offset'] + p_idx * 3, 3)
+        depends(obs, info['offset'] + P * 3 + p_idx * 3, 3)
 
-                    col = info['offset'] + point_idx_in_optim_vector * 3
-                    S[row:row + 2, col:col + 3] = 1
+    # Dependency on 3D points
+    if 'object_points' in spec['blocks']:
+        info = spec['blocks']['object_points']
 
-    # Add depth barrier residuals (same sparsity as reprojection)
-    nb_depth_residuals = P * C * N
-    S.resize(nb_residuals + nb_depth_residuals, nb_params)
+        if not cfg['fix_object_poses']:
+            # Rigid object (calibration board) with poses optimised: all frames refer to same N points
+            point_idx_in_optim_vector = n_idx
+        else:
+            # Scaffolding and non-rigid objects (animal): unique set of N points per frame
+            point_idx_in_optim_vector = p_idx * N + n_idx
 
-    for c in range(C):
-        for p in range(P):
-            for n in range(N):
-                reproj_row = 2 * (c * P * N + p * N + n)
-                depth_row = nb_residuals + (c * P * N + p * N + n)
-                # Copy sparsity pattern from reprojection row
-                S[depth_row, :] = S[reproj_row, :]
+        depends(obs, info['offset'] + point_idx_in_optim_vector * 3, 3)
+
+    obs_rows = np.concatenate(obs_rows)
+    obs_cols = np.concatenate(obs_cols)
+    S_obs = csr_matrix((np.ones(len(obs_rows), dtype=bool), (obs_rows, obs_cols)), shape=(nb_obs, nb_params))
+
+    # 2 reproj rows (u, v) + 1 depth barrier row per observation
+    S =sparse_vstack([S_obs[np.repeat(obs, 2)], S_obs], format='lil')
 
     curr_row = nb_residuals + nb_depth_residuals
 
@@ -960,11 +964,9 @@ def jacobian_sparsity(spec, prior_info: Optional[PriorInfo]) -> csr_matrix:
         # Extrinsics priors: each camera's 6 residuals depend on all 6 extrinsics params
         # But with SRIM, each residual element depends on the full 6-vector
         if prior_info.extrinsics_srim is not None and 'extrinsics' in spec['blocks']:
-            nb_optim_cams = C - 1
+            nb_optim_cams = len(optim_cam_indices)
             info = spec['blocks']['extrinsics']
 
-            # For each optimizable camera, we have 6 residuals
-            # Each residual depends on ALL 6 parameters of that camera (dense coupling from SRIM)
             S.resize(curr_row + 6 * nb_optim_cams, nb_params)
 
             for cam_pos in range(nb_optim_cams):
@@ -1016,6 +1018,37 @@ def jacobian_sparsity(spec, prior_info: Optional[PriorInfo]) -> csr_matrix:
     return S.tocsr()
 
 
+def color_jacobian_columns(S: csr_matrix) -> np.ndarray:
+    """
+    Pure NumPy. Greedy colouring of the Jacobian's columns:
+        Two params have same colour if no residual depends on both.
+        Then each colour only costs a single forward pass.
+
+    Args:
+        S: Jacobian sparsity pattern (nb_residuals, nb_params)
+
+    Returns:
+        colors: colour index of each parameter (nb_params,)
+    """
+    S = csr_matrix(S, dtype=np.int32)
+    nb_params = S.shape[1]
+
+    conflicts = (S.T @ S).tocsr()   # columns i and j conflict if they share at least 1 row
+    indptr, indices = conflicts.indptr, conflicts.indices
+    degrees = np.diff(indptr)
+
+    colors = np.full(nb_params, -1, dtype=np.int64)
+
+    # Most constrained columns first
+    for j in np.argsort(-degrees, kind='stable'):
+        used = colors[indices[indptr[j]:indptr[j + 1]]]
+        used = np.unique(used[used >= 0])
+        gaps = np.nonzero(used != np.arange(len(used)))[0]
+        colors[j] = gaps[0] if len(gaps) else len(used)
+
+    return colors
+
+
 def covariance_from_jacobian(
         result,
         jac_fn,
@@ -1042,11 +1075,18 @@ def covariance_from_jacobian(
     """
     cfg = spec['config']
 
+    if len(result.x) > MAX_COVARIANCE_PARAMS:
+        raise ValueError(f"Too many parameters ({len(result.x)} > {MAX_COVARIANCE_PARAMS}) for a dense covariance estimate")
+
     # Compute Jacobian at solution
-    J = np.array(jac_fn(result.x))
+    J = jac_fn(result.x)
 
     # Compute J^T @ J (the Hessian approximation)
-    JtJ = J.T @ J
+    if issparse(J):
+        JtJ = np.asarray((J.T @ J).todense(), dtype=np.float64)
+    else:
+        J = np.array(J)
+        JtJ = J.T @ J
 
     # Estimate residual variance if not provided
     if residual_variance is None:
@@ -1128,6 +1168,159 @@ def covariance_from_jacobian(
 
 
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Solver for sparse Jacobians
+# ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def solve_sparse_least_squares(fun, jac, x0, lb, ub, x_scale, f_scale: float = 2.5, tolerance: float = 1e-6,
+                               max_nfev: int = 500) -> OptimizeResult:
+    """
+    Bounded Levenberg-Marquardt on the normal equations for sparse Jacobians.
+    Same cost (Cauchy loss) and same kind of result as least_squares(loss='cauchy').
+
+    SciPy's exact solver needs an SVD of J per iteration (that's way too slow), and
+    its iterative one (LSMR) stops far from the optimum on the badly conditioned
+    Jacobians we get with strong priors.
+
+    Solving (J^T W J + mu I) p = -J^T W f directly has neither of these problems.
+    Bounds are handled by projection.
+
+    Args:
+        fun: x -> residuals (m,)
+        jac: x -> Jacobian (m, n), Scipy sparse matrix
+        x0: Start vector
+        lb, ub: Bounds
+        x_scale: Typical scale of each variable (n,)
+        f_scale: Soft margin between inlier and outlier residuals
+        tolerance: ftol, xtol and gtol like in least_squares, but with x in units of x_scale relative to x0
+        max_nfev: Maximum number of function evaluations
+    """
+
+    lb = np.asarray(lb, dtype=np.float64)
+    ub = np.asarray(ub, dtype=np.float64)
+
+    scale = np.asarray(x_scale, dtype=np.float64) * np.ones_like(lb)
+    x = x_init = np.clip(np.asarray(x0, dtype=np.float64), lb, ub)
+    c2 = float(f_scale) ** 2
+
+    def robust_cost(residuals):
+        return 0.5 * c2 * float(np.sum(np.log1p(residuals * residuals / c2)))
+
+    def solve_damped(H, rhs, mu):
+        """
+        Solves (H + mu I) p = rhs
+        """
+        if H.shape[0] == 0:
+            return np.zeros(0)
+        try:
+            if H.shape[0] <= DENSE_NORMAL_EQUATIONS_MAX_PARAMS:
+                A = H.toarray()
+                A[np.diag_indices_from(A)] += mu
+                p = cho_solve(cho_factor(A, lower=True, overwrite_a=True, check_finite=False), rhs, check_finite=False)
+            else:
+                A = (H + mu * sparse_identity(H.shape[0], format='csc')).tocsc()
+                p = splu(A, permc_spec='MMD_AT_PLUS_A', diag_pivot_thresh=0.0).solve(rhs)
+
+        except (LinAlgError, RuntimeError, ValueError):
+            return None
+
+        if not np.all(np.isfinite(p)):
+            # Matrix is not numerically positive definite
+            return None
+
+        return p
+
+    f = np.asarray(fun(x), dtype=np.float64)
+    nfev, njev = 1, 0
+    cost = robust_cost(f)
+    if not np.isfinite(cost):
+        raise ValueError("Residuals are not finite at the initial point.")
+
+    status, mu, nu = None, None, 2.0
+    J = H = g = free = None
+    need_linearisation = True
+
+    while status is None:
+
+        if need_linearisation:
+            J = csr_matrix(jac(x), dtype=np.float64)
+            njev += 1
+
+            weights = 1.0 / (1.0 + f * f / c2)
+            Js = J @ sparse_diags(scale)         # Jacobian wrt x / x_scale
+            g = np.asarray(Js.T @ (weights * f)).ravel()
+            H = (Js.T @ sparse_diags(weights) @ Js).tocsr()
+
+            free = ~(((x <= lb) & (g > 0)) | ((x >= ub) & (g < 0)))
+            if mu is None:
+                mu = 1e-3 * max(float(H.diagonal().max()), 1e-12)
+
+            need_linearisation = False
+
+            if not free.any() or np.max(np.abs(g[free] / scale[free])) < tolerance:
+                status = 1
+                break
+
+        if nfev >= max_nfev:
+            status = 0
+            break
+
+        idx = np.nonzero(free)[0]
+        p_free = solve_damped(H[idx][:, idx], -g[idx], mu)
+        if p_free is None:
+            mu, nu = mu * nu, nu * 2.0
+            if not np.isfinite(mu) or mu > 1e30:
+                status = 3
+            continue
+
+        x_new = x.copy()
+        x_new[idx] = np.clip(x[idx] + scale[idx] * p_free, lb[idx], ub[idx])
+        step = x_new - x
+        p = step / scale
+
+        # In units of x_scale relative to initial point (units and world origin independent)
+        step_norm, x_norm = float(np.linalg.norm(p)), float(np.linalg.norm((x - x_init) / scale))
+        predicted = -float(g @ p + 0.5 * p @ (H @ p))
+
+        nfev += 1
+
+        f_new = np.asarray(fun(x_new), dtype=np.float64)
+        cost_new = robust_cost(f_new)
+        actual = cost - cost_new
+
+        ratio = actual / predicted if predicted > 0 and np.isfinite(cost_new) else -1.0
+        if ratio > 1e-4:
+            x, f, cost = x_new, f_new, cost_new
+            mu, nu = mu * max(1.0 / 3.0, 1.0 - (2.0 * ratio - 1.0) ** 3), 2.0
+
+            need_linearisation = True
+
+            ftol_reached = actual < tolerance * cost and ratio > 0.25
+            xtol_reached = step_norm < tolerance * (tolerance + x_norm)
+            if ftol_reached or xtol_reached:
+                status = 4 if (ftol_reached and xtol_reached) else (2 if ftol_reached else 3)
+        else:
+            mu, nu = mu * nu, nu * 2.0
+            if step_norm < tolerance * (tolerance + x_norm) or not np.isfinite(mu):
+                status = 3
+
+    messages = {
+        0: 'The maximum number of function evaluations is exceeded.',
+        1: '`gtol` termination condition is satisfied.',
+        2: '`ftol` termination condition is satisfied.',
+        3: '`xtol` termination condition is satisfied.',
+        4: 'Both `ftol` and `xtol` termination conditions are satisfied.'
+    }
+
+    g_raw = g / scale
+    return OptimizeResult(
+        x=x, cost=cost, fun=f, jac=J, grad=g_raw,
+        optimality=float(np.max(np.abs(g_raw[free]))) if free.any() else 0.0,
+        active_mask=np.where(free, 0, np.where(x <= lb, -1, 1)),
+        nfev=nfev, njev=njev, status=status, message=messages[status], success=status > 0
+    )
+
+
+# ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # Main run
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1158,7 +1351,8 @@ def run_bundle_adjustment(
         max_nfev: int = 500,
         f_scale: float = 2.5,
         title: Optional[Any] = None,
-        silent: bool = False
+        silent: bool = False,
+        jacobian_mode: str = 'auto'
 ) -> Tuple[bool, Dict]:
     """
     Run bundle adjustment with optional covariance-based priors.
@@ -1192,6 +1386,8 @@ def run_bundle_adjustment(
         f_scale: Value of soft margin between inlier and outlier residuals. Default is 2.5.
         title: Optional BA name or label, for progress report only
         silent: Whether to silence the progress report completely or not
+        jacobian_mode: 'dense' (full Jacobian + SciPy's least_squares), 'sparse' (coloured Jacobian +
+                       custom sparse solver, same optimum, faster on big problems) or 'auto'
 
     Returns:
         (success, results_dict) where results_dict contains:
@@ -1333,31 +1529,60 @@ def run_bundle_adjustment(
         covariance_extrinsics=covariance_extrinsics,
     )
 
-    # Make jacobian sparsity matrix
-    S = jacobian_sparsity(spec, prior_info)
-
     # JIT compilation
     # The static dictionary 'spec' and fixed data are baked in
-    cost_fn_jitted = jit(partial(cost_function,
-                                 fixed_params=fixed_params,
-                                 image_points=img_pts_jax,
-                                 points_weights=points_weights_jax,
-                                 spec=spec,
-                                 prior_info=prior_info))
+    cost_fn = partial(cost_function,
+                      fixed_params=fixed_params,
+                      image_points=img_pts_jax,
+                      points_weights=points_weights_jax,
+                      prior_info=prior_info)
 
-    jac_fn_jitted = jit(jax.jacfwd(partial(cost_function,
-                                           fixed_params=fixed_params,
-                                           image_points=img_pts_jax,
-                                           points_weights=points_weights_jax,
-                                           spec=spec,
-                                           prior_info=prior_info)))
+    cost_fn_jitted = jit(partial(cost_fn, spec=spec))
 
     # Scipy wrappers (they bridge the NumPy -> JAX -> NumPy merry-go-round)
     def fun_wrapped(x):
-        return np.array(cost_fn_jitted(x))
+        return np.array(cost_fn_jitted(x), dtype=np.float64)
 
-    def jac_wrapped(x):
-        return np.array(jac_fn_jitted(x))
+    # Dense or sparse Jacobian
+    if jacobian_mode not in ('auto', 'dense', 'sparse'):
+        raise ValueError(f"jacobian_mode must be 'auto', 'dense' or 'sparse', got '{jacobian_mode}'")
+
+    nb_residuals = 3 * C * P * N  # (priors are negligible?)
+    nb_params = spec['total_size']
+    use_sparse = jacobian_mode == 'sparse' or (jacobian_mode == 'auto' and (
+            nb_residuals * nb_params ** 2 > DENSE_SOLVE_COST_LIMIT or nb_residuals * nb_params > SPARSE_JACOBIAN_THRESHOLD))
+
+    if use_sparse:
+        # One forward pass (JVP) per colour, re scattered after
+        S = jacobian_sparsity(spec, prior_info)
+        colors = color_jacobian_columns(S)
+        nb_colors = int(colors.max()) + 1 if len(colors) else 0
+
+        seeds_np = np.zeros((nb_colors, spec['total_size']), dtype=np.float32)
+        seeds_np[colors, np.arange(spec['total_size'])] = 1.0
+        seeds = jnp.array(seeds_np)
+
+        spec_jac = {**spec, 'config': {**spec['config'], 'silent': True}}
+        cost_fn_jac = partial(cost_fn, spec=spec_jac)
+
+        @jit
+        def compressed_jac(x):
+            return jax.vmap(lambda v: jax.jvp(cost_fn_jac, (x,), (v,))[1])(seeds)  # (nb_colors, nb_residuals)
+
+        S_indices, S_indptr = S.indices, S.indptr
+        entry_rows = np.repeat(np.arange(S.shape[0]), np.diff(S_indptr))
+        entry_colors = colors[S_indices]
+
+        def jac_wrapped(x):
+            J_compressed = np.asarray(compressed_jac(jnp.asarray(x, dtype=jnp.float32)))
+            data = J_compressed[entry_colors, entry_rows].astype(np.float64)
+            return csr_matrix((data, S_indices, S_indptr), shape=S.shape)
+
+    else:
+        jac_fn_jitted = jit(jax.jacfwd(partial(cost_fn, spec=spec)))
+
+        def jac_wrapped(x):
+            return np.array(jac_fn_jitted(x))
 
     # Setup pretty progress report
     def status_formatter(match):
@@ -1382,21 +1607,32 @@ def run_bundle_adjustment(
             )
 
         # Optimize
-        res = least_squares(
-            fun_wrapped, np.asarray(x0),
-            jac=jac_wrapped,
-            jac_sparsity=S,
-            bounds=(np.asarray(lb), np.asarray(ub)),
-            x_scale=scales,
-            method='trf',
-            loss='cauchy',
-            f_scale=f_scale,
-            ftol=tolerance,
-            xtol=tolerance,
-            gtol=tolerance,
-            max_nfev=max_nfev,
-            verbose=ls_verbose
-        )
+        if use_sparse:
+            res = solve_sparse_least_squares(
+                fun_wrapped, jac_wrapped, np.asarray(x0),
+                lb=np.asarray(lb), ub=np.asarray(ub),
+                x_scale=scales,
+                f_scale=f_scale,
+                tolerance=tolerance,
+                max_nfev=max_nfev
+            )
+        else:
+            # Solved for (x - x0) / x_scale (so xtol does not depend on units or world origin)
+            x0 = np.asarray(x0)
+            res = least_squares(
+                lambda z: fun_wrapped(x0 + z * scales), np.zeros_like(x0),
+                jac=lambda z: np.asarray(jac_wrapped(x0 + z * scales)) * scales,
+                bounds=((np.asarray(lb) - x0) / scales, (np.asarray(ub) - x0) / scales),
+                method='trf',
+                loss='cauchy',
+                f_scale=f_scale,
+                ftol=tolerance,
+                xtol=tolerance,
+                gtol=tolerance,
+                max_nfev=max_nfev,
+                verbose=ls_verbose
+            )
+            res.x = x0 + res.x * scales
 
     # Unpack (NumPy)
     K_opt, D_opt, cam_rvecs_opt, cam_tvecs_opt, obj_points_opt, obj_rvecs_opt, obj_tvecs_opt = _unpack_params_jax(
