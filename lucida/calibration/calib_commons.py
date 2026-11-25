@@ -441,8 +441,8 @@ def plausible_intrinsics(
         K: np.ndarray,
         K_ref: np.ndarray,
         image_size_wh: np.ndarray,
-        max_f_ratio: float = 2.0,
-        max_pp_frac: float = 0.5,
+        max_focal_ratio: float = 2.0,
+        max_pp_drift: float = 50.0,
     ) -> Union[bool, np.ndarray]:
     """
     Check an estimated camera matrix/matrices against a reference
@@ -451,8 +451,8 @@ def plausible_intrinsics(
         - K: Newly estimated camera matrix/matrices, (3, 3) or (C, 3, 3)
         - K_ref: Reference camera matrix/matrices, same shape as K
         - image_size_wh: (width, height), or (C, 2) for a stack of cameras
-        - max_f_ratio: Max allowed ratio between new and reference focal length
-        - max_pp_frac: Max allowed drift for principal point (fraction of image width/height)
+        - max_focal_ratio: Max allowed ratio between new and reference focal length (in both direction)
+        - max_pp_drift: Max allowed principal point drift, in % of the (largest) image side
 
     Returns:
         True/False, or (C,) bool array for a stack of cameras.
@@ -473,11 +473,10 @@ def plausible_intrinsics(
     f_ref = (K_ref[:, 0, 0] + K_ref[:, 1, 1]) / 2.0
 
     ratio = f_new / f_ref
-    focal_ok = (ratio <= max_f_ratio) & (ratio >= 1.0 / max_f_ratio)
+    focal_ok = (ratio <= max_focal_ratio) & (ratio >= 1.0 / max_focal_ratio)
 
-    cx_drift = np.abs(K[:, 0, 2] - K_ref[:, 0, 2]) / image_size_wh[:, 0]
-    cy_drift = np.abs(K[:, 1, 2] - K_ref[:, 1, 2]) / image_size_wh[:, 1]
-    pp_ok = (cx_drift <= max_pp_frac) & (cy_drift <= max_pp_frac)
+    pp_drift = 100 * np.abs(K[:, :2, 2] - K_ref[:, :2, 2]).max(axis=-1) / image_size_wh.max(axis=-1)
+    pp_ok = pp_drift <= max_pp_drift
 
     ok = focal_ok & pp_ok
     return bool(ok[0]) if single_cam else ok

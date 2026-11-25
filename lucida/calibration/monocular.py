@@ -9,6 +9,7 @@ from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.calib_commons import solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection
+from lucida.calibration.profiles import Profile
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +19,9 @@ class MonocularCalibrationTool:
     def __init__(self,
                  camera: CameraModel,
                  calibration_board: Union['ChessBoard', 'CharucoBoard'],
-                 min_samples: int = 15,
-                 max_samples: int = 100
+                 min_samples: Optional[int] = None,
+                 max_samples: Optional[int] = None,
+                 profile: Optional[Profile] = None
                  ):
         """
         Args:
@@ -27,7 +29,10 @@ class MonocularCalibrationTool:
             calibration_board: The target board definition
             min_samples: Minimum number of frames required to run intrinsics optimisation
             max_samples: Maximum size of the rolling buffer for samples
+            profile: Calibration profile (defaults for the above). Defaults to 'generic'
         """
+
+        self.profile = profile if profile is not None else Profile.load('generic')
 
         self.camera = camera
         self.calibration_board = calibration_board
@@ -44,13 +49,13 @@ class MonocularCalibrationTool:
         self._min_new_area = -1.0
 
         self._min_pts = 6
-        self._min_samples = min_samples
-        self._max_samples = max_samples
+        self._min_samples = min_samples if min_samples is not None else self.profile.monocular.min_samples
+        self._max_samples = max_samples if max_samples is not None else self.profile.monocular.max_samples
 
         # Snapshot for resetting
         self._initial_intrinsics = self.camera.intrinsics.copy()
 
-        # Keep the object points here to reproject quickly
+        # Object points kept here to reproject quickly
         self._points3d = xp.asarray(self.calibration_board.object_points)
 
         # Current frame state
@@ -62,7 +67,7 @@ class MonocularCalibrationTool:
         self._points_ids_stack: deque = deque(maxlen=self._max_samples)
 
     def __repr__(self) -> str:
-        status = "Init" if np.isinf(self.intrinsics_rmse_per_view).any() else f"RMS={self.camera.intrinsics.rms:.3f}"
+        status = 'Init' if np.isinf(self.intrinsics_rmse_per_view).any() else f'RMS={self.camera.intrinsics.rms:.3f}'
         return (f"<{self.__class__.__name__} "
                 f"(cam='{self.camera.name}', samples={self.sample_count}/{self.max_samples}, {status})>")
 
@@ -133,6 +138,7 @@ class MonocularCalibrationTool:
     ) -> bool:
         """
        Attempts to add a new detection to the calibration stack.
+
        Returns:
            bool: True if the detection was *accepted* into the calibration stack (improved coverage).
        """
@@ -149,40 +155,41 @@ class MonocularCalibrationTool:
         detected_points = detection.detected_points
         detected_ids = detection.detected_ids
 
-        # Update current state
         self._current_detection = detection
         self._current_points_ids = detected_ids[np.newaxis, ...]
         self._current_image_points = detected_points[np.newaxis, ...]
 
-        # Check if this frame brings new coverage
         predicted_gain = self.coverage_monitor.predict_gain(detected_points)
 
-        # Decide if we keep it
         should_add = (self._min_new_area < 0) or (predicted_gain >= self._min_new_area)
 
         if should_add:
-            # Handle rolling buffer drop-out
+
             if len(self._image_points_stack) == self._max_samples:
-                # Remove old points from coverage grid
                 oldest_points = self._image_points_stack.popleft()
                 self._points_ids_stack.popleft()
                 self.coverage_monitor.update(oldest_points[0], remove=True)
 
-            # Add new sample to stack
             self._image_points_stack.append(self._current_image_points)
             self._points_ids_stack.append(self._current_points_ids)
 
-            # Add new points to coverage grid
             self.coverage_monitor.update(detected_points, remove=False)
 
             return True
 
         return False
 
-    def compute_intrinsics(self, fix_aspect_ratio: bool = True, keep_samples: bool = False) -> bool:
+    def compute_intrinsics(self, fix_aspect_ratio: Optional[bool] = None, keep_samples: bool = False) -> bool:
         """
         Runs the calibration optimisation using accumulated samples.
+
+        Args:
+            fix_aspect_ratio: Keep fx/fy ratio of current intrinsics (if any)
+            keep_samples: Keep accumulated samples afterwards
         """
+
+        if fix_aspect_ratio is None:
+            fix_aspect_ratio = self.profile.monocular.fix_aspect_ratio
 
         if len(self._image_points_stack) < self._min_samples:
             return False
@@ -216,13 +223,15 @@ class MonocularCalibrationTool:
             logger.info(f"[{self.camera.name}] Updated intrinsics (Better RMSE/Stability).")
 
         if update and self._initial_intrinsics.is_set:
+        checks = self.profile.sanity_checks
+
 
             is_plausible = plausible_intrinsics(
                 K=calib_results.K,
                 K_ref=self._initial_intrinsics.K,
                 image_size_wh=self.camera.image_size,
-                max_f_ratio=self.profile.guard_focal_ratio,
-                max_pp_frac=self.profile.guard_pp_frac
+                max_focal_ratio=checks.max_focal_ratio,
+                max_pp_drift=checks.max_pp_drift
             )
 
             if not is_plausible:
@@ -232,12 +241,13 @@ class MonocularCalibrationTool:
 
         if update:
             with self.camera.intrinsics.locked():
+
                 self.camera.intrinsics.K = calib_results.K
                 self.camera.intrinsics.D = calib_results.D
                 self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
                 self.camera.intrinsics.stats['rms_per_view'] = new_rms_per_view.tolist()
 
-                # This is the overall calibration quality
+                # Overall calibration quality
                 self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
 
         if not keep_samples:
@@ -264,7 +274,7 @@ class MonocularCalibrationTool:
             self.calibration_board.object_points
         )
 
-        # Points are (1, N, 2) for solve_pnp's internal cv call compatibility
+        # Points are (1, N, 2) for solve_pnp's internal CV call
         success, T_b2c, metrics_dict = solve_pnp(
             points3d=object_points_subset,
             points2d=points2d_clean,
@@ -276,10 +286,11 @@ class MonocularCalibrationTool:
         if success:
             with self.camera.extrinsics.locked():
                 self.camera.extrinsics.T = T_b2c
-                # This is the specific quality for *this* frame's pose
+                # specific quality for *this* frame's pose
                 self.camera.extrinsics.rms = metrics_dict.get('rms_euclidean')
             self._pose_valid = True
             return True
+
         else:
             self._pose_valid = False
             return False
@@ -292,13 +303,11 @@ class MonocularCalibrationTool:
         """
         Reprojects the calibration board points onto the current frame.
         """
-
         if not self.camera.intrinsics.is_set or not self._pose_valid:
             return None
 
-        # CameraModel.project takes world points
-        # In monocular pose estimation we treat the Board frame as the world frame, so we just pass the object points
-        proj_points = self.camera.project(self._points3d)
+        # CameraModel.project takes world points, but in monocular pose estimation world frame = board frame
+        proj_points = self.camera.project(self._points3d)   # so these are just the object points
 
         return proj_points
 

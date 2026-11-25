@@ -1,0 +1,79 @@
+# General-purpose calibration profile
+
+name = "generic"
+
+[monocular]
+min_samples = 15
+max_samples = 100
+fix_aspect_ratio = true    # With initial intrinsics: keep the fx/fy ratio
+# Store std devs x this factor (used as the intrinsics covariance in multiview tool)
+std_inflation = 3.0        # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
+# Whether to use MonocularCalibrationTool.fallback_intrinsics if compute fails
+fallback = true
+
+[multiview]
+min_samples = 100
+max_samples = 300
+min_shared_samples = 50            # Min samples shared by linked cameras (0 disables)
+# Online consensus: max disagreement between two estimates of the same pose
+max_rotation_disagreement = 10.0   # Degrees
+max_position_disagreement = 50     # % of the board diagonal
+# Max depth range between the board and all cameras (both directions)
+max_depth_ratio = 2.0
+# Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
+max_sample_rms = 5.0
+
+# Optimiser bounds for the distortion coefficients
+[distortion_bounds]
+k_radial = 1.0       # k1, k2, k3 (wide-angle lenses commonly reach |k1| = 0.4 - 0.5)
+k_higher = 0.05      # k4, k5, k6
+p_tangential = 0.05  # p1, p2
+
+# Reject a calibration result that ends too far from what it started
+[sanity_checks]
+max_focal_ratio = 2.0    # Max new/reference focal length ratio (both directions)
+max_pp_drift = 50        # Max principal point drift, % of (largest) image side
+max_focal_std = 2        # Max std dev of focal length in monocular calibration, % (0 disables)
+
+# Bundle adjustment settings for various scenarios
+#   focal_change: % of the focal length       pp_change: % of (largest) image side
+#   rotation_change: Degrees                  position_change: % of typical camera-to-board distance
+#   distortion_change: Coefficient values     outlier_scale: Cauchy loss scale in px (default 2.5)
+#   edge_weight: weight at the image corners (1 = uniform), edge_falloff: weight falloff exponent (default 2)
+
+[refine.from_scratch]        # No priors
+label = "From scratch"
+shared_intrinsics = false
+edge_weight = 0.5
+edge_falloff = 4
+outlier_scale = 5.0        # rough start: tolerate larger residuals
+focal_change = 7           # ~100 px for f = 1500 px
+pp_change = 0.05
+distortion_change = 0.1
+rotation_change = 570      # loose extrinsics (finding the pose)
+position_change = 100
+solver_tolerance = 1e-6    # tighter than the default (1e-5)
+
+[refine.trusted_intrinsics]  # With intrinsics prior
+label = "Pose estimation"
+shared_intrinsics = false
+edge_weight = 0.5
+edge_falloff = 4
+focal_change = 0.03
+pp_change = 0.025
+distortion_change = 0.01
+rotation_change = 570
+position_change = 100
+solver_tolerance = 1e-6
+
+[refine.trusted_all]         # With intrinsics and extrinsics priors
+label = "Refinement"
+shared_intrinsics = false
+edge_weight = 1.0
+outlier_scale = 5.0
+focal_change = 0.03
+pp_change = 0.025
+distortion_change = 0.01
+rotation_change = 0.6
+position_change = 0.05
+solver_tolerance = 1e-6

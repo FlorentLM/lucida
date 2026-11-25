@@ -146,6 +146,22 @@ def expand_intrinsics_covariance(cov: np.ndarray) -> np.ndarray:
     return B @ cov @ B.T
 
 
+def pad_intrinsics_covariance(cov: np.ndarray, extra: int) -> np.ndarray:
+    """
+    Append extra parameters that were not estimated to intrinsics covariance(s):
+    placeholder on the diagonal, no correlation.
+    """
+    cov = np.asarray(cov, dtype=np.float64)
+    n = cov.shape[-1]
+
+    out = np.zeros(cov.shape[:-2] + (n + extra, n + extra))
+    out[..., :n, :n] = cov
+    for i in range(n, n + extra):
+        out[..., i, i] = PLACEHOLDER_VARIANCE
+
+    return out
+
+
 def has_placeholder_variance(cov: np.ndarray) -> bool:
     """
     True if a covariance matrix has a parameter padded with PLACEHOLDER_VARIANCE

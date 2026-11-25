@@ -7,11 +7,17 @@ import numpy as np
 
 from lucida.geometry.backend import xp
 from lucida.core.camera_rig import CameraRig
-from lucida.core.intrinsics import DistortionModel
+from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.covariance import covariance_from_std
-from lucida.calibration.bundle_adjustment import run_bundle_adjustment
+from lucida.calibration.covariance import (
+    synthetic_prior_covariances, reduce_intrinsics_covariance, expand_intrinsics_covariance,
+    has_placeholder_variance, pad_intrinsics_covariance
+)
+from lucida.calibration.profiles import Profile, RefineSettings
+from lucida.calibration.bundle_adjustment import (
+    run_bundle_adjustment, scene_scale, DEFAULT_TOLERANCE, QUICKMODE_TOLERANCE
+)
 from lucida.calibration.calib_commons import solve_pnp, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
@@ -55,33 +61,6 @@ class MultiviewSample:
         return ~xp.isnan(self.image_points).any(axis=-1)
 
 
-@dataclass
-class BundleAdjustmentConfig:
-    distortion_model: DistortionModel
-
-    # Flags
-    fix_intrinsics: bool
-    fix_extrinsics: bool
-    fix_object_points: bool
-    fix_object_poses: bool
-    fix_aspect_ratio: bool
-    shared_intrinsics: bool
-
-    # Penalties
-    radial_penalty: float
-
-    # Covariance parameters
-    sigma_f: float
-    sigma_c: float
-    sigma_d: float
-    sigma_r: float
-    sigma_t: float
-
-    # Solver params
-    max_nfev: int = 200
-    threshold: float = 1e-6
-
-
 class MultiviewCalibrationTool:
     """
     Multi-camera calibration tool.
@@ -94,10 +73,9 @@ class MultiviewCalibrationTool:
             rig: CameraRig,
             calibration_board: Union['ChessBoard', 'CharucoBoard'],
             anchor_cam: Optional[Union[int, str]] = None,
-            min_samples: int = 100,
-            max_samples: int = 300,
-            angular_thresh_deg: float = 10.0,
-            translational_thresh: float = 30.0,  # in object_points' units
+            min_samples: Optional[int] = None,
+            max_samples: Optional[int] = None,
+            profile: Optional[Profile] = None,
     ):
         """
         Args:
@@ -106,9 +84,10 @@ class MultiviewCalibrationTool:
             anchor_cam: Optional, the name or index of the camera to use as anchor during the online estimation
             min_samples: Minimum number of frames required to run the final Bundle Adjustment
             max_samples: Maximum size of the rolling buffer for samples
-            angular_thresh_deg: Consistency threshold for rotation consensus
-            translational_thresh: Consistency threshold for translation consensus
+            profile: Calibration profile. Defaults to 'generic'.
         """
+
+        self.profile = profile if profile is not None else Profile.load('generic')
 
         self.rig = rig
         self._nb_cameras = len(self.rig)
@@ -128,6 +107,12 @@ class MultiviewCalibrationTool:
 
         self._angular_thresh_rad = np.deg2rad(angular_thresh_deg)
         self._translational_thresh = translational_thresh
+        settings = self.profile.multiview
+
+        # Online consensus thresholds
+        self._max_rotation_disagreement_rad = np.deg2rad(settings.max_rotation_disagreement)
+        self._max_position_disagreement = settings.max_position_disagreement / 100 * calibration_board.diagonal
+        self._max_depth_ratio = settings.max_depth_ratio
 
         # 3D object model (pushed to backend)
         self._object_points = xp.asarray(calibration_board.object_points, dtype=xp.float32)
@@ -141,8 +126,8 @@ class MultiviewCalibrationTool:
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
         # Samples for BA
-        self._min_samples = min_samples
-        self._max_samples = max_samples
+        self._min_samples = min_samples if min_samples is not None else settings.min_samples
+        self._max_samples = max_samples if max_samples is not None else settings.max_samples
         self._samples_stack = deque(maxlen=self._max_samples)
 
         # Temporary attributes to run the BA
@@ -160,7 +145,7 @@ class MultiviewCalibrationTool:
         # Results state
         self._is_refined = False
         self._volume_of_trust = None
-        self._max_frame_rms_threshold = 5.0
+        self._max_sample_rms = settings.max_sample_rms
 
     def __repr__(self) -> str:
         refined = "Refined" if self._is_refined else "Online"
@@ -429,14 +414,15 @@ class MultiviewCalibrationTool:
 
         return prior_cov_intr, prior_cov_extr
 
-    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False) -> bool:
+    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False, quick: bool = False) -> bool:
         """
         Runs Bundle Adjustment.
 
         Args:
-            trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior
-                              and forces the use of the Rig's current distortion model for all stages.
+            trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior.
             trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
+            quick: If True, use a relaxed solver tolerance (e.g. for a preview, not for a final calibration).
+                   (ignored if using a refine() scenario that sets solver_tolerance)
         """
 
         if not np.all(self.positioned_mask):
@@ -449,30 +435,20 @@ class MultiviewCalibrationTool:
 
         logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
-        # Extract priors
         real_cov_intr, real_cov_extr = self._get_priors()
 
-        # Filter based on passed flags
         prior_intr = real_cov_intr if trust_intrinsics else None
         prior_extr = real_cov_extr if trust_extrinsics else None
 
-        # Determine strategy
         if prior_intr is not None and prior_extr is not None:
-            # Scenario 1: Full trust (fine-tuning)
-            logger.info("[BA] Full priors detected. Running single-stage refinement.")
-            configs = [self._create_refinement_config()]
-
+            scenario = self.profile.refine.trusted_all            # intrinsics and extrinsics trusted: fine-tuning
         elif prior_intr is not None:
-            # Scenario 2: Perfect intrinsics, unknown extrinsics
-            # We need warm-up steps for T but we lock K/D to the prior model immediately
-            logger.info("[BA] Trusted Intrinsics. Running constrained warm-up.")
-            configs = self._create_constrained_intr_config()
-
+            scenario = self.profile.refine.trusted_intrinsics     # intrinsics trusted, extrinsics free
         else:
-            # Scenario 3: Standard (trust nothing)
-            # Graduated non-convexity mode in 3 stages (none -> simple -> target)
-            logger.info("[BA] No priors. Running standard 3-stage.")
-            configs = self._create_gnc_config()
+            scenario = self.profile.refine.from_scratch           # nothing trusted, from scratch
+
+        scenario_label = scenario.label or 'Bundle adjustment'
+        logger.info(f"[BA] {scenario_label}.")
 
         current_P = len(self._samples_stack)
 
@@ -489,71 +465,12 @@ class MultiviewCalibrationTool:
                 # Prepare data
                 self._prepare_ba_data(current_P)
 
-                current_K = self.rig.K
-                current_D = self.rig.D
-                current_T_c2w = self.rig.T_c2w
-                current_obj_poses = self._ba_object_poses
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
+                initial_K = np.array(self.rig.K)    # reference for the plausibility guard
 
-                cov_intr_final = None
-                cov_extr_final = None
-
-                # Run BA
-                for s, config in enumerate(configs):
-                    logger.debug(f"[BA] Stage {s + 1}...")
-
-                    # Calculate synthetic covariance as fallback
-                    synth_cov_extr, synth_cov_intr = covariance_from_std(
-                        nb_cameras=self._nb_cameras,
-                        distortion_model=config.distortion_model,
-                        fix_aspect_ratio=config.fix_aspect_ratio,
-                        shared_intrinsics=config.shared_intrinsics,
-                        sigma_f=config.sigma_f,
-                        sigma_c=config.sigma_c,
-                        sigma_d=config.sigma_d,
-                        sigma_r=config.sigma_r,
-                        sigma_t=config.sigma_t
-                    )
-
-                    # Select covariance to use
-                    # We only use the prior if the config matches the rig's model
-                    # Scenario 2 guarantees this match. Scenario 3 does not, so it falls back to synthetic
-
-                    cov_intr = synth_cov_intr
-                    if prior_intr is not None and config.distortion_model == self.rig.distortion_model:
-                        # Check dims just in case
-                        if prior_intr.shape[-1] == synth_cov_intr.shape[-1]:
-                            cov_intr = prior_intr
-
-                    cov_extr = synth_cov_extr
-                    if prior_extr is not None:
-                        cov_extr = prior_extr
-
-                    success, results = run_bundle_adjustment(
-                        K=current_K,
-                        D=current_D,
-                        cameras_poses=current_T_c2w,
-                        images_sizes_wh=img_sizes_wh,
-                        points2d_observed=self._ba_points2d,
-                        visibility_mask=self._ba_visibility,
-                        object_points=self._object_points,
-                        object_poses=current_obj_poses,
-                        origin_cam_idx=self._anchor_cam_idx,
-                        distortion_model=config.distortion_model,
-                        fix_intrinsics=config.fix_intrinsics,
-                        fix_extrinsics=config.fix_extrinsics,
-                        fix_object_points=config.fix_object_points,
-                        fix_object_poses=config.fix_object_poses,
-                        fix_aspect_ratio=config.fix_aspect_ratio,
-                        shared_intrinsics=config.shared_intrinsics,
-                        covariance_intrinsics=cov_intr,
-                        covariance_extrinsics=cov_extr,
-                        radial_penalty=config.radial_penalty,
-                        title=s + 1
-                    )
-
-                    if not success:
-                        logger.warning(f"[BA] Stage {s + 1} reported failure/no-convergence.")
+                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr, quick)
+                if not success:
+                    logger.warning("[BA] The bundle adjustment reported failure/no-convergence.")
 
                     current_K = results['K_opt']
                     current_D = results['D_opt']
@@ -561,6 +478,13 @@ class MultiviewCalibrationTool:
                     current_obj_poses = results['object_poses_opt']
                     cov_intr_final = results.get('covariance_intrinsics')
                     cov_extr_final = results.get('covariance_extrinsics')
+                current_K = results['K_opt']
+
+                current_T_c2w = results['camera_poses_opt']
+                current_obj_poses = results['object_poses_opt']
+
+                cov_extr_final = results.get('covariance_extrinsics')
+                cov_intr_final = results.get('covariance_intrinsics')
 
                 # Get the world-to-camera transforms from the optimised c2w poses
                 current_T_w2c = invert_transform(current_T_c2w)
@@ -579,7 +503,6 @@ class MultiviewCalibrationTool:
                 )
 
                 # Triangulate 3D points from observed 2D points
-                # Reshape observed points from (C, P, N, 2) to (C, P*N, 2) for triangulation
                 C, P, N, _ = self._ba_points2d.shape
                 pts2d_flat = self._ba_points2d.reshape(C, P * N, 2)
 
@@ -596,8 +519,8 @@ class MultiviewCalibrationTool:
                     K=current_K,
                     K_ref=initial_K,
                     image_size_wh=img_sizes_wh,
-                    max_f_ratio=self.profile.guard_focal_ratio,
-                    max_pp_frac=self.profile.guard_pp_frac
+                    max_focal_ratio=self.profile.sanity_checks.max_focal_ratio,
+                    max_pp_drift=self.profile.sanity_checks.max_pp_drift
                 )
 
                 if not np.all(plausible):
@@ -660,62 +583,189 @@ class MultiviewCalibrationTool:
             except MemoryError:
                 gc.collect()
                 current_P = int(current_P * 0.9)
+
             except RuntimeError as e:
                 logger.error(str(e))
                 return False
+    def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr, quick: bool) -> Tuple[bool, Dict]:
+        """
+        Bundle adjustment for one refine() scenario.
+        """
+
+        model = self.rig.distortion_model
+        start = dict(K=self.rig.K, cameras_poses=self.rig.T_c2w, object_poses=self._ba_object_poses)
+        img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
+
+        # Synthetic prior sigmas (relative to starting focals and camera-to-board distance)
+        K0 = np.asarray(start['K'])
+        depth = scene_scale(start['cameras_poses'], self._object_points, start['object_poses'],
+                            self._ba_visibility) or 1.0
+        sigma_f = scenario.focal_change / 100 * (K0[:, 0, 0] + K0[:, 1, 1]) / 2
+        sigma_c = scenario.pp_change / 100 * img_sizes_wh.max(axis=1)
+        if scenario.shared_intrinsics:
+            sigma_f, sigma_c = sigma_f.mean(), sigma_c.mean()
+
+        tolerance = scenario.solver_tolerance
+        if tolerance is None:
+            tolerance = QUICKMODE_TOLERANCE if quick else DEFAULT_TOLERANCE
+
+        bounds = self.profile.distortion_bounds
+
+        common = dict(
+            images_sizes_wh=img_sizes_wh,
+            points2d_observed=self._ba_points2d,
+            visibility_mask=self._ba_visibility,
+            object_points=self._object_points,
+            origin_cam_idx=self._anchor_cam_idx,
+            fix_intrinsics=scenario.fix_intrinsics,
+            fix_extrinsics=scenario.fix_extrinsics,
+            fix_object_points=scenario.fix_object_points,
+            fix_object_poses=scenario.fix_object_poses,
+            fix_aspect_ratio=scenario.fix_aspect_ratio,
+            shared_intrinsics=scenario.shared_intrinsics,
+            k_radial_bound=bounds.k_radial,
+            k_higher_bound=bounds.k_higher,
+            p_tangential_bound=bounds.p_tangential,
+            edge_weight=scenario.edge_weight,
+            edge_falloff=scenario.edge_falloff,
+            f_scale=scenario.outlier_scale,
+            tolerance=tolerance,
+            max_nfev=scenario.solver_max_evaluations,
+        )
+
+        def ba_args(fit_model: str, start: dict, title: str) -> dict:
+
+            synth_extr, synth_intr = synthetic_prior_covariances(
+                nb_cameras=self._nb_cameras,
+                distortion_model=fit_model,
+                fix_aspect_ratio=scenario.fix_aspect_ratio,
+                shared_intrinsics=scenario.shared_intrinsics,
+                sigma_f=sigma_f,
+                sigma_c=sigma_c,
+                sigma_d=scenario.distortion_change,
+                sigma_r=np.deg2rad(scenario.rotation_change),
+                sigma_t=scenario.position_change / 100 * depth
+            )
+
+            cov_intr = synth_intr
 
         return False
+            cov_extr = prior_extr if prior_extr is not None else synth_extr
+
+            return dict(
+                **common, **start,
+                distortion_model=fit_model,
+                covariance_intrinsics=cov_intr,
+                covariance_extrinsics=cov_extr,
+                title=title
+            )
+
+        # With nothing trusted, fit the simple model first
+        nested = prior_intr is None and not scenario.fix_intrinsics and self._extends_simple_model(model)
+        fit_model = 'simple' if nested else model
+        D0 = np.asarray(self.rig.D, dtype=np.float64)
+        if nested:
+            D0 = D0[:, :4]
+
+        args = ba_args(fit_model, start, f'{label} (simple model)' if nested else label)
+        best = run_bundle_adjustment(D=D0, **args)
+
+        if nested:
+            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
+        return best
+
+    @staticmethod
+    def _extends_simple_model(model: str) -> bool:
+        """
+        True if the model is the simple one [k1, k2, p1, p2] + extra coefficients.
+        """
+        coeffs = dist_coeffs_names(model)
+        return len(coeffs) > 4 and coeffs[:4] == dist_coeffs_names('simple')
+
+    def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], shared_intrinsics: bool,
+                                 label: str) -> Tuple[bool, Dict]:
+        """
+        From a simple-model fit, fits the rig's model and keeps its extra coefficients only if they pass a BIC test
+        (otherwise they stay at 0): fitted from a rough start, they can land in a wrong minimum that reprojects well.
+        """
+        def continue_from(res: Dict) -> dict:
+            return dict(
+                K=res['K_opt'],
+                cameras_poses=res['camera_poses_opt'],
+                object_poses=res['object_poses_opt']
+            )
+
+        # Polish simple fit first
+        success, simple = best
+        polished = run_bundle_adjustment(
+            D=np.asarray(simple['D_opt'], dtype=np.float64),
+            **ba_args('simple', continue_from(simple), f'{label} (simple model)')
+        )
+        if polished[1]['cost'] <= simple['cost']:
+            success, simple = polished
+
+        nb_extra = np.asarray(self.rig.D).shape[-1] - 4
+        D_padded = np.pad(np.asarray(simple['D_opt'], dtype=np.float64), ((0, 0), (0, nb_extra)))
+        full = run_bundle_adjustment(D=D_padded, **ba_args(model, continue_from(simple), f'{label} ({model} model)'))
+
+        # BIC: relative cost gain must beat log(nb_observations) per extra parameter
+        nb_obs = 2 * np.count_nonzero(np.asarray(self._ba_visibility))
+        nb_params = nb_extra * (1 if shared_intrinsics else self._nb_cameras)
+        gain = (simple['cost'] - full[1]['cost']) / max(simple['cost'], 1e-12) * nb_obs
+        threshold = nb_params * np.log(nb_obs)
+
+        if np.isfinite(full[1]['cost']) and gain > threshold:
+            logger.info(f"[BA] {label}: {model} model kept (BIC gain {gain:.0f} > {threshold:.0f}).")
+            return full
+
+        logger.info(f"[BA] {label}: simple model kept, other {model} coefficients at 0 "
+                    f"(BIC gain {gain:.0f} <= {threshold:.0f}).")
+
+        simple = dict(simple, D_opt=D_padded)
+        if simple.get('covariance_intrinsics') is not None:
+            simple['covariance_intrinsics'] = pad_intrinsics_covariance(simple['covariance_intrinsics'], nb_extra)
+
+        return success, simple
 
     def _apply_results_to_rig(
-            self,
-            K_stack,
-            D_stack,
-            T_c2w_stack,
-            metrics: Dict[str, Any],
-            cov_intr_stack=None,
-            cov_extr_stack=None
+        self,
+        K_stack,
+        D_stack,
+        T_c2w_stack,
+        metrics: Dict[str, Any],
+        cov_intr_stack=None,
+        cov_extr_stack=None
     ):
         """
-        Updates the CameraRig with optimized parameters and uses the new
-        consolidated stats logic.
+        Updates the CameraRig with optimised parameters.
         """
         with self.rig.locked():
-            # Map optimization indices (0 ... N-1) back to rig indices
-            # (the BA removes the anchor camera from the optimization vector)
+
             optim_indices = [i for i in range(self._nb_cameras) if i != self._anchor_cam_idx]
 
-            # Update geometric parameters
             for i, cam in enumerate(self.rig):
                 cam.intrinsics.K = K_stack[i]
                 cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]
 
-                # Transfer covariances if they were computed
-
-                # Apply Intrinsics Covariance
                 if cov_intr_stack is not None:
-                    # If shared, cov_intr_stack is (1, dim, dim), use index 0
-                    # If not shared, cov_intr_stack is (C, dim, dim), use index i
                     idx = 0 if cov_intr_stack.shape[0] == 1 else i
                     cov = cov_intr_stack[idx]
 
                     cam.intrinsics.covariance = cov
                     _ = cam.intrinsics.std_err  # trigger std update
 
-                # Apply Extrinsics Covariance
                 if cov_extr_stack is not None:
                     if i == self._anchor_cam_idx:
-                        # The anchor is the reference; it has zero uncertainty relative to itself
                         cam.extrinsics.covariance = None
                     else:
-                        # Map the solver's output index back to the Rig's camera index
-                        # optim_indices.index(i) finds where camera 'i' was in the solver's list
                         try:
                             solver_idx = optim_indices.index(i)
                             cam.extrinsics.covariance = cov_extr_stack[solver_idx]
                             _ = cam.extrinsics.std_err  # trigger std update
+
                         except ValueError:
-                            # This camera wasn't in the optimization at all
+                            # This camera wasn't in the optimisation
                             cam.extrinsics.covariance = None
 
             # Per-camera metrics
@@ -730,13 +780,12 @@ class MultiviewCalibrationTool:
                     'mre': float(mre_pv[i]) if i < len(mre_pv) else float(metrics['mre'])
                 })
 
-            # Commit stats to Rig (global stats go to Rig, local stats to Cameras)
             self.rig.update_stats(
                 global_metrics=metrics,
                 per_camera_metrics=per_cam_stats
             )
 
-            # Explicitly mark the origin/anchor so Rig property works
+            # Explicitly mark the origin/anchor
             if self._anchor_cam_idx is not None:
                 anchor_name = self.rig.get_name(self._anchor_cam_idx)
                 self.rig.metadata['origin'] = f"camera:{anchor_name}"
@@ -776,14 +825,13 @@ class MultiviewCalibrationTool:
         if len(self._object_poses_stack) == 0:
             return T_o2w_votes
 
-        # Get consensus from history
+        # Consensus from history
         q_ref = quaternion_average(quaternion_from_matrix(xp.stack(list(self._object_poses_stack))))
 
         # Calculate flipped alternatives
         T_o2c_alt = flip_transform_180(T_o2c_known)
         T_o2w_alt = T_c2w_known @ T_o2c_alt
 
-        # Distances
         d_orig = quaternion_distance(quaternion_from_matrix(T_o2w_votes), q_ref)
         d_alt = quaternion_distance(quaternion_from_matrix(T_o2w_alt), q_ref)
 
@@ -840,8 +888,8 @@ class MultiviewCalibrationTool:
 
         q_avg, t_avg, success = average_qtposes(
             qt_stack=qt,
-            thresh_radians=self._angular_thresh_rad,
-            thresh_distance=self._translational_thresh,
+            thresh_radians=self._max_rotation_disagreement_rad,
+            thresh_distance=self._max_position_disagreement,
             weights=weights,
             iters=3
         )
@@ -876,7 +924,6 @@ class MultiviewCalibrationTool:
             distortion_model=model
         )
 
-        # Calculate mask from the dense array of NaNs
         metrics_dict = reprojection_metrics(
             sample.image_points,
             reproj,
@@ -884,7 +931,7 @@ class MultiviewCalibrationTool:
         )
         frame_rms = metrics_dict['rms_euclidean']
 
-        if frame_rms > self._max_frame_rms_threshold:
+        if frame_rms > self._max_sample_rms:
             logger.debug(f"[QUALITY_REJECT] Frame {sample.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
             return False
 
@@ -892,7 +939,9 @@ class MultiviewCalibrationTool:
         return True
 
     def _identify_best_anchor(self) -> int:
-        """Finds the camera best suited to be the BA anchor based on connectivity and quality."""
+        """
+        Finds the camera best suited to be the BA anchor, based on connectivity and quality.
+        """
         scores = np.zeros(self._nb_cameras)
 
         for cam_idx in range(self._nb_cameras):
@@ -910,9 +959,6 @@ class MultiviewCalibrationTool:
                 continue
 
             avg_pnp_rms = np.mean([obs.pnp_rms for obs in relevant_obs]) if relevant_obs else 1.0
-
-            # Scoring: High count is good, high RMS is bad
-            # 1.0 added to avg_rms to avoid division by very small numbers
             scores[cam_idx] = visibility_count / (1.0 + avg_pnp_rms)
 
         best_idx = int(np.argmax(scores))
@@ -950,137 +996,6 @@ class MultiviewCalibrationTool:
         self._ba_points2d = xp.asarray(pts)
         self._ba_visibility = xp.asarray(vis)
         self._ba_object_poses = xp.stack(poses)
-
-    def _create_refinement_config(self) -> BundleAdjustmentConfig:
-        """Scenario 1: Single stage, trust everything."""
-        return BundleAdjustmentConfig(
-            distortion_model=self.rig.distortion_model,
-            fix_intrinsics=False,
-            fix_extrinsics=False,
-            fix_object_points=True,
-            fix_object_poses=False,
-            fix_aspect_ratio=True,
-            shared_intrinsics=False,
-            radial_penalty=0.0,  # No synthetic penalty, we have real covariance
-
-            # Synthetic sigmas (used as fallback or scale reference)
-            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01, sigma_r=0.01, sigma_t=0.5
-        )
-
-    def _create_constrained_intr_config(self) -> List[BundleAdjustmentConfig]:
-        """
-        Scenario 2: Trusted intrinsics, unknown extrinsics.
-        We run 2 stages. Both use the target distortion model (to apply the prior),
-        but we relax the Extrinsics sigma significantly in the first stage.
-        """
-        model = self.rig.distortion_model
-
-        # Stage 1: Find consensus geometry
-        # High sigma_t/sigma_r allows cameras to move.
-        # Prior on K/D keeps intrinsics locked.
-        cfg_1 = BundleAdjustmentConfig(
-            distortion_model=model,
-            fix_intrinsics=False,
-            fix_extrinsics=False,
-            fix_object_points=True,
-            fix_object_poses=False,
-            fix_aspect_ratio=True,
-            shared_intrinsics=False,
-            radial_penalty=4.0,  # Keep radial penalty to prevent runaway if prior is weak
-
-            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01,  # Tight intrinsics
-            sigma_r=10.0, sigma_t=1000.0  # Loose extrinsics (Find T)
-        )
-
-        # Stage 2: Final polish
-        cfg_2 = BundleAdjustmentConfig(
-            distortion_model=model,
-            fix_intrinsics=False,
-            fix_extrinsics=False,
-            fix_object_points=True,
-            fix_object_poses=False,
-            fix_aspect_ratio=True,
-            shared_intrinsics=False,
-            radial_penalty=4.0,
-
-            sigma_f=0.5, sigma_c=0.5, sigma_d=0.01,
-            sigma_r=0.05, sigma_t=10.0  # Tighten up extrinsics
-        )
-        return [cfg_1, cfg_2]
-
-    def _create_gnc_config(self) -> List[BundleAdjustmentConfig]:
-        return [
-            # Stage 1: Lock intrinsics to force geometry
-            BundleAdjustmentConfig(
-                distortion_model='none',
-                fix_intrinsics=False,
-                # fix_intrinsics=True,  # Locked to datasheet/initial guess
-                fix_extrinsics=False,
-                fix_object_points=True,
-                fix_object_poses=False,
-                fix_aspect_ratio=True,
-                shared_intrinsics=True,
-                radial_penalty=0.0,
-
-                sigma_f=100.0,  # Allow 10px deviation from datasheet
-                sigma_c=0.2,  # Lock principal point to center
-                sigma_d=1.0,  # Unused (distortion 'none')
-                sigma_r=10.0,  # Loose extrinsics (finding the pose)
-                sigma_t=1000.0,  # Loose translation
-
-                # sigma_f=0.1,
-                # sigma_c=0.2,
-                # sigma_d=1.0,
-                # sigma_r=10.0,   # Loose rotation to find consensus
-                # sigma_t=1000.0  # Loose translation to find consensus
-            ),
-            # Stage 2: Learn distortion, relax F slightly
-            BundleAdjustmentConfig(
-                distortion_model='simple',
-                fix_intrinsics=False,
-                fix_extrinsics=False,
-                fix_object_points=True,
-                fix_object_poses=False,
-                fix_aspect_ratio=True,
-                shared_intrinsics=False,
-                radial_penalty=2.0,
-
-                sigma_f=1.0,  # Keep close to global average from Stage 1
-                sigma_c=1.0,  # Allow slight PP shift per camera
-                sigma_d=0.1,  # Allow small distortion (prevent overfitting)
-                sigma_r=1.0,  # Allow extrinsics to adjust
-                sigma_t=50.0,
-
-                # sigma_f=0.5,  # Dont let f drift too far from the Stage 1 geometric lock
-                # sigma_c=1.0,
-                # sigma_d=0.05,
-                # sigma_r=0.1,  # Extrinsics should be mostly good now
-                # sigma_t=10.0
-            ),
-            # Stage 3: Final polish
-            BundleAdjustmentConfig(
-                distortion_model=self.rig.distortion_model,  # Finally use the rig's desired model
-                fix_intrinsics=False,
-                fix_extrinsics=False,
-                fix_object_points=True,
-                fix_object_poses=False,
-                fix_aspect_ratio=True,
-                shared_intrinsics=False,
-                radial_penalty=4.0,
-
-                sigma_f=1.0,
-                sigma_c=1.0,
-                sigma_d=0.05,  # Tighten distortion further
-                sigma_r=0.05,  # Approx 2.8 degrees
-                sigma_t=10.0,
-
-                # sigma_f=0.5,  # Keep tight
-                # sigma_c=0.5,
-                # sigma_d=0.05,
-                # sigma_r=0.01,
-                # sigma_t=1.0,
-            )
-        ]
 
     def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
         """
