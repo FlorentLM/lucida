@@ -5,7 +5,7 @@ import numpy as np
 from scipy.optimize import least_squares, OptimizeResult
 from scipy.linalg import cho_factor, cho_solve, LinAlgError
 from scipy.sparse import (
-    csr_matrix, issparse, diags as sparse_diags, identity as sparse_identity, vstack as sparse_vstack
+    bsr_matrix, csr_matrix, issparse, diags as sparse_diags, identity as sparse_identity, vstack as sparse_vstack
 )
 from scipy.sparse.linalg import splu
 from typing import TYPE_CHECKING, Tuple, Dict, Optional, Any
@@ -1060,6 +1060,119 @@ def color_jacobian_columns(S: csr_matrix) -> np.ndarray:
     return colors
 
 
+def _local_block_layout(spec: Dict) -> Optional[Tuple[int, int, np.ndarray]]:
+    """
+    Per-frame / per-point parameters that can be eliminated with Schur complement.
+
+    A single such block (object poses or object points) placed after all the camera parameters.
+    Returns (offset, block size, order), where order groups each frame's (or point's) parameters together.
+    """
+    blocks = spec['blocks']
+    local = [name for name in ('object_poses', 'object_points') if name in blocks]
+    if len(local) != 1:
+        return None
+    info = blocks[local[0]]
+    if info['offset'] + info['size'] != spec['total_size']:
+        return None
+
+    if local[0] == 'object_poses':
+        # all rvecs, all tvecs -> [rvec_p, tvec_p] per frame
+        P = info['size'] // 6
+        first = np.concatenate([3 * np.arange(P)[:, None], 3 * P + 3 * np.arange(P)[:, None]], axis=1)   # (P, 2)
+        order = (first[:, :, None] + np.arange(3)[None, None, :]).ravel()
+        return info['offset'], 6, order
+
+    return info['offset'], 3, np.arange(info['size'])     # [x, y, z] per point
+
+
+def _camera_block_inverse(JtJ, nc: int, b: int, order: np.ndarray, reg: float) -> Optional[np.ndarray]:
+    """
+    Top-left (nc, nc) block of inv(JtJ + reg * I)
+    Eliminates the trailing part with Schur complement (reordered by 'order' into blocks of size b).
+    None if that part is not block-diagonal.
+    """
+    JtJ = csr_matrix(JtJ)
+    n = JtJ.shape[0]
+    idx = np.concatenate([np.arange(nc), nc + order])
+    JtJ = JtJ[idx][:, idx]
+    m = (n - nc) // b
+
+    D = JtJ[nc:, nc:].tocoo()
+    if np.any(D.row // b != D.col // b):
+        return None     # Local parameters coupled to each other
+
+    D_blocks = np.zeros((m, b, b))
+    np.add.at(D_blocks, (D.row // b, D.row % b, D.col % b), D.data)
+    D_blocks += reg * np.eye(b)
+    D_inv = np.linalg.inv(D_blocks)
+
+    D_inv_sparse = bsr_matrix((D_inv, np.arange(m), np.arange(m + 1)), shape=(n - nc, n - nc))
+    B = JtJ[:nc, nc:]
+    A = JtJ[:nc, :nc].toarray() + reg * np.eye(nc)
+
+    S = A - (B @ D_inv_sparse @ B.T).toarray()
+
+    return np.linalg.inv(S)
+
+
+class SchurSolver:
+    """
+    Solves (H + mu I) p = rhs by eliminating the per-frame / per-point blocks.
+
+    Only a small dense camera system is factorised. Exact like a direct solve.
+    Parameters not in 'free' get p = 0.
+    """
+
+    def __init__(self, H, free: np.ndarray, nc: int, b: int, order: np.ndarray):
+        n = H.shape[0]
+        self.perm = np.concatenate([np.arange(nc), nc + order])
+        self.nc, self.b, self.m = nc, b, (n - nc) // b
+
+        # Fixed parameters -> 0
+        self.free = free[self.perm]
+        f = sparse_diags(self.free.astype(np.float64))
+        Hp = (f @ csr_matrix(H)[self.perm][:, self.perm] @ f).tocsr()
+
+        D = Hp[nc:, nc:].tocoo()
+        self.ok = not np.any(D.row // b != D.col // b)
+        if not self.ok:
+            return      # Local parameters coupled to each other
+
+        self.D_blocks = np.zeros((self.m, b, b))
+        np.add.at(self.D_blocks, (D.row // b, D.row % b, D.col % b), D.data)
+        fixed_local = ~self.free[nc:]
+        self.D_blocks.reshape(self.m, b * b)[:, ::b + 1] += fixed_local.reshape(self.m, b)     # fixed -> identity
+
+        self.B = Hp[:nc, nc:].tocsr()
+        self.A = Hp[:nc, :nc].toarray()
+        self.A[np.diag_indices(nc)] += ~self.free[:nc]
+
+    def solve(self, rhs: np.ndarray, mu: float) -> np.ndarray:
+        nc, b, m = self.nc, self.b, self.m
+        rhs = np.where(self.free, rhs[self.perm], 0.0)
+
+        D = self.D_blocks + mu * np.eye(b)
+        np.linalg.cholesky(D)    # not positive definite -> raises LinalgError
+        D_inv = np.linalg.inv(D)
+
+        def apply_D_inv(v):
+            return np.einsum('kij,kj->ki', D_inv, v.reshape(m, b)).ravel()
+
+        y = apply_D_inv(rhs[nc:])
+        if nc:
+            S = self.A + mu * np.eye(nc) - (self.B @ bsr_matrix((D_inv, np.arange(m), np.arange(m + 1)),
+                                                                  shape=(m * b, m * b)) @ self.B.T).toarray()
+            p_cam = cho_solve(cho_factor(S, lower=True, overwrite_a=True, check_finite=False),
+                              rhs[:nc] - self.B @ y, check_finite=False)
+            p_local = y - apply_D_inv(self.B.T @ p_cam)
+        else:
+            p_cam, p_local = np.zeros(0), y
+
+        p = np.empty_like(rhs)
+        p[self.perm] = np.concatenate([p_cam, p_local])
+        return p
+
+
 def covariance_from_jacobian(
         result,
         jac_fn,
@@ -1067,10 +1180,11 @@ def covariance_from_jacobian(
         residual_variance: Optional[float] = None
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
     """
-    Estimates parameter covariance from the Jacobian at the solution.
+    Estimates the camera intrinsics and extrinsics covariance from the Jacobian at the solution:
+    Cov = sigma^2 * (J^T @ J)^{-1}, with sigma^2 the residual variance.
 
-    The covariance is computed as: Cov = sigma^2 * (J^T @ J)^{-1}
-    where sigma^2 is the residual variance.
+    Per-point / per-frame parameters are eliminated with the Schur complement if possible,
+    otherwise the full matrix is inverted.
 
     Args:
         result: scipy.optimize.OptimizeResult from least_squares
@@ -1079,42 +1193,52 @@ def covariance_from_jacobian(
         residual_variance: If None, estimated from residuals. Otherwise use this value.
 
     Returns:
-        full_covariance: Full parameter covariance matrix
+        camera_covariance: Covariance of the camera parameters (the [K, D, extrinsics] part of the vector)
         covariance_intrinsics: Optional per-set intrinsics covariance (nb_sets, dim, dim), or None
         covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6) (or (C, 6, 6) without
                                origin camera), or None
     """
     cfg = spec['config']
-
-    if len(result.x) > MAX_COVARIANCE_PARAMS:
-        raise ValueError(f"Too many parameters ({len(result.x)} > {MAX_COVARIANCE_PARAMS}) for a dense covariance estimate")
+    n_params = len(result.x)
 
     # Compute Jacobian at solution
     J = jac_fn(result.x)
 
-    # Compute J^T @ J (the Hessian approximation)
-    if issparse(J):
-        JtJ = np.asarray((J.T @ J).todense(), dtype=np.float64)
-    else:
-        J = np.array(J)
-        JtJ = J.T @ J
-
     # Estimate residual variance if not provided
     if residual_variance is None:
         n_residuals = len(result.fun)
-        n_params = len(result.x)
         dof = max(1, n_residuals - n_params)
         residual_variance = np.sum(result.fun ** 2) / dof
 
-    # Regularize and invert
-    reg = 1e-8 * np.trace(JtJ) / JtJ.shape[0]  # TODO: this will likely be slow or memory error for large nb of parameters
-    JtJ_reg = JtJ + reg * np.eye(JtJ.shape[0])
+    # J^T @ J (Hessian approximation)
+    JtJ = (J.T @ J) if issparse(J) else (np.asarray(J).T @ np.asarray(J))
+    reg = 1e-8 * float(JtJ.diagonal().sum()) / n_params    # regularisation
 
-    try:
-        full_cov = residual_variance * np.linalg.inv(JtJ_reg)
-    except np.linalg.LinAlgError:
-        # Fallback to pseudo-inverse
-        full_cov = residual_variance * np.linalg.pinv(JtJ_reg)
+    camera_cov = None
+    layout = _local_block_layout(spec)
+    if layout is not None:
+        nc, b, order = layout
+        try:
+            camera_cov = _camera_block_inverse(JtJ, nc, b, order, reg)
+        except np.linalg.LinAlgError:
+            camera_cov = None
+
+    if camera_cov is None:
+        if n_params > MAX_COVARIANCE_PARAMS:
+            raise ValueError(f"Too many parameters ({n_params} > {MAX_COVARIANCE_PARAMS}) for dense covariance estimate")
+
+        JtJ = JtJ.toarray() if issparse(JtJ) else np.asarray(JtJ, dtype=np.float64)
+        JtJ_reg = JtJ + reg * np.eye(n_params)
+        try:
+            camera_cov = np.linalg.inv(JtJ_reg)
+        except np.linalg.LinAlgError:
+            camera_cov = np.linalg.pinv(JtJ_reg)    # fallback to pseudo-inverse
+
+        local_offsets = [spec['blocks'][k]['offset'] for k in ('object_poses', 'object_points') if k in spec['blocks']]
+        nc = min(local_offsets, default=n_params)
+        camera_cov = camera_cov[:nc, :nc]
+
+    full_cov = residual_variance * camera_cov
 
     # Extract block covariances
     C = cfg['nb_cams']
@@ -1182,8 +1306,15 @@ def covariance_from_jacobian(
 # Solver for sparse Jacobians
 # ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-def solve_sparse_least_squares(fun, jac, x0, lb, ub, x_scale, f_scale: float = 2.5, tolerance: float = 1e-6,
-                               max_nfev: int = 500) -> OptimizeResult:
+def sparse_least_squares(
+        fun, jac, x0,
+        lb, ub,
+        x_scale,
+        f_scale: float = 2.5,
+        tolerance: float = 1e-6,
+        max_nfev: int = 500,
+        local_blocks: Optional[Tuple[int, int, np.ndarray]] = None
+    ) -> OptimizeResult:
     """
     Bounded Levenberg-Marquardt on the normal equations for sparse Jacobians.
     Same cost (Cauchy loss) and same kind of result as least_squares(loss='cauchy').
@@ -1204,6 +1335,8 @@ def solve_sparse_least_squares(fun, jac, x0, lb, ub, x_scale, f_scale: float = 2
         f_scale: Soft margin between inlier and outlier residuals
         tolerance: ftol, xtol and gtol like in least_squares, but with x in units of x_scale relative to x0
         max_nfev: Maximum number of function evaluations
+        local_blocks: (offset, block size, order) from _local_block_layout: these parameters are eliminated
+            (Schur complement) instead of solving the whole system
     """
 
     lb = np.asarray(lb, dtype=np.float64)
@@ -1265,6 +1398,12 @@ def solve_sparse_least_squares(fun, jac, x0, lb, ub, x_scale, f_scale: float = 2
             if mu is None:
                 mu = 1e-3 * max(float(H.diagonal().max()), 1e-12)
 
+            schur = None
+            if local_blocks is not None and len(x) > DENSE_NORMAL_EQUATIONS_MAX_PARAMS:
+                schur = SchurSolver(H, free, *local_blocks)
+                if not schur.ok:
+                    schur, local_blocks = None, None    # Same sparsity at every iteration
+
             need_linearisation = False
 
             if not free.any() or np.max(np.abs(g[free] / scale[free])) < tolerance:
@@ -1276,7 +1415,16 @@ def solve_sparse_least_squares(fun, jac, x0, lb, ub, x_scale, f_scale: float = 2
             break
 
         idx = np.nonzero(free)[0]
-        p_free = solve_damped(H[idx][:, idx], -g[idx], mu)
+        if schur is not None:
+            try:
+                p_free = schur.solve(-g, mu)[idx]
+                if not np.all(np.isfinite(p_free)):
+                    p_free = None
+            except (LinAlgError, ValueError):
+                p_free = None
+        else:
+            p_free = solve_damped(H[idx][:, idx], -g[idx], mu)
+
         if p_free is None:
             mu, nu = mu * nu, nu * 2.0
             if not np.isfinite(mu) or mu > 1e30:
@@ -1637,13 +1785,14 @@ def run_bundle_adjustment(
 
         # Optimize
         if use_sparse:
-            res = solve_sparse_least_squares(
+            res = sparse_least_squares(
                 fun_wrapped, jac_wrapped, np.asarray(x0),
                 lb=np.asarray(lb), ub=np.asarray(ub),
                 x_scale=scales,
                 f_scale=f_scale,
                 tolerance=tolerance,
-                max_nfev=max_nfev
+                max_nfev=max_nfev,
+                local_blocks=_local_block_layout(spec)
             )
         else:
             # Solved for (x - x0) / x_scale (so xtol does not depend on units or world origin)
