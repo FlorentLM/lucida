@@ -1,6 +1,5 @@
 from typing import Optional, Tuple, Union
 import numpy as np
-from scipy.linalg import cholesky
 from lucida import DistortionModel
 from lucida.core.commons import dist_coeffs_names
 
@@ -19,53 +18,6 @@ def covariance_to_correlation(cov: np.ndarray) -> np.ndarray:
 
     # Clip for numerical stability
     return np.clip(corr, -1.0, 1.0)
-
-
-def covariance_to_infmat(covariance_matrix: np.ndarray, regularization: float = 1e-8) -> np.ndarray:
-    """
-    Converts covariance matrix to information matrix (inverse).
-
-    Args:
-        regularization: Small regularisation added to diagonal for numerical stability.
-    """
-    reg_cov = covariance_matrix.copy()
-
-    if reg_cov.ndim == 2:
-        reg_cov += np.eye(reg_cov.shape[0]) * regularization
-        return np.linalg.inv(reg_cov)
-
-    else:
-        batch_shape = reg_cov.shape[:-2]
-        n = reg_cov.shape[-1]
-        reg_cov = reg_cov + np.eye(n) * regularization
-
-        # flatten batch dims, invert, reshape
-        flat = reg_cov.reshape(-1, n, n)
-        inv_flat = np.linalg.inv(flat)
-        return inv_flat.reshape(batch_shape + (n, n))
-
-
-def infmat_to_SRIM(information_matrix: np.ndarray) -> np.ndarray:
-    """
-    Computes the square root information matrix (SRIM) from the information matrix via Cholesky decomposition.
-
-    The SRIM L satisfies: L @ L.T = Info
-    So: residual = L @ (x - x0) gives ||residual||^2 = (x-x0)^T @ Info @ (x-x0)
-
-    Handles batched inputs: (..., N, N) -> (..., N, N)
-    """
-    if information_matrix.ndim == 2:
-        return cholesky(information_matrix, lower=True)
-    else:
-        batch_shape = information_matrix.shape[:-2]
-        n = information_matrix.shape[-1]
-        flat = information_matrix.reshape(-1, n, n)
-
-        srim_flat = np.zeros_like(flat)
-        for i in range(flat.shape[0]):
-            srim_flat[i] = cholesky(flat[i], lower=True)
-
-        return srim_flat.reshape(batch_shape + (n, n))
 
 
 def synthetic_prior_covariances(
