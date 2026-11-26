@@ -90,6 +90,14 @@ class PointsCalibrationTool:
         K = np.array(self.rig.K, dtype=np.float64)
         D = np.array(self.rig.D, dtype=np.float64)
 
+        # Two views near-affine: rotation / depth tradeoff (epilines are fine, metric depth is not)
+        fov = np.degrees(2 * np.arctan(np.stack([cam.image_size for cam in self.rig])[:, 0] / (2 * K[:, 0, 0])))
+        if C == 2 and not known_points and fov.max() < 10:
+            logger.warning(
+            f"[PointsTool] 2 cameras with a narrow FOV ({fov.max():.1f}°): their relative "
+            f"rotation and depth can be poorly determined. Use 3+ cameras for accurate 3D."
+        )
+
         vis = np.isfinite(uv).all(axis=-1)  # (C, P, N)
 
         # Initial poses (and points)
