@@ -1,5 +1,5 @@
 """
-Sparse Jacobian (sparsity pattern, column colouring) and bounded Levenberg-Marquardt solver.
+Sparse Jacobian column colouring and bounded Levenberg-Marquardt solver.
 """
 from typing import Optional, Tuple
 
@@ -7,151 +7,14 @@ import numpy as np
 from scipy.optimize import OptimizeResult
 from scipy.linalg import cho_factor, cho_solve, LinAlgError
 from scipy.sparse import (
-    bsr_matrix, csr_matrix, diags as sparse_diags, identity as sparse_identity, vstack as sparse_vstack
+    bsr_matrix, csr_matrix, diags as sparse_diags, identity as sparse_identity
 )
 from scipy.sparse.linalg import splu
 
-from .priors import PriorInfo
 
 
 # Use Cholesky on dense normal equations up to this, sparse LU above this
 DENSE_NORMAL_EQUATIONS_MAX_PARAMS = 1000
-
-
-def jacobian_sparsity(spec, prior_info: Optional[PriorInfo]) -> csr_matrix:
-    """
-    Pure NumPy. Creates the Jacobian sparsity matrix.
-    This runs once at setup.
-
-    When covariance priors are used, the prior blocks are fully dense (not diagonal)
-    since the SRIM couples all parameters within each block.
-    """
-    cfg = spec['config']
-    C, P, N = cfg['nb_cams'], cfg['nb_frames'], cfg['nb_points']
-    optim_cam_indices = np.array(cfg['optim_cam_indices'], dtype=np.int64)
-
-    nb_residuals = 2 * P * C * N
-    nb_depth_residuals = P * C * N
-    nb_params = spec['total_size']
-
-    is_shared = cfg['shared_intrinsics'] and C > 1
-    nb_intr_sets = 1 if is_shared else C
-
-    # One observation per (camera, frame, point), same order as residuals
-    nb_obs = C * P * N
-    obs = np.arange(nb_obs)
-    c_idx, p_idx, n_idx = np.unravel_index(obs, (C, P, N))
-
-    obs_rows, obs_cols = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
-
-    def depends(rows, first_cols, width):
-        obs_rows.append(np.repeat(rows, width))
-        obs_cols.append((np.asarray(first_cols)[:, None] + np.arange(width)[None, :]).ravel())
-
-    # Dependency on camera intrinsics
-    intr_set_idx = np.zeros(nb_obs, dtype=np.int64) if is_shared else c_idx
-
-    for block in ('K', 'D'):
-        if block in spec['blocks']:
-            info = spec['blocks'][block]
-            size_per_set = info['size'] // nb_intr_sets
-            depends(obs, info['offset'] + intr_set_idx * size_per_set, size_per_set)
-
-    # Dependency on camera extrinsics
-    if 'extrinsics' in spec['blocks']:
-        info = spec['blocks']['extrinsics']
-        nb_optim_cams = len(optim_cam_indices)
-        optim_pos = np.full(C, -1, dtype=np.int64)
-        optim_pos[optim_cam_indices] = np.arange(nb_optim_cams)
-
-        movable = optim_pos[c_idx] >= 0
-        pos = optim_pos[c_idx[movable]]
-        depends(obs[movable], info['offset'] + pos * 3, 3)
-        depends(obs[movable], info['offset'] + nb_optim_cams * 3 + pos * 3, 3)
-
-    # Dependency on structure poses
-    if 'object_poses' in spec['blocks']:
-        info = spec['blocks']['object_poses']
-        depends(obs, info['offset'] + p_idx * 3, 3)
-        depends(obs, info['offset'] + P * 3 + p_idx * 3, 3)
-
-    # Dependency on 3D points
-    if 'object_points' in spec['blocks']:
-        info = spec['blocks']['object_points']
-
-        if not cfg['fix_object_poses']:
-            # Rigid object (calibration board) with poses optimised: all frames refer to same N points
-            point_idx_in_optim_vector = n_idx
-        else:
-            # Scaffolding and non-rigid objects (animal): unique set of N points per frame
-            point_idx_in_optim_vector = p_idx * N + n_idx
-
-        depends(obs, info['offset'] + point_idx_in_optim_vector * 3, 3)
-
-    obs_rows = np.concatenate(obs_rows)
-    obs_cols = np.concatenate(obs_cols)
-    S_obs = csr_matrix((np.ones(len(obs_rows), dtype=bool), (obs_rows, obs_cols)), shape=(nb_obs, nb_params))
-
-    # 2 reproj rows (u, v) + 1 depth barrier row per observation
-    S =sparse_vstack([S_obs[np.repeat(obs, 2)], S_obs], format='lil')
-
-    curr_row = nb_residuals + nb_depth_residuals
-
-    # Sparsity for covariance-based priors
-    if prior_info is not None:
-        if prior_info.extrinsics_srim is not None and 'extrinsics' in spec['blocks']:
-            nb_optim_cams = len(optim_cam_indices)
-            info = spec['blocks']['extrinsics']
-
-            S.resize(curr_row + 6 * nb_optim_cams, nb_params)
-
-            for cam_pos in range(nb_optim_cams):
-                # Residual rows for this camera
-                res_start = curr_row + cam_pos * 6
-
-                # Parameter columns for this camera's rvec and tvec
-                r_col = info['offset'] + cam_pos * 3
-                t_col = info['offset'] + nb_optim_cams * 3 + cam_pos * 3
-
-                # Dense block: all 6 residuals depend on all 6 params
-                S[res_start:res_start + 6, r_col:r_col + 3] = True
-                S[res_start:res_start + 6, t_col:t_col + 3] = True
-
-            curr_row += 6 * nb_optim_cams
-
-        # Intrinsics priors: each set's residuals depend on all its params
-        if prior_info.intrinsics_srim is not None:
-            # Determine total intrinsics dimension per set
-            nb_K = 0
-            nb_D = 0
-
-            if 'K' in spec['blocks']:
-                nb_K = 3 if cfg['fix_aspect_ratio'] else 4
-
-            if 'D' in spec['blocks']:
-                nb_D = cfg['n_d_size']
-
-            intr_dim = nb_K + nb_D
-
-            S.resize(curr_row + nb_intr_sets * intr_dim, nb_params)
-
-            for set_idx in range(nb_intr_sets):
-                res_start = curr_row + set_idx * intr_dim
-
-                # All residuals for this set depend on all params for this set
-                if 'K' in spec['blocks']:
-                    info_K = spec['blocks']['K']
-                    size_per_set_K = info_K['size'] // nb_intr_sets
-                    col_K = info_K['offset'] + set_idx * size_per_set_K
-                    S[res_start:res_start + intr_dim, col_K:col_K + size_per_set_K] = True
-
-                if 'D' in spec['blocks']:
-                    info_D = spec['blocks']['D']
-                    size_per_set_D = info_D['size'] // nb_intr_sets
-                    col_D = info_D['offset'] + set_idx * size_per_set_D
-                    S[res_start:res_start + intr_dim, col_D:col_D + size_per_set_D] = True
-
-    return S.tocsr()
 
 
 def color_jacobian_columns(S: csr_matrix) -> np.ndarray:

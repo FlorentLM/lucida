@@ -3,10 +3,13 @@ Covariance priors (information matrices and their square roots).
 """
 import warnings
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 import numpy as np
 
 from .backend import jnp
+
+if TYPE_CHECKING:
+    from .layout import ParameterLayout
 
 
 @dataclass
@@ -45,16 +48,16 @@ def information_matrix(covariance_matrix: np.ndarray, reg: float = 1e-8) -> np.n
 
 
 def prepare_prior_info(
-        spec: Dict,
+        layout: 'ParameterLayout',
         initial_params: Dict[str, np.ndarray],
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None
-) -> Optional[PriorInfo]:
+    ) -> Optional[PriorInfo]:
     """
     Prepares the prior information for use in the cost function.
 
     Args:
-        spec: Parameter specification dictionary
+        layout: Layout of the optimisation vector
         initial_params: Dictionary with initial parameter values (for means)
         covariance_intrinsics: Covariance matrix for intrinsics. Shape depends on distortion model
         covariance_extrinsics: Covariance matrix for extrinsics. Shape (C-1, 6, 6) because origin camera is fixed
@@ -66,8 +69,7 @@ def prepare_prior_info(
     if covariance_intrinsics is None and covariance_extrinsics is None:
         return None
 
-    cfg = spec['config']
-    optim_cams = list(cfg['optim_cam_indices'])
+    optim_cams = list(layout.optim_cams)
 
     extr_srim = None
     extr_mean = None
@@ -75,7 +77,7 @@ def prepare_prior_info(
     intr_mean = None
 
     # Extrinsics priors
-    if covariance_extrinsics is not None and 'extrinsics' in spec['blocks']:
+    if covariance_extrinsics is not None and 'extrinsics' in layout:
         # Square root information matrix U = L.T (Info = L @ L.T): ||U @ (x - x0)||^2 = (x - x0)^T @ Info @ (x - x0)
         extr_info = information_matrix(covariance_extrinsics)
         extr_srim = jnp.array(np.swapaxes(np.linalg.cholesky(extr_info), -1, -2))
@@ -96,37 +98,16 @@ def prepare_prior_info(
 
     # Intrinsics priors
     if covariance_intrinsics is not None:
-        has_K = 'K' in spec['blocks']
-        has_D = 'D' in spec['blocks']
-
-        if has_K or has_D:
-            # Build mean from initial K and D
-            is_shared = cfg['shared_intrinsics'] and cfg['nb_cams'] > 1
+        if 'K' in layout:
+            # Mean from the initial K and D
             K_init = initial_params['K']
             D_init = initial_params['D']
 
-            if is_shared:
+            if layout.is_shared:
                 K_init = np.mean(K_init, axis=0, keepdims=True)
                 D_init = np.mean(D_init, axis=0, keepdims=True)
 
-            # Extract the relevant parameters based on spec
-            mean_parts = []
-
-            if has_K:
-                if cfg['fix_aspect_ratio']:
-                    f = (K_init[:, 0, 0] + K_init[:, 1, 1]) * 0.5
-                    mean_parts.append(np.column_stack([f, K_init[:, 0, 2], K_init[:, 1, 2]]))
-                else:
-                    mean_parts.append(np.column_stack([
-                        K_init[:, 0, 0], K_init[:, 1, 1],
-                        K_init[:, 0, 2], K_init[:, 1, 2]
-                    ]))
-
-            if has_D:
-                nb_dist_coeffs = cfg['n_d_size']
-                mean_parts.append(D_init[:, :nb_dist_coeffs])
-
-            intr_mean_np = np.concatenate(mean_parts, axis=-1)
+            intr_mean_np = layout.intrinsics_vector(K_init, D_init)
             expected_dim = intr_mean_np.shape[-1]
             prior_dim = covariance_intrinsics.shape[-1]
 

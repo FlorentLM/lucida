@@ -1,12 +1,13 @@
 """
 Posterior covariance of the camera parameters, from the Jacobian at the solution.
 """
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 from scipy.sparse import bsr_matrix, csr_matrix, issparse
 
-from .layout import _local_block_layout
+if TYPE_CHECKING:
+    from .layout import ParameterLayout
 
 
 # For the dense posterior covariance
@@ -46,7 +47,7 @@ def _camera_block_inverse(JtJ, nc: int, b: int, order: np.ndarray, reg: float) -
 def covariance_from_jacobian(
         result,
         jac_fn,
-        spec: Dict,
+        layout: 'ParameterLayout',
         residual_variance: Optional[float] = None
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
     """
@@ -59,7 +60,7 @@ def covariance_from_jacobian(
     Args:
         result: scipy.optimize.OptimizeResult from least_squares
         jac_fn: Function to compute the Jacobian at a point
-        spec: Parameter specification dictionary
+        layout: Layout of the optimisation vector
         residual_variance: If None, estimated from residuals. Otherwise use this value.
 
     Returns:
@@ -68,7 +69,6 @@ def covariance_from_jacobian(
         covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6) (or (C, 6, 6) without
                                origin camera), or None
     """
-    cfg = spec['config']
     n_params = len(result.x)
 
     # Compute Jacobian at solution
@@ -85,9 +85,9 @@ def covariance_from_jacobian(
     reg = 1e-8 * float(JtJ.diagonal().sum()) / n_params    # regularisation
 
     camera_cov = None
-    layout = _local_block_layout(spec)
-    if layout is not None:
-        nc, b, order = layout
+    local = layout.local_blocks()
+    if local is not None:
+        nc, b, order = local
         try:
             camera_cov = _camera_block_inverse(JtJ, nc, b, order, reg)
         except np.linalg.LinAlgError:
@@ -104,69 +104,11 @@ def covariance_from_jacobian(
         except np.linalg.LinAlgError:
             camera_cov = np.linalg.pinv(JtJ_reg)    # fallback to pseudo-inverse
 
-        local_offsets = [spec['blocks'][k]['offset'] for k in ('object_poses', 'object_points') if k in spec['blocks']]
-        nc = min(local_offsets, default=n_params)
+        nc = layout.nb_camera_params
         camera_cov = camera_cov[:nc, :nc]
 
     full_cov = residual_variance * camera_cov
 
-    # Extract block covariances
-    C = cfg['nb_cams']
-    is_shared = cfg['shared_intrinsics'] and C > 1
-    nb_intr_sets = 1 if is_shared else C
-
-    # Extrinsics covariance
-    if 'extrinsics' in spec['blocks']:
-        info = spec['blocks']['extrinsics']
-        nb_optim_cams = len(cfg['optim_cam_indices'])
-
-        extr_cov = np.zeros((nb_optim_cams, 6, 6))
-
-        for cam_pos in range(nb_optim_cams):
-            # rvec indices
-            r_start = info['offset'] + cam_pos * 3
-            r_end = r_start + 3
-
-            # tvec indices
-            t_start = info['offset'] + nb_optim_cams * 3 + cam_pos * 3
-            t_end = t_start + 3
-
-            # Build 6x6 covariance for this camera
-            indices = list(range(r_start, r_end)) + list(range(t_start, t_end))
-            extr_cov[cam_pos] = full_cov[np.ix_(indices, indices)]
-    else:
-        extr_cov = None
-
-    # Intrinsics covariance
-    if 'K' in spec['blocks'] or 'D' in spec['blocks']:
-        nb_K = 0
-        nb_D = 0
-
-        if 'K' in spec['blocks']:
-            nb_K = 3 if cfg['fix_aspect_ratio'] else 4
-        if 'D' in spec['blocks']:
-            nb_D = cfg['n_d_size']
-
-        intr_dim = nb_K + nb_D
-        intr_cov = np.zeros((nb_intr_sets, intr_dim, intr_dim))
-
-        for set_idx in range(nb_intr_sets):
-            indices = []
-
-            if 'K' in spec['blocks']:
-                info_K = spec['blocks']['K']
-                size_per_set_K = info_K['size'] // nb_intr_sets
-                start_K = info_K['offset'] + set_idx * size_per_set_K
-                indices.extend(range(start_K, start_K + size_per_set_K))
-
-            if 'D' in spec['blocks']:
-                info_D = spec['blocks']['D']
-                size_per_set_D = info_D['size'] // nb_intr_sets
-                start_D = info_D['offset'] + set_idx * size_per_set_D
-                indices.extend(range(start_D, start_D + size_per_set_D))
-
-            intr_cov[set_idx] = full_cov[np.ix_(indices, indices)]
-    else:
-        intr_cov = None
+    intr_cov, extr_cov = layout.split_covariance(full_cov)
 
     return full_cov, intr_cov, extr_cov

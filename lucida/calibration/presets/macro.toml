@@ -29,6 +29,8 @@ max_sample_rms = 5.0
 k_radial = 0.1       # k1, k2, k3
 k_higher = 0.05      # k4, k5, k6
 p_tangential = 0.05  # p1, p2
+s_prism = 0.05       # s1, s2, s3, s4 (thin prism)
+tilt = 0.1           # tauX, tauY (tilted sensor), radians
 
 # Reject a calibration result that ends too far from what it started
 # (shallow DOF makes focal/distortion trade-offs common: a large drift is almost always wrong)

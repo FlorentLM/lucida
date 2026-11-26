@@ -1,69 +1,470 @@
 """
-Layout of the optimisation vector: spec, scales, bounds, packing and unpacking.
+Layout of the optimisation vector: blocks, packing and unpacking, scales, bounds, Jacobian sparsity.
 """
-from typing import Dict, Optional, Tuple
+import copy
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.sparse import csr_matrix, vstack as sparse_vstack
 
 from lucida.core.commons import dist_coeffs_names
 from lucida.geometry import transform_points
 from .backend import jnp
 
+if TYPE_CHECKING:
+    from .priors import PriorInfo
 
-def _get_parameter_spec(
-        nb_cams, nb_frames, nb_points,
-        nb_points_to_optim, origin_cam_idx, distortion_model,
-        fix_intrinsics, fix_extrinsics, fix_object_points,
-        fix_object_poses, fix_aspect_ratio, shared_intrinsics
-):
-    """Pure NumPy. Defines the structure of the optimization vector X."""
 
-    spec = {'config': locals()}
-    spec['blocks'] = {}
-    current_offset = 0
+class ParameterLayout:
+    """
+    Structure of the optimisation vector x in blocks (only the free parameters):
+        [K (per intrinsics set) | D (per set) | extrinsics (rvecs, tvecs) | object poses (rvecs, tvecs) | object points]
+    """
 
-    optim_cam_indices = tuple(c for c in range(nb_cams) if origin_cam_idx is None or c != origin_cam_idx)
-    spec['config']['optim_cam_indices'] = optim_cam_indices
+    def __init__(self,
+             nb_cams: int,
+             nb_frames: int,
+             nb_points: int,
+             nb_points_to_optim: int,
+             origin_cam_idx: Optional[int],
+             distortion_model: str,
+             fix_intrinsics: bool,
+             fix_extrinsics: bool,
+             fix_object_points: bool,
+             fix_object_poses: bool,
+             fix_aspect_ratio: bool,
+             shared_intrinsics: bool,
+             silent: bool = False
+         ):
 
-    is_shared = shared_intrinsics and nb_cams > 1
-    nb_intr_sets = 1 if is_shared else nb_cams
+        self.nb_cams = nb_cams
+        self.nb_frames = nb_frames
+        self.nb_points = nb_points
+        self.origin_cam_idx = origin_cam_idx
+        self.distortion_model = distortion_model
+        self.fix_intrinsics = fix_intrinsics
+        self.fix_extrinsics = fix_extrinsics
+        self.fix_object_points = fix_object_points
+        self.fix_object_poses = fix_object_poses
+        self.fix_aspect_ratio = fix_aspect_ratio
+        self.shared_intrinsics = shared_intrinsics
 
-    # Determine size and index for JAX
-    nb_dist_coeffs = len(dist_coeffs_names(distortion_model))
-    spec['config']['n_d_size'] = nb_dist_coeffs
+        self.silent = silent
 
-    # Internal JAX kernel dist_model_idx logic
-    if distortion_model == 'fisheye':
-        spec['config']['dist_model_idx'] = 99
-    else:
-        spec['config']['dist_model_idx'] = nb_dist_coeffs
+        self.optim_cams = tuple(c for c in range(nb_cams) if origin_cam_idx is None or c != origin_cam_idx)
+        self.is_shared = shared_intrinsics and nb_cams > 1
+        self.nb_sets = 1 if self.is_shared else nb_cams
 
-    if not fix_intrinsics:
-        size_per_set = 3 if fix_aspect_ratio else 4
-        size_cam_mat = size_per_set * nb_intr_sets
-        spec['blocks']['K'] = {'offset': current_offset, 'size': size_cam_mat}
-        current_offset += size_cam_mat
+        self.dist_names = dist_coeffs_names(distortion_model)
+        self.nb_dist = len(self.dist_names)
+        self.nb_k = 3 if fix_aspect_ratio else 4
+        self.dist_model_idx = 99 if distortion_model == 'fisheye' else self.nb_dist     # JAX kernel switch
 
-        if nb_dist_coeffs > 0:
-            size_dist = nb_dist_coeffs * nb_intr_sets
-            spec['blocks']['D'] = {'offset': current_offset, 'size': size_dist}
-            current_offset += size_dist
+        sizes = {}
+        if not fix_intrinsics:
+            sizes['K'] = self.nb_k * self.nb_sets
+            if self.nb_dist > 0:
+                sizes['D'] = self.nb_dist * self.nb_sets
 
-    if not fix_extrinsics:
-        nb_optim_cams = len(optim_cam_indices)
-        spec['blocks']['extrinsics'] = {'offset': current_offset, 'size': 6 * nb_optim_cams}
-        current_offset += 6 * nb_optim_cams
+        if not fix_extrinsics:
+            sizes['extrinsics'] = 6 * len(self.optim_cams)
 
-    if not fix_object_poses and nb_frames > 0:
-        spec['blocks']['object_poses'] = {'offset': current_offset, 'size': 6 * nb_frames}
-        current_offset += 6 * nb_frames
+        if not fix_object_poses and nb_frames > 0:
+            sizes['object_poses'] = 6 * nb_frames
 
-    if not fix_object_points and nb_points_to_optim > 0:
-        spec['blocks']['object_points'] = {'offset': current_offset, 'size': 3 * nb_points_to_optim}
-        current_offset += 3 * nb_points_to_optim
+        if not fix_object_points and nb_points_to_optim > 0:
+            sizes['object_points'] = 3 * nb_points_to_optim
 
-    spec['total_size'] = current_offset
-    return spec
+        self.blocks: Dict[str, slice] = {}
+
+        offset = 0
+        for name, size in sizes.items():
+            self.blocks[name] = slice(offset, offset + size)
+            offset += size
+        self.size = offset
+
+    def __contains__(self, block: str) -> bool:
+        return block in self.blocks
+
+    def quiet(self) -> 'ParameterLayout':
+        out = copy.copy(self)
+        out.silent = True
+        return out
+
+    @property
+    def intrinsics_dim(self) -> int:
+        """Size of one intrinsics set: K + D (only the free blocks)."""
+        return (self.nb_k if 'K' in self else 0) + (self.nb_dist if 'D' in self else 0)
+
+    @property
+    def nb_camera_params(self) -> int:
+        """Size of the camera part (intrinsics, extrinsics) before per-frame / per-point blocks."""
+        return min((self.blocks[k].start for k in ('object_poses', 'object_points') if k in self), default=self.size)
+
+    # Index helpers
+
+    def intrinsics_indices(self, s: int) -> List[int]:
+        """Indices in x of intrinsics set s ([K, D])."""
+        idx = []
+        for name, n in (('K', self.nb_k), ('D', self.nb_dist)):
+            if name in self:
+                start = self.blocks[name].start + s * n
+                idx.extend(range(start, start + n))
+        return idx
+
+    def extrinsics_indices(self, i: int) -> List[int]:
+        """Indices in x of the i-th optimised camera's [rvec, tvec]."""
+        b = self.blocks['extrinsics']
+        nb_opt = len(self.optim_cams)
+        return list(range(b.start + 3 * i, b.start + 3 * i + 3)) + \
+            list(range(b.start + 3 * nb_opt + 3 * i, b.start + 3 * nb_opt + 3 * i + 3))
+
+    # Packing / unpacking
+
+    def intrinsics_vector(self, K, D, xp=np):
+        """NumPy or JAX."""
+
+        if self.fix_aspect_ratio:
+            f = (K[:, 0, 0] + K[:, 1, 1]) * 0.5
+            parts = [xp.column_stack([f, K[:, 0, 2], K[:, 1, 2]])]
+        else:
+            parts = [xp.column_stack([K[:, 0, 0], K[:, 1, 1], K[:, 0, 2], K[:, 1, 2]])]
+        if self.nb_dist > 0:
+            parts.append(D[:, :self.nb_dist])
+
+        return xp.concatenate(parts, axis=-1)
+
+    def pack(self, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs) -> np.ndarray:
+        """Initial parameters -> x0 (NumPy, once at setup)."""
+        parts = []
+
+        if 'K' in self or 'D' in self:
+            intr = self.intrinsics_vector(K, D)
+            for name, cols in (('K', slice(0, self.nb_k)), ('D', slice(self.nb_k, None))):
+                if name in self:
+                    block = intr[:, cols]
+                    parts.append(np.mean(block, axis=0) if self.is_shared else block.ravel())
+
+        if 'extrinsics' in self:
+            optim_cams = list(self.optim_cams)
+            parts.append(camera_rvecs[optim_cams].ravel())
+            parts.append(camera_tvecs[optim_cams].ravel())
+
+        if 'object_poses' in self:
+            parts.append(object_rvecs.ravel())
+            parts.append(object_tvecs.ravel())
+
+        if 'object_points' in self:
+            parts.append(object_points.ravel())
+
+        return np.concatenate(parts) if parts else np.array([])
+
+    def unpack(self, x, fixed_params):
+        """x -> K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs (JAX, in the cost)."""
+
+        C, P = self.nb_cams, self.nb_frames
+
+        K = fixed_params['K']  # (C, 3, 3)
+        D = fixed_params['D']  # (C, nb_dist_coeffs)
+
+        if 'K' in self:
+            block = x[self.blocks['K']].reshape(-1, self.nb_k)  # (sets, params)
+            if self.is_shared:
+                block = jnp.tile(block, (C, 1))
+
+            if self.fix_aspect_ratio:
+                K = K.at[:, 0, 0].set(block[:, 0])
+                K = K.at[:, 1, 1].set(block[:, 0])
+                K = K.at[:, 0, 2].set(block[:, 1])
+                K = K.at[:, 1, 2].set(block[:, 2])
+            else:
+                K = K.at[:, 0, 0].set(block[:, 0])
+                K = K.at[:, 1, 1].set(block[:, 1])
+                K = K.at[:, 0, 2].set(block[:, 2])
+                K = K.at[:, 1, 2].set(block[:, 3])
+
+        if 'D' in self:
+            block = x[self.blocks['D']].reshape(-1, self.nb_dist)
+            if self.is_shared:
+                block = jnp.tile(block, (C, 1))
+            D = D.at[:, :self.nb_dist].set(block)
+
+        camera_rvecs = fixed_params['camera_rvecs']
+        camera_tvecs = fixed_params['camera_tvecs']
+
+        if 'extrinsics' in self:
+            vals = x[self.blocks['extrinsics']]
+            nb_opt = len(self.optim_cams)
+            optim_indices = jnp.array(self.optim_cams, dtype=jnp.int32)
+            camera_rvecs = camera_rvecs.at[optim_indices].set(vals[:3 * nb_opt].reshape(nb_opt, 3))
+            camera_tvecs = camera_tvecs.at[optim_indices].set(vals[3 * nb_opt:].reshape(nb_opt, 3))
+
+        object_rvecs = fixed_params.get('object_rvecs')
+        object_tvecs = fixed_params.get('object_tvecs')
+
+        if 'object_poses' in self:
+            vals = x[self.blocks['object_poses']]
+            object_rvecs = vals[:3 * P].reshape(P, 3)
+            object_tvecs = vals[3 * P:].reshape(P, 3)
+
+        object_points = fixed_params.get('object_points')
+        if 'object_points' in self:
+            object_points = x[self.blocks['object_points']].reshape(-1, 3)
+
+        return K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs
+
+    # Solver policy: scales and bounds
+
+    def scales(self, initial_params, images_sizes_wh, depth: float) -> np.ndarray:
+        """
+        Characteristic scale for each parameter.
+        """
+
+        scales = np.ones(self.size, dtype=np.float64)
+
+        if 'K' in self:
+            K_init = initial_params.get('K', None)
+
+            for i in range(self.nb_sets):
+                cam_idx = 0 if self.is_shared else i
+                w, h = images_sizes_wh[cam_idx]
+                offset = self.blocks['K'].start + i * self.nb_k
+                f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 0.0
+                f_scale = max(float(f_val), 0.1 * max(w, h))
+
+                if self.fix_aspect_ratio:
+                    scales[offset:offset + 3] = [f_scale, w, h]
+                else:
+                    scales[offset:offset + 4] = [f_scale, f_scale, w, h]
+
+        if 'extrinsics' in self:
+            nb_optim_cams = len(self.optim_cams)
+            t_scales = np.ones(3 * nb_optim_cams)
+
+            # Spread of the cameras (unless very close together)
+            if 'camera_tvecs' in initial_params:
+                spread = float(np.mean(np.std(initial_params['camera_tvecs'], axis=0)))
+                t_scales[:] = max(spread, 0.01 * depth)
+
+            scales[self.blocks['extrinsics']] = np.concatenate([np.full(3 * nb_optim_cams, 0.1), t_scales])
+
+        if 'object_poses' in self:
+            P = self.nb_frames
+            scales[self.blocks['object_poses']] = np.concatenate([np.full(3 * P, 0.1), np.full(3 * P, 0.01 * depth)])
+
+        if 'object_points' in self:
+            scales[self.blocks['object_points']] = 0.01 * depth
+
+        return scales
+
+    def distortion_bounds(self,
+            k_lim: float,
+            k_higher: float,
+            p_lim: float,
+            s_lim: float,
+            tilt_lim: float
+        ) -> List[float]:
+        """
+        Bound of each distortion coefficient, by name.
+        """
+
+        if self.distortion_model == 'fisheye':
+            return [k_lim] * self.nb_dist
+
+        by_name = {
+            'k1': k_lim, 'k2': k_lim, 'k3': k_lim, 'k4': k_higher, 'k5': k_higher, 'k6': k_higher,
+            'p1': p_lim, 'p2': p_lim,
+            's1': s_lim, 's2': s_lim, 's3': s_lim, 's4': s_lim,
+            'tx': tilt_lim, 'ty': tilt_lim
+        }
+
+        return [by_name[n] for n in self.dist_names]
+
+    def bounds(self,
+            images_sizes_wh,
+            k_lim: float = 0.1,
+            k_higher: float = 0.05,
+            p_lim: float = 0.05,
+            s_lim: float = 0.05,
+            tilt_lim: float = 0.1
+        ) -> Tuple[np.ndarray, np.ndarray]:
+
+        lb = np.full(self.size, -np.inf)
+        ub = np.full(self.size, np.inf)
+
+        if 'K' in self:
+
+            for i in range(self.nb_sets):
+                offset = self.blocks['K'].start + i * self.nb_k
+                w, h = images_sizes_wh[0 if self.shared_intrinsics else i]
+
+                if self.fix_aspect_ratio:
+                    lb[offset:offset + 3] = [10.0, -w, -h]
+                    ub[offset:offset + 3] = [100000.0, 2 * w, 2 * h]
+                else:
+                    lb[offset:offset + 4] = [10.0, 10.0, -w, -h]
+                    ub[offset:offset + 4] = [100000.0, 100000.0, 2 * w, 2 * h]
+
+        if 'D' in self:
+            bound = np.tile(self.distortion_bounds(k_lim, k_higher, p_lim, s_lim, tilt_lim), self.nb_sets)
+            lb[self.blocks['D']] = -bound
+            ub[self.blocks['D']] = bound
+
+        return lb, ub
+
+    def near_bounds(self, x, lb, ub, near_bound_fraction: float = 0.8) -> List[str]:
+        """
+        Distortion coefficients that ended up close to their bounds.
+        """
+
+        if 'D' not in self:
+            return []
+
+        messages = []
+        for s in range(self.nb_sets):
+            label = 'shared' if (self.nb_sets == 1 and self.nb_cams > 1) else f'cam {s}'
+
+            for j in range(self.nb_dist):
+                idx = self.blocks['D'].start + s * self.nb_dist + j
+                lo, hi = lb[idx], ub[idx]
+                frac = abs(x[idx] - 0.5 * (hi + lo)) / (0.5 * (hi - lo))  # 0 at centre, 1 at a bound
+
+                if frac >= near_bound_fraction:
+                    messages.append(
+                        f"{label}: {self.dist_names[j]}={x[idx]:+.4f} "
+                        f"at {100 * frac:.0f}% of its bounds [{lo:g}, {hi:g}]"
+                    )
+
+        return messages
+
+    # Structure for the solver and the covariance
+
+    def local_blocks(self) -> Optional[Tuple[int, int, np.ndarray]]:
+        """
+        Per-frame / per-point parameters that can be eliminated with Schur complement: a single such block (object
+        poses or object points) placed after all the camera parameters.
+
+        Returns (offset, block size, order), where order groups each frame's (or point's) parameters together.
+        """
+
+        local = [name for name in ('object_poses', 'object_points') if name in self]
+
+        if len(local) != 1:
+            return None
+        b = self.blocks[local[0]]
+        if b.stop != self.size:
+            return None
+
+        if local[0] == 'object_poses':
+            # all rvecs, all tvecs -> [rvec_p, tvec_p] per frame
+            P = (b.stop - b.start) // 6
+            first = np.concatenate([3 * np.arange(P)[:, None], 3 * P + 3 * np.arange(P)[:, None]], axis=1)   # (P, 2)
+            order = (first[:, :, None] + np.arange(3)[None, None, :]).ravel()
+
+            return b.start, 6, order
+
+        return b.start, 3, np.arange(b.stop - b.start)    # [x, y, z] per point
+
+    def sparsity(self, prior_info: Optional['PriorInfo']) -> csr_matrix:
+        """
+        Jacobian sparsity pattern (once at setup).
+        Prior blocks are dense: SRIM couples all the parameters of a block.
+        """
+
+        C, P, N = self.nb_cams, self.nb_frames, self.nb_points
+
+        optim_cam_indices = np.array(self.optim_cams, dtype=np.int64)
+
+        nb_residuals = 2 * P * C * N
+        nb_depth_residuals = P * C * N
+
+        # One observation per (camera, frame, point), same order as residuals
+        nb_obs = C * P * N
+        obs = np.arange(nb_obs)
+        c_idx, p_idx, n_idx = np.unravel_index(obs, (C, P, N))
+
+        obs_rows, obs_cols = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
+
+        def depends(rows, first_cols, width):
+            obs_rows.append(np.repeat(rows, width))
+            obs_cols.append((np.asarray(first_cols)[:, None] + np.arange(width)[None, :]).ravel())
+
+        # Camera intrinsics
+        intr_set_idx = np.zeros(nb_obs, dtype=np.int64) if self.is_shared else c_idx
+        for name, n in (('K', self.nb_k), ('D', self.nb_dist)):
+            if name in self:
+                depends(obs, self.blocks[name].start + intr_set_idx * n, n)
+
+        # Camera extrinsics
+        if 'extrinsics' in self:
+            start = self.blocks['extrinsics'].start
+            nb_optim_cams = len(optim_cam_indices)
+            optim_pos = np.full(C, -1, dtype=np.int64)
+            optim_pos[optim_cam_indices] = np.arange(nb_optim_cams)
+
+            movable = optim_pos[c_idx] >= 0
+            pos = optim_pos[c_idx[movable]]
+            depends(obs[movable], start + pos * 3, 3)
+            depends(obs[movable], start + nb_optim_cams * 3 + pos * 3, 3)
+
+        # Object poses
+        if 'object_poses' in self:
+            start = self.blocks['object_poses'].start
+            depends(obs, start + p_idx * 3, 3)
+            depends(obs, start + P * 3 + p_idx * 3, 3)
+
+        # 3D points
+        if 'object_points' in self:
+            # Rigid object with poses optimised: all frames refer to the same N points. Otherwise N points per frame
+            point_idx = n_idx if not self.fix_object_poses else p_idx * N + n_idx
+            depends(obs, self.blocks['object_points'].start + point_idx * 3, 3)
+
+        obs_rows = np.concatenate(obs_rows)
+        obs_cols = np.concatenate(obs_cols)
+        S_obs = csr_matrix((np.ones(len(obs_rows), dtype=bool), (obs_rows, obs_cols)), shape=(nb_obs, self.size))
+
+        # 2 reproj rows (u, v) + 1 depth barrier row per observation
+        S = sparse_vstack([S_obs[np.repeat(obs, 2)], S_obs], format='lil')
+        curr_row = nb_residuals + nb_depth_residuals
+
+        if prior_info is not None:
+
+            if prior_info.extrinsics_srim is not None and 'extrinsics' in self:
+                nb_optim_cams = len(optim_cam_indices)
+                S.resize(curr_row + 6 * nb_optim_cams, self.size)
+                for i in range(nb_optim_cams):
+                    S[curr_row + 6 * i:curr_row + 6 * i + 6, self.extrinsics_indices(i)] = True
+                curr_row += 6 * nb_optim_cams
+
+            if prior_info.intrinsics_srim is not None:
+                dim = self.intrinsics_dim
+                S.resize(curr_row + self.nb_sets * dim, self.size)
+                for s in range(self.nb_sets):
+                    S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
+
+        return S.tocsr()
+
+    def split_covariance(self, camera_cov: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """
+        Camera part of the covariance -> per-set intrinsics (sets, dim, dim) and per-camera extrinsics (C-1, 6, 6)
+        (or (C, 6, 6) without origin camera), or None.
+        """
+
+        extr = None
+        if 'extrinsics' in self:
+            extr = np.zeros((len(self.optim_cams), 6, 6))
+            for i in range(len(self.optim_cams)):
+                idx = self.extrinsics_indices(i)
+                extr[i] = camera_cov[np.ix_(idx, idx)]
+
+        intr = None
+        if 'K' in self or 'D' in self:
+            intr = np.zeros((self.nb_sets, self.intrinsics_dim, self.intrinsics_dim))
+            for s in range(self.nb_sets):
+                idx = self.intrinsics_indices(s)
+                intr[s] = camera_cov[np.ix_(idx, idx)]
+
+        return intr, extr
 
 
 def scene_scale(cameras_poses, object_points, object_poses, visibility_mask) -> Optional[float]:
@@ -81,6 +482,7 @@ def scene_scale(cameras_poses, object_points, object_poses, visibility_mask) -> 
         return None
 
     X = np.asarray(object_points, dtype=np.float64)
+
     if object_poses is not None:
         X = np.asarray(transform_points(X, np.asarray(object_poses, dtype=np.float64)))
     else:
@@ -92,315 +494,3 @@ def scene_scale(cameras_poses, object_points, object_poses, visibility_mask) -> 
     scale = float(np.median(dist)) if dist.size else 0.0
 
     return scale if scale > 0 else None
-
-
-def _get_parameter_scales(spec, initial_params, images_sizes_wh, depth: float):
-    """Pure NumPy. Computes characteristic scales for optimiser."""
-
-    cfg = spec['config']
-    C = cfg['nb_cams']
-    P = cfg['nb_frames']
-
-    is_shared = cfg['shared_intrinsics'] and C > 1
-    nb_intr_sets = 1 if is_shared else C
-    scales = np.ones(spec['total_size'], dtype=np.float64)
-
-    if 'K' in spec['blocks']:
-        info = spec['blocks']['K']
-        size_per_set = info['size'] // nb_intr_sets
-        K_init = initial_params.get('K', None)
-
-        for i in range(nb_intr_sets):
-            cam_idx = 0 if is_shared else i
-            w, h = images_sizes_wh[cam_idx]
-            offset = info['offset'] + i * size_per_set
-            f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 0.0
-            f_scale = max(float(f_val), 0.1 * max(w, h))
-
-            if cfg['fix_aspect_ratio']:
-                scales[offset:offset + 3] = [f_scale, w, h]
-            else:
-                scales[offset:offset + 4] = [f_scale, f_scale, w, h]
-
-    if 'extrinsics' in spec['blocks']:
-        info = spec['blocks']['extrinsics']
-        nb_optim_cams = len(cfg['optim_cam_indices'])
-        t_scales = np.ones(3 * nb_optim_cams)
-
-        # Spread of the cameras (unless very close together)
-        if 'camera_tvecs' in initial_params:
-            spread = float(np.mean(np.std(initial_params['camera_tvecs'], axis=0)))
-            t_scales[:] = max(spread, 0.01 * depth)
-
-        scales[info['offset']:info['offset'] + info['size']] = np.concatenate(
-            [np.full(3 * nb_optim_cams, 0.1), t_scales])
-
-    if 'object_poses' in spec['blocks']:
-        info = spec['blocks']['object_poses']
-        scales[info['offset']:info['offset'] + info['size']] = np.concatenate([np.full(3 * P, 0.1),
-                                                                               np.full(3 * P, 0.01 * depth)])
-
-    if 'object_points' in spec['blocks']:
-        info = spec['blocks']['object_points']
-        scales[info['offset']:info['offset'] + info['size']] = 0.01 * depth
-
-    return scales
-
-
-def _get_bounds(spec, images_sizes_wh, k_lim: float = 0.1, k_higher: float = 0.05, p_lim: float = 0.05):
-    """
-    Pure NumPy. Computes bounds for optimiser.
-    """
-    cfg = spec['config']
-    lb = np.full(spec['total_size'], -np.inf)
-    ub = np.full(spec['total_size'], np.inf)
-
-    if 'K' in spec['blocks']:
-        info = spec['blocks']['K']
-        is_shared = cfg['shared_intrinsics']
-        nb_sets = 1 if is_shared else cfg['nb_cams']
-        size_per_set = info['size'] // nb_sets
-
-        for i in range(nb_sets):
-            offset = info['offset'] + i * size_per_set
-            w, h = images_sizes_wh[0 if is_shared else i]
-
-            # Intrinsic bounds (fx, fy, cx, cy)
-            if cfg['fix_aspect_ratio']:
-                lb[offset:offset + 3] = [10.0, -w, -h]
-                ub[offset:offset + 3] = [100000.0, 2 * w, 2 * h]
-            else:
-                lb[offset:offset + 4] = [10.0, 10.0, -w, -h]
-                ub[offset:offset + 4] = [100000.0, 100000.0, 2 * w, 2 * h]
-
-    # Distortion bounds
-    if 'D' in spec['blocks']:
-        info = spec['blocks']['D']
-        nb_dist_coeffs = cfg['n_d_size']
-        nb_sets = 1 if cfg['shared_intrinsics'] else cfg['nb_cams']
-        model = cfg['distortion_model']
-
-        if model == 'fisheye':
-            # k1, k2, k3, k4
-            dist_bounds_map = [(-k_lim, k_lim)] * 4
-        else:
-            # k1, k2, p1, p2, k3, k4, k5, k6
-            dist_bounds_map = [
-                (-k_lim, k_lim), (-k_lim, k_lim),
-                (-p_lim, p_lim), (-p_lim, p_lim),
-                (-k_lim, k_lim),
-                (-k_higher, k_higher), (-k_higher, k_higher), (-k_higher, k_higher)
-            ]
-
-        # Slice to current model size
-        bounds_to_use = dist_bounds_map[:nb_dist_coeffs]
-
-        dist_lb = [b[0] for b in bounds_to_use]
-        dist_ub = [b[1] for b in bounds_to_use]
-
-        # Tile for all cameras
-        dist_lb = np.tile(dist_lb, nb_sets)
-        dist_ub = np.tile(dist_ub, nb_sets)
-
-        lb[info['offset']:info['offset'] + info['size']] = dist_lb
-        ub[info['offset']:info['offset'] + info['size']] = dist_ub
-
-    return lb, ub
-
-
-def _distortion_near_bounds(spec, x, lb, ub, near_bound_fraction=0.8):
-    """
-    Pure NumPy. Lists the distortion coefficients that ended up close to their bounds.
-    """
-
-    if 'D' not in spec['blocks']:
-        return []
-
-    cfg = spec['config']
-    info = spec['blocks']['D']
-    nb_sets = 1 if cfg['shared_intrinsics'] else cfg['nb_cams']
-    nb_coeffs = info['size'] // nb_sets
-    coeff_names = dist_coeffs_names(cfg['distortion_model'])
-
-    messages = []
-    for s in range(nb_sets):
-        label = 'shared' if (nb_sets == 1 and cfg['nb_cams'] > 1) else f'cam {s}'
-
-        for j in range(nb_coeffs):
-            idx = info['offset'] + s * nb_coeffs + j
-            lo, hi = lb[idx], ub[idx]
-            frac = abs(x[idx] - 0.5 * (hi + lo)) / (0.5 * (hi - lo))  # 0 at centre, 1 at a bound
-
-            if frac >= near_bound_fraction:
-                messages.append(f"{label}: {coeff_names[j]}={x[idx]:+.4f} "
-                                f"at {100 * frac:.0f}% of its bounds [{lo:g}, {hi:g}]")
-    return messages
-
-
-def _pack_params_numpy(spec, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs):
-    """
-    Packs initial parameters into the optimization vector x0 using NumPy.
-    This runs once at setup.
-    """
-    cfg = spec['config']
-    parts = []
-    is_shared = cfg['shared_intrinsics'] and cfg['nb_cams'] > 1
-
-    if 'K' in spec['blocks']:
-        # Extract f, cx, cy
-        if cfg['fix_aspect_ratio']:
-            f = (K[:, 0, 0] + K[:, 1, 1]) * 0.5
-            block = np.column_stack([f, K[:, 0, 2], K[:, 1, 2]])
-        else:
-            block = np.column_stack([K[:, 0, 0], K[:, 1, 1], K[:, 0, 2], K[:, 1, 2]])
-
-        parts.append(np.mean(block, axis=0) if is_shared else block.ravel())
-
-    if 'D' in spec['blocks']:
-        nb_dist_coeffs = cfg['n_d_size']
-        block = D[:, :nb_dist_coeffs]
-        parts.append(np.mean(block, axis=0) if is_shared else block.ravel())
-
-    if 'extrinsics' in spec['blocks']:
-        optim_cams = list(cfg['optim_cam_indices'])
-        parts.append(camera_rvecs[optim_cams].ravel())
-        parts.append(camera_tvecs[optim_cams].ravel())
-
-    if 'object_poses' in spec['blocks']:
-        parts.append(object_rvecs.ravel())
-        parts.append(object_tvecs.ravel())
-
-    if 'object_points' in spec['blocks']:
-        parts.append(object_points.ravel())
-
-    return np.concatenate(parts) if parts else np.array([])
-
-
-def _unpack_params_jax(spec, x, fixed_params):
-    """Unpacks parameters inside the cost function using JAX."""
-
-    cfg = spec['config']
-    C, P = cfg['nb_cams'], cfg['nb_frames']
-    is_shared = cfg['shared_intrinsics'] and C > 1
-
-    # Start with fixed defaults
-    K = fixed_params['K']  # (C, 3, 3)
-    D = fixed_params['D']  # (C, nb_dist_coeffs)
-
-    # Intrinsics
-    if 'K' in spec['blocks']:
-        info = spec['blocks']['K']
-        vals = x[info['offset']:info['offset'] + info['size']]
-
-        size_set = 3 if cfg['fix_aspect_ratio'] else 4
-        block = vals.reshape(-1, size_set)  # (sets, params)
-
-        if is_shared:
-            block = jnp.tile(block, (C, 1))
-
-        if cfg['fix_aspect_ratio']:
-            K = K.at[:, 0, 0].set(block[:, 0])
-            K = K.at[:, 1, 1].set(block[:, 0])
-            K = K.at[:, 0, 2].set(block[:, 1])
-            K = K.at[:, 1, 2].set(block[:, 2])
-        else:
-            K = K.at[:, 0, 0].set(block[:, 0])
-            K = K.at[:, 1, 1].set(block[:, 1])
-            K = K.at[:, 0, 2].set(block[:, 2])
-            K = K.at[:, 1, 2].set(block[:, 3])
-
-    if 'D' in spec['blocks']:
-        info = spec['blocks']['D']
-        vals = x[info['offset']:info['offset'] + info['size']]
-        nb_dist_coeffs = cfg['n_d_size']
-        block = vals.reshape(-1, nb_dist_coeffs)
-        if is_shared:
-            block = jnp.tile(block, (C, 1))
-        D = D.at[:, :nb_dist_coeffs].set(block)
-
-    # Extrinsics
-    camera_rvecs = fixed_params['camera_rvecs']
-    camera_tvecs = fixed_params['camera_tvecs']
-
-    if 'extrinsics' in spec['blocks']:
-        info = spec['blocks']['extrinsics']
-        vals = x[info['offset']:info['offset'] + info['size']]
-        nb_opt = len(cfg['optim_cam_indices'])
-        r_opt = vals[:3 * nb_opt].reshape(nb_opt, 3)
-        t_opt = vals[3 * nb_opt:].reshape(nb_opt, 3)
-
-        optim_indices = jnp.array(cfg['optim_cam_indices'], dtype=jnp.int32)
-        camera_rvecs = camera_rvecs.at[optim_indices].set(r_opt)
-        camera_tvecs = camera_tvecs.at[optim_indices].set(t_opt)
-
-    # Object poses
-    object_rvecs = fixed_params.get('object_rvecs')
-    object_tvecs = fixed_params.get('object_tvecs')
-
-    if 'object_poses' in spec['blocks']:
-        info = spec['blocks']['object_poses']
-        vals = x[info['offset']:info['offset'] + info['size']]
-        object_rvecs = vals[:3 * P].reshape(P, 3)
-        object_tvecs = vals[3 * P:].reshape(P, 3)
-
-    # Points
-    object_points = fixed_params.get('object_points')
-    if 'object_points' in spec['blocks']:
-        info = spec['blocks']['object_points']
-        vals = x[info['offset']:info['offset'] + info['size']]
-        object_points = vals.reshape(-1, 3)
-
-    return K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs
-
-
-def _extract_current_intrinsics_vector(K, D, spec):
-    """
-    Extracts the current intrinsics as a flat vector matching the prior mean format.
-    Used for computing intrinsics prior residuals.
-    """
-    cfg = spec['config']
-    is_shared = cfg['shared_intrinsics'] and cfg['nb_cams'] > 1
-    K_use = K[:1] if is_shared else K
-    D_use = D[:1] if is_shared else D
-    parts = []
-
-    if 'K' in spec['blocks']:
-        if cfg['fix_aspect_ratio']:
-            f = K_use[:, 0, 0]
-            parts.append(jnp.column_stack([f, K_use[:, 0, 2], K_use[:, 1, 2]]))
-        else:
-            parts.append(jnp.column_stack([
-                K_use[:, 0, 0], K_use[:, 1, 1],
-                K_use[:, 0, 2], K_use[:, 1, 2]
-            ]))
-
-    if 'D' in spec['blocks']:
-        nb_dist_coeffs = cfg['n_d_size']
-        parts.append(D_use[:, :nb_dist_coeffs])
-
-    return jnp.concatenate(parts, axis=-1)  # (nb_sets, dim)
-
-
-def _local_block_layout(spec: Dict) -> Optional[Tuple[int, int, np.ndarray]]:
-    """
-    Per-frame / per-point parameters that can be eliminated with Schur complement.
-
-    A single such block (object poses or object points) placed after all the camera parameters.
-    Returns (offset, block size, order), where order groups each frame's (or point's) parameters together.
-    """
-    blocks = spec['blocks']
-    local = [name for name in ('object_poses', 'object_points') if name in blocks]
-    if len(local) != 1:
-        return None
-    info = blocks[local[0]]
-    if info['offset'] + info['size'] != spec['total_size']:
-        return None
-
-    if local[0] == 'object_poses':
-        # all rvecs, all tvecs -> [rvec_p, tvec_p] per frame
-        P = info['size'] // 6
-        first = np.concatenate([3 * np.arange(P)[:, None], 3 * P + 3 * np.arange(P)[:, None]], axis=1)   # (P, 2)
-        order = (first[:, :, None] + np.arange(3)[None, None, :]).ravel()
-        return info['offset'], 6, order
-
-    return info['offset'], 3, np.arange(info['size'])     # [x, y, z] per point

@@ -183,7 +183,7 @@ def apply_distortion(
     Args:
         points_norm: Undistorted normalised coordinates (..., 2)
         D: Distortion coefficients (..., N)
-        distortion_model: 'none', 'simple', 'standard', 'rational', 'thinprism', 'fisheye'
+        distortion_model: 'none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye'
 
     Returns:
         Distorted normalised coordinates (..., 2)
@@ -225,29 +225,12 @@ def apply_distortion(
 
         return points_norm * factor
 
-    # Tilted model: rotate coordinates before radial distortion
     coords = points_norm
-
-    if distortion_model == 'tilted':
-        tauX, tauY = D[..., 12:13], D[..., 13:14]
-        cx, sx = xp.cos(tauX), xp.sin(tauX)
-        cy, sy = xp.cos(tauY), xp.sin(tauY)
-
-        x, y = coords[..., 0:1], coords[..., 1:2]
-        y1 = y * cx - sx
-        z1 = y * sx + cx
-        x2 = x * cy + z1 * sy
-        y2 = y1
-        z2 = -x * sy + z1 * cy
-
-        safe_z2 = xp.where(xp.abs(z2) < _tiny, 1.0, z2)
-        coords = xp.concatenate([x2 / safe_z2, y2 / safe_z2], axis=-1)
 
     # Standard coefficients
     k1, k2 = D[..., 0:1], D[..., 1:2]
     p1, p2 = D[..., 2:3], D[..., 3:4]
 
-    # Radii (using potentially tilted coordinates for tangential)
     r2 = xp.sum(xp.square(points_norm), axis=-1, keepdims=True)
     r4 = r2 * r2
     r6 = r4 * r2
@@ -275,8 +258,8 @@ def apply_distortion(
     dy = 2.0 * p2 * xy + p1 * (r2 + 2.0 * y2)
     tangential = xp.concatenate([dx, dy], axis=-1)
 
-    # Thin prism
-    if distortion_model == 'thinprism':
+    # Thin prism (also part of tilted model)
+    if distortion_model in ('thinprism', 'tilted'):
         s1, s2 = D[..., 8:9], D[..., 9:10]
         s3, s4 = D[..., 10:11], D[..., 11:12]
         prism_x = s1 * r2 + s2 * r4
@@ -284,7 +267,35 @@ def apply_distortion(
 
         tangential = tangential + xp.concatenate([prism_x, prism_y], axis=-1)
 
-    return coords * radial + tangential
+    distorted = coords * radial + tangential
+
+    # Tilted sensor (Scheimpflug): project the distorted point through the tilt (same as OpenCV)
+    if distortion_model == 'tilted':
+        distorted = _tilt(distorted, D[..., 12:13], D[..., 13:14])
+
+    return distorted
+
+
+def _tilt(points, tau_x, tau_y, xp=xp):
+    """
+    Equivalent to OpenCV's tilt projection (computeTiltProjectionMatrix):
+        R = Ry(tau_y) @ Rx(tau_x)
+        then [[R22, 0, -R02], [0, R22, -R12], [0, 0, 1]] @ R applied to (x, y, 1) and dehomogenised.
+    """
+    cx, sx = xp.cos(tau_x), xp.sin(tau_x)
+    cy, sy = xp.cos(tau_y), xp.sin(tau_y)
+    x, y = points[..., 0:1], points[..., 1:2]
+
+    v0 = cy * x + sy * sx * y - sy * cx
+    v1 = cx * y + sx
+    v2 = sy * x - cy * sx * y + cy * cx
+
+    r22, r02, r12 = cy * cx, -sy * cx, sx
+    w0 = r22 * v0 - r02 * v2
+    w1 = r22 * v1 - r12 * v2
+
+    safe_v2 = xp.where(xp.abs(v2) < _tiny, 1.0, v2)
+    return xp.concatenate([w0 / safe_v2, w1 / safe_v2], axis=-1)
 
 
 def _distortion_jacobian(

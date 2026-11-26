@@ -454,6 +454,8 @@ class PointsCalibrationTool:
                 k_radial_bound=bounds.k_radial,
                 k_higher_bound=bounds.k_higher,
                 p_tangential_bound=bounds.p_tangential,
+                s_prism_bound=bounds.s_prism,
+                tilt_bound=bounds.tilt,
                 tolerance=tolerance, max_nfev=max_nfev,
                 title=title, silent=silent
             )

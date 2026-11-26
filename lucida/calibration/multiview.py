@@ -400,8 +400,8 @@ class MultiviewCalibrationTool:
         T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_known, T_o2c_known)
 
         # TODO: evaluate better these two options
-        T_o2w = self._consensus_poses_strict(T_o2w_votes)
-        # T_o2w = self._consensus_poses_strict(T_o2w_votes, pnp_errors=pnp_errors)
+        T_o2w = self._consensus_poses(T_o2w_votes)
+        # T_o2w = self._consensus_poses(T_o2w_votes, pnp_errors=pnp_errors)
 
         if T_o2w is None:
             self._keep_if_linking(sample)
@@ -828,6 +828,8 @@ class MultiviewCalibrationTool:
             k_radial_bound=bounds.k_radial,
             k_higher_bound=bounds.k_higher,
             p_tangential_bound=bounds.p_tangential,
+            s_prism_bound=bounds.s_prism,
+            tilt_bound=bounds.tilt,
             edge_weight=scenario.edge_weight,
             edge_falloff=scenario.edge_falloff,
             f_scale=scenario.outlier_scale,
@@ -1083,7 +1085,7 @@ class MultiviewCalibrationTool:
 
         return xp.where(mask, T_o2w_alt, T_o2w_votes)
 
-    def _consensus_poses_strict(self,
+    def _consensus_poses(self,
             T_o2w_votes: xp.ndarray,
             pnp_errors: Optional[xp.ndarray] = None
         ) -> Optional[xp.ndarray]:

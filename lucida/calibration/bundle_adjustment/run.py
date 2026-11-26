@@ -18,11 +18,8 @@ from lucida.geometry.projective import uninvertible_image_fraction, undistort_to
 from .backend import jax, jnp, jit, ArrayLike
 from .kernel import cost_function, jax_residual_weights
 from .priors import prepare_prior_info
-from .layout import (
-    _get_parameter_spec, scene_scale, _get_parameter_scales, _get_bounds, _distortion_near_bounds,
-    _pack_params_numpy, _unpack_params_jax, _local_block_layout
-)
-from .solver import jacobian_sparsity, color_jacobian_columns, sparse_least_squares
+from .layout import ParameterLayout, scene_scale
+from .solver import color_jacobian_columns, sparse_least_squares
 from .posterior import covariance_from_jacobian
 
 if TYPE_CHECKING:
@@ -63,6 +60,8 @@ def run_bundle_adjustment(
         k_radial_bound: float = 0.1,
         k_higher_bound: float = 0.05,
         p_tangential_bound: float = 0.05,
+        s_prism_bound: float = 0.05,
+        tilt_bound: float = 0.1,
         tolerance: float = 1e-6,
         max_nfev: int = 500,
         f_scale: float = 2.5,
@@ -100,6 +99,8 @@ def run_bundle_adjustment(
         k_radial_bound: Bound for k1, k2, k3
         k_higher_bound: Bound for k4, k5, k6
         p_tangential_bound: Bound for p1, p2
+        s_prism_bound: Bound for s1, s2, s3, s4 (thin prism)
+        tilt_bound: Bound for tauX, tauY (tilted sensor), radians
         tolerance: Convergence tolerance
         max_nfev: Maximum function evaluations
         f_scale: Value of soft margin between inlier and outlier residuals. Default is 2.5.
@@ -160,8 +161,7 @@ def run_bundle_adjustment(
         'object_tvecs': np.array(object_tvecs).copy()
     }
 
-    # Create specs dict
-    spec = _get_parameter_spec(
+    layout = ParameterLayout(
         nb_cams=C,
         nb_frames=P,
         nb_points=N,
@@ -173,12 +173,11 @@ def run_bundle_adjustment(
         fix_object_points=fix_object_points,
         fix_object_poses=fix_object_poses,
         fix_aspect_ratio=fix_aspect_ratio,
-        shared_intrinsics=shared_intrinsics
+        shared_intrinsics=shared_intrinsics,
+        silent=silent
     )
-    spec['config']['silent'] = silent # just to pass down the flag to the cost function
 
-    x0 = _pack_params_numpy(
-        spec=spec,
+    x0 = layout.pack(
         K=K,
         D=D,
         camera_rvecs=camera_rvecs,
@@ -191,30 +190,29 @@ def run_bundle_adjustment(
     depth = scene_scale(cameras_poses, object_points, object_poses, visibility_mask) or 1.0
 
     # Determine parameters scales
-    scales = _get_parameter_scales(
-        spec=spec,
+    scales = layout.scales(
         initial_params=initial_params,
         images_sizes_wh=images_sizes_wh,
         depth=depth
     )
 
-    lb, ub = _get_bounds(
-        spec=spec,
+    lb, ub = layout.bounds(
         images_sizes_wh=images_sizes_wh,
         k_lim=k_radial_bound,
         k_higher=k_higher_bound,
-        p_lim=p_tangential_bound
+        p_lim=p_tangential_bound,
+        s_lim=s_prism_bound,
+        tilt_lim=tilt_bound
     )
 
     # Initial values outside the bounds are clipped (bounds too tight?)
     out_of_bounds = np.nonzero((x0 < lb) | (x0 > ub))[0]
     if len(out_of_bounds):
         names = {j: f'param {j}' for j in out_of_bounds}
-        if 'D' in spec['blocks']:
-            info = spec['blocks']['D']
-            coeff_names = dist_coeffs_names(distortion_model)
-            names.update({j: coeff_names[(j - info['offset']) % len(coeff_names)] for j in out_of_bounds
-                          if 0 <= j - info['offset'] < info['size']})
+        if 'D' in layout:
+            d = layout.blocks['D']
+            names.update({j: layout.dist_names[(j - d.start) % layout.nb_dist] for j in out_of_bounds
+                          if d.start <= j < d.stop})
 
         clipped = ', '.join(f"{names[j]}={x0[j]:+.4f} -> [{lb[j]:g}, {ub[j]:g}]" for j in out_of_bounds)
         warnings.warn(f"[BA] Initial values outside the bounds were clipped: {clipped}. "
@@ -250,21 +248,21 @@ def run_bundle_adjustment(
 
     # Prepare prior information from covariances
     prior_info = prepare_prior_info(
-        spec=spec,
+        layout=layout,
         initial_params=initial_params,
         covariance_intrinsics=covariance_intrinsics,
         covariance_extrinsics=covariance_extrinsics,
     )
 
     # JIT compilation
-    # The static dictionary 'spec' and fixed data are baked in
+    # The layout and fixed data are baked in
     cost_fn = partial(cost_function,
                       fixed_params=fixed_params,
                       image_points=img_pts_jax,
                       points_weights=points_weights_jax,
                       prior_info=prior_info)
 
-    cost_fn_jitted = jit(partial(cost_fn, spec=spec))
+    cost_fn_jitted = jit(partial(cost_fn, layout=layout))
 
     # Scipy wrappers (they bridge the NumPy -> JAX -> NumPy merry-go-round)
     def fun_wrapped(x):
@@ -275,22 +273,21 @@ def run_bundle_adjustment(
         raise ValueError(f"jacobian_mode must be 'auto', 'dense' or 'sparse', got '{jacobian_mode}'")
 
     nb_residuals = 3 * C * P * N  # (priors are negligible?)
-    nb_params = spec['total_size']
+    nb_params = layout.size
     use_sparse = jacobian_mode == 'sparse' or (jacobian_mode == 'auto' and (
             nb_residuals * nb_params ** 2 > DENSE_SOLVE_COST_LIMIT or nb_residuals * nb_params > SPARSE_JACOBIAN_THRESHOLD))
 
     if use_sparse:
         # One forward pass (JVP) per colour, re scattered after
-        S = jacobian_sparsity(spec, prior_info)
+        S = layout.sparsity(prior_info)
         colors = color_jacobian_columns(S)
         nb_colors = int(colors.max()) + 1 if len(colors) else 0
 
-        seeds_np = np.zeros((nb_colors, spec['total_size']), dtype=np.float32)
-        seeds_np[colors, np.arange(spec['total_size'])] = 1.0
+        seeds_np = np.zeros((nb_colors, layout.size), dtype=np.float32)
+        seeds_np[colors, np.arange(layout.size)] = 1.0
         seeds = jnp.array(seeds_np)
 
-        spec_jac = {**spec, 'config': {**spec['config'], 'silent': True}}
-        cost_fn_jac = partial(cost_fn, spec=spec_jac)
+        cost_fn_jac = partial(cost_fn, layout=layout.quiet())
 
         @jit
         def compressed_jac(x):
@@ -306,7 +303,7 @@ def run_bundle_adjustment(
             return csr_matrix((data, S_indices, S_indptr), shape=S.shape)
 
     else:
-        jac_fn_jitted = jit(jax.jacfwd(partial(cost_fn, spec=spec)))
+        jac_fn_jitted = jit(jax.jacfwd(partial(cost_fn, layout=layout)))
 
         def jac_wrapped(x):
             return np.array(jac_fn_jitted(x))
@@ -348,7 +345,7 @@ def run_bundle_adjustment(
                 f_scale=f_scale,
                 tolerance=tolerance,
                 max_nfev=max_nfev,
-                local_blocks=_local_block_layout(spec)
+                local_blocks=layout.local_blocks()
             )
         else:
             # Solved for (x - x0) / x_scale (so xtol does not depend on units or world origin)
@@ -369,8 +366,7 @@ def run_bundle_adjustment(
             res.x = x0 + res.x * scales
 
     # Unpack (NumPy)
-    K_opt, D_opt, cam_rvecs_opt, cam_tvecs_opt, obj_points_opt, obj_rvecs_opt, obj_tvecs_opt = _unpack_params_jax(
-        spec,
+    K_opt, D_opt, cam_rvecs_opt, cam_tvecs_opt, obj_points_opt, obj_rvecs_opt, obj_tvecs_opt = layout.unpack(
         jnp.array(res.x),  # unpacking assumes x is a JAX array so we cast res.x just one time, it's fine
         fixed_params
     )
@@ -424,7 +420,7 @@ def run_bundle_adjustment(
 
     # Estimate posterior covariance
     try:
-        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, jac_wrapped, spec)
+        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, jac_wrapped, layout)
 
         if cov_intr_final is not None:
             results['covariance_intrinsics'] = cov_intr_final
@@ -436,7 +432,7 @@ def run_bundle_adjustment(
         warnings.warn(f"Failed to estimate covariance: {e}")
 
     # Coefficients close to their bounds: poorly observable or bounds too tight
-    diagnostics = _distortion_near_bounds(spec, np.asarray(res.x), lb, ub)
+    diagnostics = layout.near_bounds(np.asarray(res.x), lb, ub)
     results['distortion_diagnostics'] = diagnostics
 
     if diagnostics:

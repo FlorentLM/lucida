@@ -3,9 +3,10 @@ Pure JAX geometry kernel and cost function.
 """
 from typing import Optional
 
+from lucida.geometry.projective import _tilt
 from .backend import jax, jnp, jit
 from .priors import PriorInfo
-from .layout import _unpack_params_jax, _extract_current_intrinsics_vector
+from .layout import ParameterLayout
 
 
 _eps = 1e-5
@@ -54,6 +55,10 @@ def _jax_compose_transform(rvec, tvec):
 
 def _jax_distort(points_norm, D, model_idx):
     """Pure JAX application of distortion to normalised coordinates."""
+
+    if model_idx not in (4, 5, 8, 12, 14, 99):
+        raise ValueError(f"Distortion model with {model_idx} coefficients is not supported by the bundle adjustment.")
+
     x, y = points_norm[..., 0], points_norm[..., 1]
     r2 = x * x + y * y
     r = jnp.sqrt(r2 + _tiny)
@@ -75,7 +80,7 @@ def _jax_distort(points_norm, D, model_idx):
         out_x = x * radial
         out_y = y * radial
 
-    elif model_idx == 8:  # Rational
+    elif model_idx in (8, 12, 14):  # Rational, thin prism, tilted (rational radial part)
         k3, k4, k5, k6 = D[..., 4], D[..., 5], D[..., 6], D[..., 7]
         num = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
         den = 1.0 + k4 * r2 + k5 * r2 * r2 + k6 * r2 * r2 * r2
@@ -91,8 +96,8 @@ def _jax_distort(points_norm, D, model_idx):
         factor = jnp.where(r < _tiny, 1.0, scale / r)
         return points_norm * factor[..., None]
 
-    # Tangential (for standard/rational)
-    if model_idx in [4, 5, 8]:
+    # Tangential
+    if model_idx in [4, 5, 8, 12, 14]:
         xy = x * y
         x2 = x * x
         y2 = y * y
@@ -101,7 +106,19 @@ def _jax_distort(points_norm, D, model_idx):
         out_x = out_x + dx
         out_y = out_y + dy
 
-    return jnp.stack([out_x, out_y], axis=-1)
+    # Thin prism (thin prism and tilted)
+    if model_idx in (12, 14):
+        s1, s2, s3, s4 = D[..., 8], D[..., 9], D[..., 10], D[..., 11]
+        out_x = out_x + s1 * r2 + s2 * r2 * r2
+        out_y = out_y + s3 * r2 + s4 * r2 * r2
+
+    distorted = jnp.stack([out_x, out_y], axis=-1)
+
+    # Tilted sensor: projection of distorted point through the tilt
+    if model_idx == 14:
+        distorted = _tilt(distorted, D[..., 12:13], D[..., 13:14], xp=jnp)
+
+    return distorted
 
 
 def _jax_project(points3d, T_w2c, K, D, dist_model_idx):
@@ -191,19 +208,23 @@ def _jax_residual_weights(points2d, visibility_mask, K, edge_weight=0.5, edge_fa
 jax_residual_weights = jit(_jax_residual_weights)
 
 
-def cost_function(params, fixed_params, image_points, points_weights, spec, prior_info: Optional[PriorInfo]):
-    """Pure JAX. Computes weighted residuals using the JAX geometry kernels and covariance-based priors."""
+def cost_function(
+        params,
+        fixed_params,
+        image_points,
+        points_weights,
+        layout: ParameterLayout,
+        prior_info: Optional[PriorInfo]
+    ):
+    """
+    Pure JAX. Computes weighted residuals using the JAX geometry kernels and covariance-based priors.
+    """
 
-    K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs = _unpack_params_jax(
-        spec=spec,
-        x=params,
-        fixed_params=fixed_params
-    )
+    K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs = layout.unpack(params, fixed_params)
 
     all_residuals = []
 
-    cfg = spec['config']
-    dist_model = cfg['dist_model_idx']
+    dist_model = layout.dist_model_idx
 
     T_c2w = _jax_compose_transform(camera_rvecs, camera_tvecs)
 
@@ -218,7 +239,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
     T_w2c = jnp.concatenate([T_w2c, bottom], axis=-2)
 
     # Project
-    if not cfg['fix_object_poses']:
+    if not layout.fix_object_poses:
         # Rigid object workflow: Points(N, 3) transformed by Poses(P, 4, 4) to world
         T_o2w = _jax_compose_transform(object_rvecs, object_tvecs)
 
@@ -240,7 +261,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
     else:
         # Scaffolding / Non-rigid object workflow: object_points is (P*N, 3) or just (N, 3) shared
         # This path assumes object_points matches structure directly (world coordinates)
-        pts_reshaped = object_points.reshape(cfg['nb_frames'], cfg['nb_points'], 3)
+        pts_reshaped = object_points.reshape(layout.nb_frames, layout.nb_points, 3)
 
         reproj, z_depths = _jax_project(
             pts_reshaped[None, ...],
@@ -272,7 +293,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
     # (points_weights already contains the visibility mask from inputs)
     all_residuals.append(depth_penalty.ravel())
 
-    if not cfg.get('silent', False):
+    if not layout.silent:
         # ──────────────────────────────────────────────────────────────────────────────
         # DEBUG: Print RMS Errors
         # ──────────────────────────────────────────────────────────────────────────────
@@ -300,7 +321,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
 
         # Extrinsics priors using SRIM
         if prior_info.extrinsics_srim is not None:
-            optim_indices = jnp.array(cfg['optim_cam_indices'], dtype=jnp.int32)
+            optim_indices = jnp.array(layout.optim_cams, dtype=jnp.int32)
 
             # Current extrinsics for optimizable cameras: (nb_optim_cams, 6)
             current_extr = jnp.concatenate([camera_rvecs[optim_indices], camera_tvecs[optim_indices]], axis=-1)
@@ -316,7 +337,7 @@ def cost_function(params, fixed_params, image_points, points_weights, spec, prio
         # Intrinsics priors using SRIM
         if prior_info.intrinsics_srim is not None:
             # Extract current intrinsics as vector matching the mean format
-            current_intr = _extract_current_intrinsics_vector(K, D, spec)
+            current_intr = layout.intrinsics_vector(K[:layout.nb_sets], D[:layout.nb_sets], xp=jnp)
 
             # Deviation from prior mean
             delta = current_intr - prior_info.intrinsics_mean

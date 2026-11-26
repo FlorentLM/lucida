@@ -93,6 +93,8 @@ class DistortionBounds:
     k_radial: float = 0.1       # k1, k2, k3
     k_higher: float = 0.05      # k4, k5, k6
     p_tangential: float = 0.05  # p1, p2
+    s_prism: float = 0.05       # s1, s2, s3, s4 (thin prism)
+    tilt: float = 0.1           # tauX, tauY (tilted sensor), radians
 
 
 @dataclass
