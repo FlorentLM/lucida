@@ -1,12 +1,12 @@
 """
 Layout of the optimisation vector: blocks, packing and unpacking, scales, bounds, Jacobian sparsity.
 """
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.sparse import csr_matrix, vstack as sparse_vstack
 
-from lucida.core.commons import dist_coeffs_names
+from lucida.core.commons import dist_coeffs_names, EXTRINSICS_NAMES
 from lucida.geometry import transform_points
 from .backend import jnp
 
@@ -113,6 +113,40 @@ class ParameterLayout:
         nb_opt = len(self.optim_cams)
         return list(range(b.start + 3 * i, b.start + 3 * i + 3)) + \
             list(range(b.start + 3 * nb_opt + 3 * i, b.start + 3 * nb_opt + 3 * i + 3))
+
+    def labels(self, camera_names: Optional[Sequence[str]] = None) -> List[Tuple[str, str, str]]:
+        """
+        (section, entity, name) of each parameter, in x order,
+        e.g. ('Cameras', 'Cam 1', 'k2'), ('Object poses', 'F3', 'tx'), ('Object points', 'P5', 'z').
+        """
+
+        cams = list(camera_names) if camera_names is not None else [f'Cam {c}' for c in range(self.nb_cams)]
+        k_names = ['f', 'cx', 'cy'] if self.fix_aspect_ratio else ['fx', 'fy', 'cx', 'cy']
+        intr_names = (k_names if 'K' in self else []) + (self.dist_names if 'D' in self else [])
+        out = [None] * self.size
+
+        for s, entity in enumerate(['Shared'] if self.is_shared else cams):
+            for i, name in zip(self.intrinsics_indices(s), intr_names):
+                out[i] = ('Cameras', entity, name)
+
+        if 'extrinsics' in self:
+            for k, c in enumerate(self.optim_cams):
+                for i, name in zip(self.extrinsics_indices(k), EXTRINSICS_NAMES):
+                    out[i] = ('Cameras', cams[c], name)
+
+        if 'object_poses' in self:
+            b = self.blocks['object_poses']
+            for k in range(b.stop - b.start):
+                half, rest = divmod(k, 3 * self.nb_frames)      # all rvecs, then all tvecs
+                p, a = divmod(rest, 3)
+                out[b.start + k] = ('Object poses', f'F{p}', EXTRINSICS_NAMES[3 * half + a])
+
+        if 'object_points' in self:
+            b = self.blocks['object_points']
+            for k in range(b.stop - b.start):
+                out[b.start + k] = ('Object points', f'P{k // 3}', 'xyz'[k % 3])
+
+        return out
 
     # Packing / unpacking
 
@@ -336,20 +370,15 @@ class ParameterLayout:
         if 'D' not in self:
             return []
 
+        labels = self.labels()
         messages = []
-        for s in range(self.nb_sets):
-            label = 'shared' if (self.nb_sets == 1 and self.nb_cams > 1) else f'cam {s}'
+        for i in range(self.blocks['D'].start, self.blocks['D'].stop):
+            lo, hi = lb[i], ub[i]
+            frac = abs(x[i] - 0.5 * (hi + lo)) / (0.5 * (hi - lo))  # 0 at centre, 1 at a bound
 
-            for j in range(self.nb_dist):
-                idx = self.blocks['D'].start + s * self.nb_dist + j
-                lo, hi = lb[idx], ub[idx]
-                frac = abs(x[idx] - 0.5 * (hi + lo)) / (0.5 * (hi - lo))  # 0 at centre, 1 at a bound
-
-                if frac >= near_bound_fraction:
-                    messages.append(
-                        f"{label}: {self.dist_names[j]}={x[idx]:+.4f} "
-                        f"at {100 * frac:.0f}% of its bounds [{lo:g}, {hi:g}]"
-                    )
+            if frac >= near_bound_fraction:
+                _, entity, name = labels[i]
+                messages.append(f"{entity} {name}={x[i]:+.4f} at {100 * frac:.0f}% of its bounds [{lo:g}, {hi:g}]")
 
         return messages
 
@@ -457,6 +486,26 @@ class ParameterLayout:
                 S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
 
         return S.tocsr()
+
+    def residual_labels(self, nb_rows: int, camera_names: Optional[Sequence[str]] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        (sections, groups) of the nb_rows residuals, in the order of the cost function and sparsity():
+        reprojection (u, v) per camera and frame, depth barrier per camera, then priors.
+        """
+
+        C, P, N = self.nb_cams, self.nb_frames, self.nb_points
+        nb_obs = C * P * N
+        nb_priors = nb_rows - 3 * nb_obs
+        if nb_priors < 0:
+            raise ValueError(f"{nb_rows} residuals, expected at least {3 * nb_obs}")
+
+        cams = np.array(list(camera_names) if camera_names is not None else [f'Cam {c}' for c in range(C)])
+        c, p, _ = np.unravel_index(np.arange(nb_obs), (C, P, N))
+
+        sections = np.concatenate([np.repeat(cams[c], 2), np.full(nb_obs, 'Depth'), np.full(nb_priors, 'Priors')])
+        groups = np.concatenate([np.repeat(np.char.add('F', p.astype(str)), 2), cams[c], np.full(nb_priors, '')])
+
+        return sections, groups
 
     def split_covariance(self, camera_cov: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """

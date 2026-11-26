@@ -15,6 +15,8 @@ CoordinateSystem = Literal['lucida', 'opencv', 'colmap', 'opengl', 'blender', 'g
 'unity', 'lightwave', 'cinema4d', 'directx', 'unreal']
 
 
+EXTRINSICS_NAMES = ['rx', 'ry', 'rz', 'tx', 'ty', 'tz']
+
 
 def dist_coeffs_names(model: 'DistortionModel'):
     match model:

@@ -46,7 +46,7 @@ def _camera_block_inverse(JtJ, nc: int, b: int, order: np.ndarray, reg: float) -
 
 def covariance_from_jacobian(
         result,
-        jac_fn,
+        J,
         layout: 'ParameterLayout',
         residual_variance: Optional[float] = None
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
@@ -59,7 +59,7 @@ def covariance_from_jacobian(
 
     Args:
         result: scipy.optimize.OptimizeResult from least_squares
-        jac_fn: Function to compute the Jacobian at a point
+        J: Jacobian at the solution (dense or sparse)
         layout: Layout of the optimisation vector
         residual_variance: If None, estimated from residuals. Otherwise use this value.
 
@@ -70,9 +70,6 @@ def covariance_from_jacobian(
                                origin camera), or None
     """
     n_params = len(result.x)
-
-    # Compute Jacobian at solution
-    J = jac_fn(result.x)
 
     # Estimate residual variance if not provided
     if residual_variance is None:

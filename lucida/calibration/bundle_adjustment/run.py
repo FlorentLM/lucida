@@ -130,6 +130,8 @@ def run_bundle_adjustment(
         - object_points_opt: Optimized 3D points, or None
         - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...]
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
+        - jacobian: Jacobian at the solution (sparse CSR, residuals x parameters of the layout)
+        - layout: ParameterLayout of the optimisation vector
         - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
         - uninvertible_image_fraction: Fraction of image (border) beyond the distortion model's fold.
         - uninvertible_points_fraction: Fraction of observed points beyond the distortion model's fold.
@@ -213,13 +215,9 @@ def run_bundle_adjustment(
     # Initial values outside the bounds are clipped (bounds too tight?)
     out_of_bounds = np.nonzero((x0 < lb) | (x0 > ub))[0]
     if len(out_of_bounds):
-        names = {j: f'param {j}' for j in out_of_bounds}
-        if 'D' in layout:
-            d = layout.blocks['D']
-            names.update({j: layout.dist_names[(j - d.start) % layout.nb_dist] for j in out_of_bounds
-                          if d.start <= j < d.stop})
-
-        clipped = ', '.join(f"{names[j]}={x0[j]:+.4f} -> [{lb[j]:g}, {ub[j]:g}]" for j in out_of_bounds)
+        labels = layout.labels()
+        clipped = ', '.join(f"{labels[j][1]} {labels[j][2]}={x0[j]:+.4f} -> [{lb[j]:g}, {ub[j]:g}]"
+                            for j in out_of_bounds)
         warnings.warn(f"[BA] Initial values outside the bounds were clipped: {clipped}. "
                       f"Maybe the profile's [distortion_bounds] are too tight?")
 
@@ -415,12 +413,15 @@ def run_bundle_adjustment(
         'rms_per_camera': rms_per_camera,
         'cost': float(res.cost),
         'status': res.status,
-        'message': res.message
+        'message': res.message,
+        'layout': layout
     }
 
-    # Estimate posterior covariance
+    # Jacobian at the solution and posterior covariance
     try:
-        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, jac_wrapped, layout)
+        J = jac_wrapped(res.x)
+        results['jacobian'] = csr_matrix(J)
+        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, J, layout)
 
         if cov_intr_final is not None:
             results['covariance_intrinsics'] = layout.to_stored(cov_intr_final)
