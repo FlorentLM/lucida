@@ -25,6 +25,13 @@ class ChessboardDetector:
         self._downsample_size = downsample_size
 
         self._max_irregularity = 0.1    # board is redetected at full resolution if error > this  # TODO: time it online
+        self._max_bend = 0.35           # px, refined boards further than this from smooth rows and columns are rejected
+
+        # Residuals of a cubic fit along rows and columns (or None if too short to know)
+        self._cubic_proj = []
+        for n in self._n_inner_size:
+            A = np.vander(np.arange(n), 4)
+            self._cubic_proj.append((np.eye(n) - A @ np.linalg.pinv(A)) * np.sqrt(n / (n - 4)) if n >= 6 else None)
 
         self._detection_flags = (
                 cv2.CALIB_CB_ADAPTIVE_THRESH |
@@ -84,6 +91,23 @@ class ChessboardDetector:
             third = np.linalg.norm(np.diff(grid, n=3, axis=axis), axis=2)
             worst = max(worst, float((third / np.maximum(spacing, 1e-9)).max()))
         return worst
+
+    def _bend(self, points: np.ndarray) -> float:
+        """
+        RMS distance (px) of the points to a cubic fitted along each row and column.
+        (Absorbs perspective and lens distortion, but not motion blur or misplaced corners)
+        """
+
+        grid = points.reshape(self._n_inner_size[1], self._n_inner_size[0], 2).astype(np.float64)
+        along_rows, along_cols = self._cubic_proj
+
+        residuals = ([np.einsum('ij,rjk->rik', along_rows, grid)] if along_rows is not None else []) + \
+                    ([np.einsum('ij,jck->ick', along_cols, grid)] if along_cols is not None else [])
+
+        if not residuals:
+            return 0.0
+
+        return float(np.sqrt(np.mean(np.sum(np.stack(residuals) ** 2, axis=-1))))
 
     def _refine_corners(self, frame: np.ndarray, points: np.ndarray) -> np.ndarray:
         """
@@ -164,6 +188,13 @@ class ChessboardDetector:
                 chessboard_points = refined
             except cv2.error as e:
                 logger.error(e)
+
+            bend = self._bend(chessboard_points)
+            if bend > self._max_bend:
+                # Blurred or inconsistent corners: worse than no sample
+                logger.debug(f'[ChessboardDetector] Board rejected: {bend:.2f} px off smooth rows and columns')
+                image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
+                return Detection(image_points=image_points, valid=False)
 
         # For standard chessboard, if found, all points are present
         image_points = chessboard_points.reshape(-1, 2).astype(np.float32)
