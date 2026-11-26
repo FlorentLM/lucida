@@ -4,58 +4,9 @@ Covariance priors (information matrices and their square roots).
 import warnings
 from dataclasses import dataclass
 from typing import Dict, Optional
-
 import numpy as np
-from scipy.linalg import cholesky
 
 from .backend import jnp
-
-
-def covariance_to_infmat(covariance_matrix: np.ndarray, regularization: float = 1e-8) -> np.ndarray:
-    """
-    Converts covariance matrix to information matrix (inverse).
-
-    Args:
-        regularization: Small regularisation added to diagonal for numerical stability.
-    """
-    reg_cov = covariance_matrix.copy()
-
-    if reg_cov.ndim == 2:
-        reg_cov += np.eye(reg_cov.shape[0]) * regularization
-        return np.linalg.inv(reg_cov)
-
-    else:
-        batch_shape = reg_cov.shape[:-2]
-        n = reg_cov.shape[-1]
-        reg_cov = reg_cov + np.eye(n) * regularization
-
-        # flatten batch dims, invert, reshape
-        flat = reg_cov.reshape(-1, n, n)
-        inv_flat = np.linalg.inv(flat)
-        return inv_flat.reshape(batch_shape + (n, n))
-
-
-def infmat_to_SRIM(information_matrix: np.ndarray) -> np.ndarray:
-    """
-    Computes the square root information matrix (SRIM) from the information matrix via Cholesky decomposition.
-
-    The SRIM L satisfies: L @ L.T = Info
-    So: residual = L @ (x - x0) gives ||residual||^2 = (x-x0)^T @ Info @ (x-x0)
-
-    Handles batched inputs: (..., N, N) -> (..., N, N)
-    """
-    if information_matrix.ndim == 2:
-        return cholesky(information_matrix, lower=True)
-    else:
-        batch_shape = information_matrix.shape[:-2]
-        n = information_matrix.shape[-1]
-        flat = information_matrix.reshape(-1, n, n)
-
-        srim_flat = np.zeros_like(flat)
-        for i in range(flat.shape[0]):
-            srim_flat[i] = cholesky(flat[i], lower=True)
-
-        return srim_flat.reshape(batch_shape + (n, n))
 
 
 @dataclass
@@ -77,6 +28,20 @@ class PriorInfo:
     # Extrinsics priors (excluding origin camera if there is one)
     extrinsics_srim: Optional[jnp.ndarray] = None  # (nb_optim_cams, 6, 6), or None
     extrinsics_mean: Optional[jnp.ndarray] = None  # (nb_optim_cams, 6), rvec, tvec concatenated
+
+
+def information_matrix(covariance_matrix: np.ndarray, reg: float = 1e-8) -> np.ndarray:
+    """
+    Get the Information matrix (inverse covariance).
+
+    Args:
+        reg: Regularisation added to the variances for numerical stability
+             Relative to each variance (absolute for zero variances)
+    """
+    cov = np.asarray(covariance_matrix, dtype=np.float64)
+    variances = np.einsum('...ii->...i', cov)
+    reg = reg * np.where(variances > 0, variances, 1.0)
+    return np.linalg.inv(cov + np.eye(cov.shape[-1]) * reg[..., None, :])
 
 
 def prepare_prior_info(
@@ -111,8 +76,9 @@ def prepare_prior_info(
 
     # Extrinsics priors
     if covariance_extrinsics is not None and 'extrinsics' in spec['blocks']:
-        extr_info = covariance_to_infmat(covariance_extrinsics)
-        extr_srim = jnp.array(infmat_to_SRIM(extr_info))
+        # Square root information matrix U = L.T (Info = L @ L.T): ||U @ (x - x0)||^2 = (x - x0)^T @ Info @ (x - x0)
+        extr_info = information_matrix(covariance_extrinsics)
+        extr_srim = jnp.array(np.swapaxes(np.linalg.cholesky(extr_info), -1, -2))
 
         if np.shape(covariance_extrinsics)[0] != len(optim_cams):
             raise ValueError(f"covariance_extrinsics has {np.shape(covariance_extrinsics)[0]} entries, "
@@ -170,8 +136,8 @@ def prepare_prior_info(
                 intr_srim = None
                 intr_mean = None
             else:
-                intr_info = covariance_to_infmat(covariance_intrinsics)
-                intr_srim = jnp.array(infmat_to_SRIM(intr_info))
+                intr_info = information_matrix(covariance_intrinsics)
+                intr_srim = jnp.array(np.swapaxes(np.linalg.cholesky(intr_info), -1, -2))     # as above
                 intr_mean = jnp.array(intr_mean_np)
 
     if extr_srim is None and intr_srim is None:
