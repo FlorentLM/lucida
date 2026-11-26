@@ -32,7 +32,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# JAX is used conditionally in backend.py and bundle_adjustment.py
 jax = [
     "jax",
     "jaxlib"
