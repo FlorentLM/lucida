@@ -231,7 +231,7 @@ class MonocularCalibrationTool:
             K=K_guess,
             D=D_guess,
             distortion_model=self.camera.distortion_model,
-            fix_aspect_ratio=fix_aspect_ratio and K_guess is not None
+            fix_aspect_ratio=fix_aspect_ratio and has_guess     # not from focal search (fx == fy)
         )
 
         if not calib_results.success:
