@@ -301,11 +301,22 @@ class CharucoDetector(ChessboardDetector):
             return Detection(image_points=image_points, valid=False)
 
         if refine_points:
+            # Window = from smallest spacing between grid neighbours: blurry big squares benefit from bigger window
+            rc = np.stack(np.divmod(ids.ravel(), self._n_inner_size[0]), axis=1)
+            neighbours = np.abs(rc[:, None] - rc[None]).sum(axis=-1) == 1
+
+            if neighbours.any():
+                xy = points.reshape(-1, 2)
+                spacing = np.linalg.norm(xy[:, None] - xy[None], axis=-1)[neighbours].min()
+                win = int(np.clip(0.12 * spacing, 3, 25))
+            else:
+                win = self._win_size[0]
+
             try:
                 points = cv2.cornerSubPix(
                     frame,
                     points,
-                    winSize=self._win_size,
+                    winSize=(win, win),
                     zeroZone=self._zero_zone,
                     criteria=self._subpix_criteria
                 )
