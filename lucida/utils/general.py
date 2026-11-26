@@ -111,9 +111,9 @@ def probe_video(video_path: Union[Path, str]) -> Dict[str, any]:
         fps = cap.get(cv2.CAP_PROP_FPS)
 
         fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC))
-        fourcc_str = "".join([chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4)])
+        fourcc_str = "".join([chr((fourcc_int >> 8 * i) & 0xFF) for i in range(4)]) if fourcc_int > 0 else ''
 
-        if width == 0 or height == 0 or num_frames == 0:
+        if width <= 0 or height <= 0 or num_frames <= 0:
             raise IOError(f"Video file seems corrupted or empty: {video_path.resolve()}")
 
         duration_s = num_frames / fps if fps > 0 else 0

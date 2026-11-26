@@ -363,7 +363,7 @@ class MonocularCalibrationTool:
         ids_clean = self._current_detection.detected_ids
 
         if type(self.calibration_board) == CharucoBoard:
-            if cv2.aruco.testCharucoCornersCollinear(self.calibration_board.to_opencv(), ids_clean):
+            if self.calibration_board.to_opencv().checkCharucoCornersCollinear(ids_clean):
                 self._pose_valid = False
                 return False
 

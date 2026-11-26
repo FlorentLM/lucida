@@ -24,8 +24,7 @@ classifiers = [
 dependencies = [
     "numpy>=1.20",
     "scipy",
-    # TODO: OpenCV 5 removed interpolateCornersCharuco, refineDetectedMarkers, testCharucoCornersCollinear
-    "opencv-contrib-python<5",
+    "opencv-contrib-python>=4.7",
     "rtoml",
     "alive-progress",
     "matplotlib",

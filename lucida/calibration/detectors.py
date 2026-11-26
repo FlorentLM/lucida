@@ -265,33 +265,39 @@ class CharucoDetector(ChessboardDetector):
             return Detection(image_points=image_points, valid=False)
 
         if refine_markers:
-            markers_coords, marker_ids, rejected, recovered = cv2.aruco.refineDetectedMarkers(
-                image=frame,
-                board=self._board_opencv,
-                detectedCorners=markers_coords, # input / output /!\
-                detectedIds=marker_ids,         # input / output /!\
-                rejectedCorners=rejected,       # input / output /!\
-                parameters=self._detector_parameters,
-                # Known bug with refineDetectedMarkers, fixed in OpenCV 4.9: https://github.com/opencv/opencv/pull/24139
-                cameraMatrix=K if cv2.getVersionMajor() >= 4 and cv2.getVersionMinor() >= 9 else None,
-                distCoeffs=D
+            # Camera parameters only from OpenCV 4.9 (known bug before: https://github.com/opencv/opencv/pull/24139)
+            if K is not None and (cv2.getVersionMajor(), cv2.getVersionMinor()) >= (4, 9):
+                camera = dict(cameraMatrix=K, distCoeffs=D)
+            else:
+                camera ={}
+
+            markers_coords, marker_ids, rejected, _ = self._cv_detector.refineDetectedMarkers(
+                frame,
+                self._board_opencv,
+                markers_coords,
+                marker_ids,
+                rejected,
+                **camera
             )
 
         if marker_ids is None or len(marker_ids) == 0:
             return Detection(image_points=image_points, valid=False)
 
-        # If any marker has been detected, try to detect the chessboard points
-        nb_pts, points, ids = cv2.aruco.interpolateCornersCharuco(
-            markerCorners=markers_coords,
-            markerIds=marker_ids,
-            image=frame,
+        # If any marker has been detected, interpolate the chessboard corners
+        # (OpenCV 5+ is worse when using K here, so no K)
+        params = cv2.aruco.CharucoParameters()
+        params.minMarkers = 1
+
+        points, ids, _, _ = cv2.aruco.CharucoDetector(
             board=self._board_opencv,
-            cameraMatrix=K,
-            distCoeffs=D,
-            minMarkers=1
+            charucoParams=params
+        ).detectBoard(
+            image=frame,
+            markerCorners=markers_coords,
+            markerIds=marker_ids
         )
 
-        if points is None or nb_pts <= 1:
+        if points is None or len(points) <= 1:
             return Detection(image_points=image_points, valid=False)
 
         if refine_points:
