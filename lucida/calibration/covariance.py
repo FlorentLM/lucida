@@ -162,18 +162,18 @@ def pad_intrinsics_covariance(cov: np.ndarray, extra: int) -> np.ndarray:
     return out
 
 
-def has_placeholder_variance(cov: np.ndarray) -> bool:
+def valid_prior(cov: np.ndarray) -> bool:
     """
-    True if a covariance matrix has a parameter padded with PLACEHOLDER_VARIANCE
-    (i.e. it was never estimated)
+    Whether intrinsics covariance(s) [fx, fy, cx, cy, d...] can be used as prior: fx, fy, cx and cy were estimated
+    (not padded with PLACEHOLDER_VARIANCE)
     """
-    cov = np.asarray(cov, dtype=np.float64)
+    cov = np.asarray(cov, dtype=np.float64)[..., :4, :4]
     cov = cov.reshape((-1,) + cov.shape[-2:])
 
     diag = np.diagonal(cov, axis1=-2, axis2=-1)
     off_diag = np.abs(cov).sum(axis=-1) - np.abs(diag)
 
-    return bool(np.any((diag == PLACEHOLDER_VARIANCE) & (off_diag == 0.0)))
+    return not bool(np.any((diag == PLACEHOLDER_VARIANCE) & (off_diag == 0.0)))
 
 
 def intrinsics_covariance_from_opencv(

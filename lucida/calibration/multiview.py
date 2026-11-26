@@ -14,7 +14,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import (
     synthetic_prior_covariances, reduce_intrinsics_covariance, expand_intrinsics_covariance,
-    has_placeholder_variance, pad_intrinsics_covariance
+    valid_prior, pad_intrinsics_covariance
 )
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
@@ -891,7 +891,7 @@ class MultiviewCalibrationTool:
         """
         Real intrinsics covariance (in the BA's layout) if usable, otherwise the fallback.
         """
-        if prior_intr is None or has_placeholder_variance(prior_intr):
+        if prior_intr is None or not valid_prior(prior_intr):
             return fallback
 
         cov = np.asarray(prior_intr)
