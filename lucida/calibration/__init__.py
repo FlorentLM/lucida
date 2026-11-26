@@ -1,6 +1,7 @@
 from .profiles import Profile, RefineSettings, RefineScenarios
 from .monocular import MonocularCalibrationTool
 from .multiview import MultiviewCalibrationTool
+from .points import PointsCalibrationTool
 from .boards import ChessBoard, CharucoBoard
 from .detectors import CharucoDetector, ChessboardDetector
 from .bundle_adjustment import run_bundle_adjustment
