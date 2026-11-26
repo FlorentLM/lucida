@@ -1,8 +1,6 @@
 """
 Pure JAX geometry kernel and cost function.
 """
-from typing import Optional
-
 from lucida.geometry.projective import _tilt
 from .backend import jax, jnp, jit
 from .priors import PriorInfo
@@ -214,7 +212,7 @@ def cost_function(
         image_points,
         points_weights,
         layout: ParameterLayout,
-        prior_info: Optional[PriorInfo]
+        prior_info: PriorInfo
     ):
     """
     Pure JAX. Computes weighted residuals using the JAX geometry kernels and covariance-based priors.
@@ -316,35 +314,34 @@ def cost_function(
         jax.debug.print("Component RMS: {x:.3f} px, MRE: {y:.3f} px", x=comp_rms, y=mre)
         # ──────────────────────────────────────────────────────────────────────────────
 
-    # Priors with covariance matrices
-    if prior_info is not None:
+    # Priors with covariance matrices (SRIM)
 
-        # Extrinsics priors using SRIM
-        if prior_info.extrinsics_srim is not None:
-            optim_indices = jnp.array(layout.optim_cams, dtype=jnp.int32)
+    # Extrinsics
+    if prior_info.extrinsics_srim is not None:
+        optim_indices = jnp.array(layout.optim_cams, dtype=jnp.int32)
 
-            # Current extrinsics for optimizable cameras: (nb_optim_cams, 6)
-            current_extr = jnp.concatenate([camera_rvecs[optim_indices], camera_tvecs[optim_indices]], axis=-1)
+        # Current extrinsics for optimizable cameras: (nb_optim_cams, 6)
+        current_extr = jnp.concatenate([camera_rvecs[optim_indices], camera_tvecs[optim_indices]], axis=-1)
 
-            # Deviation from prior mean
-            delta = current_extr - prior_info.extrinsics_mean
+        # Deviation from prior mean
+        delta = current_extr - prior_info.extrinsics_mean
 
-            # Apply SRIM: residual = SRIM @ delta for each camera
-            # extrinsics_srim is (nb_optim_cams, 6, 6), delta is (nb_optim_cams, 6)
-            extr_residuals = jnp.einsum('cij,cj->ci', prior_info.extrinsics_srim, delta)
-            all_residuals.append(extr_residuals.ravel())
+        # Apply SRIM: residual = SRIM @ delta for each camera
+        # extrinsics_srim is (nb_optim_cams, 6, 6), delta is (nb_optim_cams, 6)
+        extr_residuals = jnp.einsum('cij,cj->ci', prior_info.extrinsics_srim, delta)
+        all_residuals.append(extr_residuals.ravel())
 
-        # Intrinsics priors using SRIM
-        if prior_info.intrinsics_srim is not None:
-            # Extract current intrinsics as vector matching the mean format
-            current_intr = layout.intrinsics_vector(K[:layout.nb_sets], D[:layout.nb_sets], xp=jnp)
+    # Intrinsics
+    if prior_info.intrinsics_srim is not None:
+        # Extract current intrinsics as vector matching the mean format
+        current_intr = layout.intrinsics_vector(K[:layout.nb_sets], D[:layout.nb_sets], xp=jnp)
 
-            # Deviation from prior mean
-            delta = current_intr - prior_info.intrinsics_mean
+        # Deviation from prior mean
+        delta = current_intr - prior_info.intrinsics_mean
 
-            # Apply SRIM: residual = SRIM @ delta for each intrinsics set
-            # intrinsics_srim is (nb_sets, dim, dim), delta is (nb_sets, dim)
-            intr_residuals = jnp.einsum('sij,sj->si', prior_info.intrinsics_srim, delta)
-            all_residuals.append(intr_residuals.ravel())
+        # Apply SRIM: residual = SRIM @ delta for each intrinsics set
+        # intrinsics_srim is (nb_sets, dim, dim), delta is (nb_sets, dim)
+        intr_residuals = jnp.einsum('sij,sj->si', prior_info.intrinsics_srim, delta)
+        all_residuals.append(intr_residuals.ravel())
 
     return jnp.concatenate(all_residuals)

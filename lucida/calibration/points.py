@@ -5,11 +5,9 @@ import numpy as np
 
 from lucida.core.camera_rig import CameraRig
 from lucida.calibration.profiles import Profile
-from lucida.calibration.bundle_adjustment import run_bundle_adjustment
+from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
 from lucida.calibration.calib_commons import solve_pnp
-from lucida.calibration.covariance import (
-    reduce_intrinsics_covariance, expand_intrinsics_covariance, valid_prior
-)
+from lucida.calibration.covariance import valid_prior
 from lucida.geometry import (
     reprojection_metrics, undistort_to_norm, invert_transform, triangulate_linear, transform_points
 )
@@ -181,8 +179,6 @@ class PointsCalibrationTool:
             logger.warning("[PointsTool] No 'known_distance': the rig's scale is arbitrary.")
 
         cov_intr_final = results.get('covariance_intrinsics')
-        if cov_intr_final is not None and fix_aspect_ratio:
-            cov_intr_final = expand_intrinsics_covariance(cov_intr_final)   # back to [fx, fy, ...]
 
         cov_extr_final = results.get('covariance_extrinsics')
         if cov_extr_final is not None:
@@ -415,7 +411,6 @@ class PointsCalibrationTool:
         T_c2w = np.asarray(invert_transform(T_w2c))
         img_sizes_wh = np.stack([cam.image_size for cam in self.rig]).astype(np.int32)
 
-        bounds = self.profile.distortion_bounds
 
         # Intrinsics prior (if all cameras have a real one)
         prior_intr = None
@@ -424,9 +419,6 @@ class PointsCalibrationTool:
 
             if not valid_prior(prior_intr):
                 prior_intr = None
-
-            elif fix_aspect_ratio:
-                prior_intr = reduce_intrinsics_covariance(prior_intr)
 
         if refine_intrinsics:
             logger.info(f"[PointsTool] Refining intrinsics {'with' if prior_intr is not None else 'without'} a prior.")
@@ -449,14 +441,9 @@ class PointsCalibrationTool:
                 fix_object_points=known_points, fix_object_poses=True,
                 fix_aspect_ratio=fix_aspect_ratio and not fix_intrinsics,
                 shared_intrinsics=False,
-                edge_weight=1.0,
                 covariance_intrinsics=None if fix_intrinsics else prior_intr,
-                k_radial_bound=bounds.k_radial,
-                k_higher_bound=bounds.k_higher,
-                p_tangential_bound=bounds.p_tangential,
-                s_prism_bound=bounds.s_prism,
-                tilt_bound=bounds.tilt,
-                tolerance=tolerance, max_nfev=max_nfev,
+                settings=SolverSettings(edge_weight=1.0, tolerance=tolerance, max_evaluations=max_nfev),
+                bounds=self.profile.distortion_bounds,
                 title=title, silent=silent
             )
             if not success:

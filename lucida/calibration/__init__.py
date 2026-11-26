@@ -4,7 +4,7 @@ from .multiview import MultiviewCalibrationTool
 from .points import PointsCalibrationTool
 from .boards import ChessBoard, CharucoBoard
 from .detectors import CharucoDetector, ChessboardDetector
-from .bundle_adjustment import run_bundle_adjustment
+from .bundle_adjustment import run_bundle_adjustment, SolverSettings
 from .covariance import synthetic_prior_covariances
 from .calib_commons import solve_pnp, calibrate_camera, Detection
 from . import offline, diagnostics

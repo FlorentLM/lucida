@@ -45,6 +45,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     # (size depends on the distortion model)
     _covariance: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
 
+    placeholder_variance = 1000.0   # covariance padding: parameter never estimated
+
     stats: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -215,30 +217,21 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return xp.pad(arr, (0, req_len - arr.size), mode='constant')
         return xp.asarray(arr[:req_len])
 
-    def _conform_covariance(self, cov: xp.ndarray) -> Optional[xp.ndarray]:
+    def _conform_covariance(self, cov: ArrayLike) -> xp.ndarray:
         """
-        Crops or pads the covariance matrix to match current distortion model.
-        (e.g. from an optimisation that used a different model)
+        Crops or pads the covariance to the distortion model (e.g. from an optimisation that used another model).
+        Padded parameters get a placeholder variance and no correlation.
         """
+        cov = np.asarray(cov, dtype=np.float64)
+        dim = 4 + len(dist_coeffs_names(self._model))
+        n = cov.shape[-1]
+        if n >= dim:
+            return xp.asarray(cov[:dim, :dim])
 
-        if cov is None:
-            return None
-
-        # 4 params for K (fx, fy, cx, cy) + N distortion coeffs
-        expected_dim = 4 + len(dist_coeffs_names(self._model))
-        current_dim = cov.shape[0]
-
-        if current_dim == expected_dim and cov.shape[1] == expected_dim:
-            return cov
-
-        if current_dim > expected_dim:
-            return cov[:expected_dim, :expected_dim]
-
-        # High uncertainty (large variance) for new parameters, identity keeps the matrix numerically stable/invertible
-        new_cov = xp.eye(expected_dim, dtype=cov.dtype) * 1000.0
-        new_cov[:current_dim, :current_dim] = cov
-
-        return new_cov
+        out = np.zeros((dim, dim))
+        out[:n, :n] = cov
+        out[np.arange(n, dim), np.arange(n, dim)] = self.placeholder_variance
+        return xp.asarray(out)
 
     # ────────────────  Validity and state ────────────────
 

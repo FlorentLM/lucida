@@ -1,9 +1,11 @@
 """
 Bundle adjustment entry point.
 """
+import copy
 import warnings
 from contextlib import ExitStack
 from functools import partial
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -13,11 +15,12 @@ from alive_progress import alive_bar
 
 from lucida.core.commons import dist_coeffs_names
 from lucida.utils.general import CallbackOutputStream
+from lucida.calibration.profiles import DistortionBounds
 from lucida.geometry import compose_transform_matrix, decompose_transform_matrix
 from lucida.geometry.projective import uninvertible_image_fraction, undistort_to_norm
 from .backend import jax, jnp, jit, ArrayLike
 from .kernel import cost_function, jax_residual_weights
-from .priors import prepare_prior_info
+from .priors import PriorInfo
 from .layout import ParameterLayout, scene_scale
 from .solver import color_jacobian_columns, sparse_least_squares
 from .posterior import covariance_from_jacobian
@@ -34,6 +37,36 @@ DENSE_SOLVE_COST_LIMIT = 5e8       # jacobian_mode='auto' goes sparse above this
 
 # Fraction of points allowed beyond the distortion model's fold (these points can't be undistorted)
 MAX_UNINVERTIBLE_OBSERVED = 0.01
+
+
+@dataclass(frozen=True)
+class SolverSettings:
+    """
+    Tuning for a bundle adjustment run.
+
+        edge_weight: Weight of points in the image corners relative to the principal point (1 = uniform)
+        edge_falloff: Exponent of the weight falloff with distance to the principal point (2 = quadratic, larger
+                      values drop the weights closer to the corners)
+        outlier_scale: Cauchy loss scale in px: residuals above it count as outliers
+        tolerance: Convergence tolerance
+        max_evaluations: Maximum cost function evaluations
+        jacobian_mode: 'dense' (full Jacobian + SciPy's least_squares), 'sparse' (coloured Jacobian + custom sparse
+                       solver, same optimum, faster on big problems) or 'auto'
+    """
+    edge_weight: float = 0.5
+    edge_falloff: float = 2.0
+    outlier_scale: float = 2.5
+    tolerance: float = 1e-6
+    max_evaluations: int = 500
+    jacobian_mode: str = 'auto'
+
+    def __post_init__(self):
+        if not 0.0 < self.edge_weight <= 1.0:
+            raise ValueError(f"edge_weight must be in (0, 1], got {self.edge_weight}.")
+        if not self.edge_falloff > 0.0:
+            raise ValueError(f"edge_falloff must be > 0, got {self.edge_falloff}.")
+        if self.jacobian_mode not in ('auto', 'dense', 'sparse'):
+            raise ValueError(f"jacobian_mode must be 'auto', 'dense' or 'sparse', got '{self.jacobian_mode}'")
 
 
 def run_bundle_adjustment(
@@ -53,21 +86,12 @@ def run_bundle_adjustment(
         fix_object_poses: bool = True,
         fix_aspect_ratio: bool = False,
         shared_intrinsics: bool = False,
-        edge_weight: float = 0.5,
-        edge_falloff: float = 2.0,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
-        k_radial_bound: float = 0.1,
-        k_higher_bound: float = 0.05,
-        p_tangential_bound: float = 0.05,
-        s_prism_bound: float = 0.05,
-        tilt_bound: float = 0.1,
-        tolerance: float = 1e-6,
-        max_nfev: int = 500,
-        f_scale: float = 2.5,
+        settings: SolverSettings = SolverSettings(),
+        bounds: Optional[DistortionBounds] = None,
         title: Optional[Any] = None,
-        silent: bool = False,
-        jacobian_mode: str = 'auto'
+        silent: bool = False
 ) -> Tuple[bool, Dict]:
     """
     Run bundle adjustment with optional covariance-based priors.
@@ -90,24 +114,13 @@ def run_bundle_adjustment(
         fix_object_poses: If True, don't optimize object poses
         fix_aspect_ratio: If True, fix fx = fy
         shared_intrinsics: If True, share intrinsics across cameras
-        edge_weight: Weight for points in the image corners, relative to points at the principal point
-                    (so 1 = uniform weights)
-        edge_falloff: Exponent of weight falloff with distance to the principal point
-                      (2 = quadratic, larger values drop weights closer to the corners)
-        covariance_intrinsics: Optional covariance matrix for intrinsics. If None, no priors are applied.
+        covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
+                               If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
-        k_radial_bound: Bound for k1, k2, k3
-        k_higher_bound: Bound for k4, k5, k6
-        p_tangential_bound: Bound for p1, p2
-        s_prism_bound: Bound for s1, s2, s3, s4 (thin prism)
-        tilt_bound: Bound for tauX, tauY (tilted sensor), radians
-        tolerance: Convergence tolerance
-        max_nfev: Maximum function evaluations
-        f_scale: Value of soft margin between inlier and outlier residuals. Default is 2.5.
+        settings: Solver tuning
+        bounds: Distortion coefficient bounds (the profile's [distortion_bounds]), defaults if None
         title: Optional BA name or label, for progress report only
         silent: Whether to silence the progress report completely or not
-        jacobian_mode: 'dense' (full Jacobian + SciPy's least_squares), 'sparse' (coloured Jacobian +
-                       custom sparse solver, same optimum, faster on big problems) or 'auto'
 
     Returns:
         (success, results_dict) where results_dict contains:
@@ -115,17 +128,13 @@ def run_bundle_adjustment(
         - camera_poses_opt: Optimized camera poses (C, 4, 4)
         - object_poses_opt: Optimized object poses (P, 4, 4), or None
         - object_points_opt: Optimized 3D points, or None
-        - covariance_intrinsics: Posterior intrinsics covariance
+        - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...]
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
         - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
         - uninvertible_image_fraction: Fraction of image (border) beyond the distortion model's fold.
         - uninvertible_points_fraction: Fraction of observed points beyond the distortion model's fold.
     """
 
-    if not 0.0 < edge_weight <= 1.0:
-        raise ValueError(f"edge_weight must be in (0, 1], got {edge_weight}.")
-    if not edge_falloff > 0.0:
-        raise ValueError(f"edge_falloff must be > 0, got {edge_falloff}.")
 
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
@@ -198,11 +207,7 @@ def run_bundle_adjustment(
 
     lb, ub = layout.bounds(
         images_sizes_wh=images_sizes_wh,
-        k_lim=k_radial_bound,
-        k_higher=k_higher_bound,
-        p_lim=p_tangential_bound,
-        s_lim=s_prism_bound,
-        tilt_lim=tilt_bound
+        distortion_bounds=bounds if bounds is not None else DistortionBounds()
     )
 
     # Initial values outside the bounds are clipped (bounds too tight?)
@@ -229,8 +234,8 @@ def run_bundle_adjustment(
         points2d=img_pts_jax,
         visibility_mask=jnp.array(points_weights_np),
         K=jnp.array(K),
-        edge_weight=edge_weight,
-        edge_falloff=edge_falloff
+        edge_weight=settings.edge_weight,
+        edge_falloff=settings.edge_falloff
     )
 
     fixed_params = {
@@ -247,12 +252,7 @@ def run_bundle_adjustment(
     }
 
     # Prepare prior information from covariances
-    prior_info = prepare_prior_info(
-        layout=layout,
-        initial_params=initial_params,
-        covariance_intrinsics=covariance_intrinsics,
-        covariance_extrinsics=covariance_extrinsics,
-    )
+    prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics)
 
     # JIT compilation
     # The layout and fixed data are baked in
@@ -269,12 +269,10 @@ def run_bundle_adjustment(
         return np.array(cost_fn_jitted(x), dtype=np.float64)
 
     # Dense or sparse Jacobian
-    if jacobian_mode not in ('auto', 'dense', 'sparse'):
-        raise ValueError(f"jacobian_mode must be 'auto', 'dense' or 'sparse', got '{jacobian_mode}'")
 
     nb_residuals = 3 * C * P * N  # (priors are negligible?)
     nb_params = layout.size
-    use_sparse = jacobian_mode == 'sparse' or (jacobian_mode == 'auto' and (
+    use_sparse = settings.jacobian_mode == 'sparse' or (settings.jacobian_mode == 'auto' and (
             nb_residuals * nb_params ** 2 > DENSE_SOLVE_COST_LIMIT or nb_residuals * nb_params > SPARSE_JACOBIAN_THRESHOLD))
 
     if use_sparse:
@@ -287,7 +285,9 @@ def run_bundle_adjustment(
         seeds_np[colors, np.arange(layout.size)] = 1.0
         seeds = jnp.array(seeds_np)
 
-        cost_fn_jac = partial(cost_fn, layout=layout.quiet())
+        quiet = copy.copy(layout)
+        quiet.silent = True     # skip printing the Jacobian passes
+        cost_fn_jac = partial(cost_fn, layout=quiet)
 
         @jit
         def compressed_jac(x):
@@ -342,9 +342,9 @@ def run_bundle_adjustment(
                 fun_wrapped, jac_wrapped, np.asarray(x0),
                 lb=np.asarray(lb), ub=np.asarray(ub),
                 x_scale=scales,
-                f_scale=f_scale,
-                tolerance=tolerance,
-                max_nfev=max_nfev,
+                f_scale=settings.outlier_scale,
+                tolerance=settings.tolerance,
+                max_nfev=settings.max_evaluations,
                 local_blocks=layout.local_blocks()
             )
         else:
@@ -356,11 +356,11 @@ def run_bundle_adjustment(
                 bounds=((np.asarray(lb) - x0) / scales, (np.asarray(ub) - x0) / scales),
                 method='trf',
                 loss='cauchy',
-                f_scale=f_scale,
-                ftol=tolerance,
-                xtol=tolerance,
-                gtol=tolerance,
-                max_nfev=max_nfev,
+                f_scale=settings.outlier_scale,
+                ftol=settings.tolerance,
+                xtol=settings.tolerance,
+                gtol=settings.tolerance,
+                max_nfev=settings.max_evaluations,
                 verbose=ls_verbose
             )
             res.x = x0 + res.x * scales
@@ -423,7 +423,7 @@ def run_bundle_adjustment(
         full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, jac_wrapped, layout)
 
         if cov_intr_final is not None:
-            results['covariance_intrinsics'] = cov_intr_final
+            results['covariance_intrinsics'] = layout.to_stored(cov_intr_final)
 
         if cov_extr_final is not None:
             results['covariance_extrinsics'] = cov_extr_final

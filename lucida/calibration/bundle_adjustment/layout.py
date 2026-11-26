@@ -1,7 +1,6 @@
 """
 Layout of the optimisation vector: blocks, packing and unpacking, scales, bounds, Jacobian sparsity.
 """
-import copy
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -12,6 +11,7 @@ from lucida.geometry import transform_points
 from .backend import jnp
 
 if TYPE_CHECKING:
+    from lucida.calibration.profiles import DistortionBounds
     from .priors import PriorInfo
 
 
@@ -86,11 +86,6 @@ class ParameterLayout:
     def __contains__(self, block: str) -> bool:
         return block in self.blocks
 
-    def quiet(self) -> 'ParameterLayout':
-        out = copy.copy(self)
-        out.silent = True
-        return out
-
     @property
     def intrinsics_dim(self) -> int:
         """Size of one intrinsics set: K + D (only the free blocks)."""
@@ -133,6 +128,41 @@ class ParameterLayout:
             parts.append(D[:, :self.nb_dist])
 
         return xp.concatenate(parts, axis=-1)
+
+    def from_stored(self, cov) -> np.ndarray:
+        """
+        Intrinsics covariance(s) [fx, fy, ...] -> BA layout
+        (f = (fx + fy) / 2 if fix_aspect_ratio)
+        """
+
+        cov = np.asarray(cov, dtype=np.float64)
+        if not self.fix_aspect_ratio:
+            return cov
+
+        n = cov.shape[-1]
+        A = np.zeros((n - 1, n))
+
+        A[0, 0] = A[0, 1] = 0.5
+        A[1:, 2:] = np.eye(n - 2)
+
+        return A @ cov @ A.T
+
+    def to_stored(self, cov) -> np.ndarray:
+        """
+        BA layout -> intrinsics covariance(s) [fx, fy, ...]
+        (fx and fy fully correlated if fix_aspect_ratio)
+        """
+
+        cov = np.asarray(cov, dtype=np.float64)
+        if not self.fix_aspect_ratio:
+            return cov
+
+        n = cov.shape[-1]
+        B = np.zeros((n + 1, n))
+        B[0, 0] = B[1, 0] = 1.0
+        B[2:, 1:] = np.eye(n - 1)
+
+        return B @ cov @ B.T
 
     def pack(self, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs) -> np.ndarray:
         """Initial parameters -> x0 (NumPy, once at setup)."""
@@ -257,37 +287,7 @@ class ParameterLayout:
 
         return scales
 
-    def distortion_bounds(self,
-            k_lim: float,
-            k_higher: float,
-            p_lim: float,
-            s_lim: float,
-            tilt_lim: float
-        ) -> List[float]:
-        """
-        Bound of each distortion coefficient, by name.
-        """
-
-        if self.distortion_model == 'fisheye':
-            return [k_lim] * self.nb_dist
-
-        by_name = {
-            'k1': k_lim, 'k2': k_lim, 'k3': k_lim, 'k4': k_higher, 'k5': k_higher, 'k6': k_higher,
-            'p1': p_lim, 'p2': p_lim,
-            's1': s_lim, 's2': s_lim, 's3': s_lim, 's4': s_lim,
-            'tx': tilt_lim, 'ty': tilt_lim
-        }
-
-        return [by_name[n] for n in self.dist_names]
-
-    def bounds(self,
-            images_sizes_wh,
-            k_lim: float = 0.1,
-            k_higher: float = 0.05,
-            p_lim: float = 0.05,
-            s_lim: float = 0.05,
-            tilt_lim: float = 0.1
-        ) -> Tuple[np.ndarray, np.ndarray]:
+    def bounds(self, images_sizes_wh, distortion_bounds: 'DistortionBounds') -> Tuple[np.ndarray, np.ndarray]:
 
         lb = np.full(self.size, -np.inf)
         ub = np.full(self.size, np.inf)
@@ -306,7 +306,23 @@ class ParameterLayout:
                     ub[offset:offset + 4] = [100000.0, 100000.0, 2 * w, 2 * h]
 
         if 'D' in self:
-            bound = np.tile(self.distortion_bounds(k_lim, k_higher, p_lim, s_lim, tilt_lim), self.nb_sets)
+
+            b = distortion_bounds
+            if self.distortion_model == 'fisheye':
+                per_coeff = [b.k_radial] * self.nb_dist
+
+            else:
+                by_name = {
+                    'k1': b.k_radial, 'k2': b.k_radial, 'k3': b.k_radial,
+                    'k4': b.k_higher, 'k5': b.k_higher, 'k6': b.k_higher,
+                    'p1': b.p_tangential, 'p2': b.p_tangential,
+                    's1': b.s_prism, 's2': b.s_prism, 's3': b.s_prism, 's4': b.s_prism,
+                    'tx': b.tilt, 'ty': b.tilt
+                }
+                per_coeff = [by_name[n] for n in self.dist_names]
+
+            bound = np.tile(per_coeff, self.nb_sets)
+
             lb[self.blocks['D']] = -bound
             ub[self.blocks['D']] = bound
 
@@ -365,7 +381,7 @@ class ParameterLayout:
 
         return b.start, 3, np.arange(b.stop - b.start)    # [x, y, z] per point
 
-    def sparsity(self, prior_info: Optional['PriorInfo']) -> csr_matrix:
+    def sparsity(self, prior_info: 'PriorInfo') -> csr_matrix:
         """
         Jacobian sparsity pattern (once at setup).
         Prior blocks are dense: SRIM couples all the parameters of a block.
@@ -427,20 +443,18 @@ class ParameterLayout:
         S = sparse_vstack([S_obs[np.repeat(obs, 2)], S_obs], format='lil')
         curr_row = nb_residuals + nb_depth_residuals
 
-        if prior_info is not None:
+        if prior_info.extrinsics_srim is not None and 'extrinsics' in self:
+            nb_optim_cams = len(optim_cam_indices)
+            S.resize(curr_row + 6 * nb_optim_cams, self.size)
+            for i in range(nb_optim_cams):
+                S[curr_row + 6 * i:curr_row + 6 * i + 6, self.extrinsics_indices(i)] = True
+            curr_row += 6 * nb_optim_cams
 
-            if prior_info.extrinsics_srim is not None and 'extrinsics' in self:
-                nb_optim_cams = len(optim_cam_indices)
-                S.resize(curr_row + 6 * nb_optim_cams, self.size)
-                for i in range(nb_optim_cams):
-                    S[curr_row + 6 * i:curr_row + 6 * i + 6, self.extrinsics_indices(i)] = True
-                curr_row += 6 * nb_optim_cams
-
-            if prior_info.intrinsics_srim is not None:
-                dim = self.intrinsics_dim
-                S.resize(curr_row + self.nb_sets * dim, self.size)
-                for s in range(self.nb_sets):
-                    S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
+        if prior_info.intrinsics_srim is not None:
+            dim = self.intrinsics_dim
+            S.resize(curr_row + self.nb_sets * dim, self.size)
+            for s in range(self.nb_sets):
+                S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
 
         return S.tocsr()
 

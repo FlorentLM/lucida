@@ -2,9 +2,8 @@ from typing import Optional, Tuple, Union
 import numpy as np
 from lucida import DistortionModel
 from lucida.core.commons import dist_coeffs_names
+from lucida.core.intrinsics import Intrinsics
 
-
-# TODO: Maybe make Covariance a class...
 
 def covariance_to_correlation(cov: np.ndarray) -> np.ndarray:
     """Converts a covariance matrix to a correlation matrix."""
@@ -37,7 +36,7 @@ def synthetic_prior_covariances(
     Args:
         nb_cameras: Number of cameras
         distortion_model: Distortion model
-        fix_aspect_ratio: Whether fx == fy
+        fix_aspect_ratio: Whether fx == fy (fx and fy then fully correlated)
         shared_intrinsics: Whether intrinsics are shared across cameras
         sigma_f: Focal length (px), scalar or one per intrinsics set
         sigma_c: Principal point (px), scalar or one per intrinsics set
@@ -46,7 +45,7 @@ def synthetic_prior_covariances(
         sigma_t: Translation (scene units)
 
     Returns:
-        Extrinsics covariance (C-1, 6, 6) and intrinsics covariance (nb_sets, dim, dim)
+        Extrinsics covariance (C-1, 6, 6) and intrinsics covariance (nb_sets, dim, dim) [fx, fy, cx, cy, d...]
     """
 
     nb_intr_sets = 1 if shared_intrinsics else nb_cameras
@@ -55,69 +54,22 @@ def synthetic_prior_covariances(
     extr_variances = np.array([sigma_r] * 3 + [sigma_t] * 3) ** 2 + eps
     extrinsics_cov = np.tile(np.diag(extr_variances), (nb_cameras - 1, 1, 1))
 
-    nb_f = 1 if fix_aspect_ratio else 2
-    sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, nb_f))
+    sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, 2))
     sigma_c = np.broadcast_to(np.asarray(sigma_c, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, 2))
     sigma_d = np.full((nb_intr_sets, len(dist_coeffs_names(distortion_model))), sigma_d)
     intr_variances = np.concatenate([sigma_f, sigma_c, sigma_d], axis=1) ** 2 + eps
     intrinsics_cov = intr_variances[:, :, None] * np.eye(intr_variances.shape[1])
 
+    if fix_aspect_ratio:
+        intrinsics_cov[:, 0, 1] = intrinsics_cov[:, 1, 0] = intrinsics_cov[:, 0, 0]
+
     return extrinsics_cov, intrinsics_cov
-
-
-PLACEHOLDER_VARIANCE = 1000.0
-
-
-def reduce_intrinsics_covariance(cov: np.ndarray) -> np.ndarray:
-    """
-    Convert intrinsics covariance(s) from the [fx, fy, ...] layout to the fx == fy
-    layout [f, ...] (with f = (fx + fy) / 2).
-    """
-    cov = np.asarray(cov, dtype=np.float64)
-    n = cov.shape[-1]
-
-    A = np.zeros((n - 1, n))
-    A[0, 0] = A[0, 1] = 0.5
-    A[1:, 2:] = np.eye(n - 2)
-
-    return A @ cov @ A.T
-
-
-def expand_intrinsics_covariance(cov: np.ndarray) -> np.ndarray:
-    """
-    Convert intrinsics covariance(s) from the fx == fy layout [f, ...] to the [fx, fy, ...]
-    layout (fx and fy fully correlated).
-    """
-    cov = np.asarray(cov, dtype=np.float64)
-    n = cov.shape[-1]
-
-    B = np.zeros((n + 1, n))
-    B[0, 0] = B[1, 0] = 1.0
-    B[2:, 1:] = np.eye(n - 1)
-
-    return B @ cov @ B.T
-
-
-def pad_intrinsics_covariance(cov: np.ndarray, extra: int) -> np.ndarray:
-    """
-    Append extra parameters that were not estimated to intrinsics covariance(s):
-    placeholder on the diagonal, no correlation.
-    """
-    cov = np.asarray(cov, dtype=np.float64)
-    n = cov.shape[-1]
-
-    out = np.zeros(cov.shape[:-2] + (n + extra, n + extra))
-    out[..., :n, :n] = cov
-    for i in range(n, n + extra):
-        out[..., i, i] = PLACEHOLDER_VARIANCE
-
-    return out
 
 
 def valid_prior(cov: np.ndarray) -> bool:
     """
     Whether intrinsics covariance(s) [fx, fy, cx, cy, d...] can be used as prior: fx, fy, cx and cy were estimated
-    (not padded with PLACEHOLDER_VARIANCE)
+    (not padded with the placeholder variance). Padded distortion coefficients carry almost no information anyway.
     """
     cov = np.asarray(cov, dtype=np.float64)[..., :4, :4]
     cov = cov.reshape((-1,) + cov.shape[-2:])
@@ -125,7 +77,7 @@ def valid_prior(cov: np.ndarray) -> bool:
     diag = np.diagonal(cov, axis1=-2, axis2=-1)
     off_diag = np.abs(cov).sum(axis=-1) - np.abs(diag)
 
-    return not bool(np.any((diag == PLACEHOLDER_VARIANCE) & (off_diag == 0.0)))
+    return not bool(np.any((diag == Intrinsics.placeholder_variance) & (off_diag == 0.0)))
 
 
 def intrinsics_covariance_from_opencv(

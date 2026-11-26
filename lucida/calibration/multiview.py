@@ -12,13 +12,10 @@ from lucida.core.camera_rig import CameraRig
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
-from lucida.calibration.covariance import (
-    synthetic_prior_covariances, reduce_intrinsics_covariance, expand_intrinsics_covariance,
-    valid_prior, pad_intrinsics_covariance
-)
+from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
-    run_bundle_adjustment, scene_scale, DEFAULT_TOLERANCE, QUICKMODE_TOLERANCE
+    run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE, QUICKMODE_TOLERANCE
 )
 from lucida.calibration.calib_commons import solve_pnp, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
@@ -642,9 +639,6 @@ class MultiviewCalibrationTool:
                 cov_extr_final = results.get('covariance_extrinsics')
                 cov_intr_final = results.get('covariance_intrinsics')
 
-                if cov_intr_final is not None and scenario.fix_aspect_ratio and not scenario.fix_intrinsics:
-                    cov_intr_final = expand_intrinsics_covariance(cov_intr_final)   # back to [fx, fy, ...]
-
                 current_T_w2c = invert_transform(current_T_c2w)
 
                 # Camera centers in world coordinates (for parallax computation)
@@ -811,7 +805,6 @@ class MultiviewCalibrationTool:
         if tolerance is None:
             tolerance = QUICKMODE_TOLERANCE if quick else DEFAULT_TOLERANCE
 
-        bounds = self.profile.distortion_bounds
 
         common = dict(
             images_sizes_wh=img_sizes_wh,
@@ -825,16 +818,14 @@ class MultiviewCalibrationTool:
             fix_object_poses=scenario.fix_object_poses,
             fix_aspect_ratio=scenario.fix_aspect_ratio,
             shared_intrinsics=scenario.shared_intrinsics,
-            k_radial_bound=bounds.k_radial,
-            k_higher_bound=bounds.k_higher,
-            p_tangential_bound=bounds.p_tangential,
-            s_prism_bound=bounds.s_prism,
-            tilt_bound=bounds.tilt,
-            edge_weight=scenario.edge_weight,
-            edge_falloff=scenario.edge_falloff,
-            f_scale=scenario.outlier_scale,
-            tolerance=tolerance,
-            max_nfev=scenario.solver_max_evaluations,
+            settings=SolverSettings(
+                edge_weight=scenario.edge_weight,
+                edge_falloff=scenario.edge_falloff,
+                outlier_scale=scenario.outlier_scale,
+                tolerance=tolerance,
+                max_evaluations=scenario.solver_max_evaluations
+            ),
+            bounds=self.profile.distortion_bounds,
         )
 
         def ba_args(fit_model: str, start: dict, title: str) -> dict:
@@ -852,8 +843,13 @@ class MultiviewCalibrationTool:
             )
 
             cov_intr = synth_intr
+
             if fit_model == model:
-                cov_intr = self._intrinsics_prior(prior_intr, scenario.fix_aspect_ratio, fallback=synth_intr)
+
+                # the rig's covariance if usable (same shape and f and pp estimated)
+                if (prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
+                        and valid_prior(prior_intr)):
+                    cov_intr = np.asarray(prior_intr, dtype=np.float64)
 
             cov_extr = prior_extr if prior_extr is not None else synth_extr
 
@@ -887,20 +883,6 @@ class MultiviewCalibrationTool:
         """
         coeffs = dist_coeffs_names(model)
         return len(coeffs) > 4 and coeffs[:4] == dist_coeffs_names('simple')
-
-    @staticmethod
-    def _intrinsics_prior(prior_intr, fix_aspect_ratio: bool, fallback: np.ndarray) -> np.ndarray:
-        """
-        Real intrinsics covariance (in the BA's layout) if usable, otherwise the fallback.
-        """
-        if prior_intr is None or not valid_prior(prior_intr):
-            return fallback
-
-        cov = np.asarray(prior_intr)
-        if fix_aspect_ratio:
-            cov = reduce_intrinsics_covariance(cov)     # [fx, fy, ...] -> [f, ...]
-
-        return cov if cov.shape == fallback.shape else fallback
 
     @staticmethod
     def _retry_from_barrel_k1(scenario: RefineSettings, D0: np.ndarray, ba_args: dict,
@@ -963,8 +945,6 @@ class MultiviewCalibrationTool:
                     f"(BIC gain {gain:.0f} <= {threshold:.0f}).")
 
         simple = dict(simple, D_opt=D_padded)
-        if simple.get('covariance_intrinsics') is not None:
-            simple['covariance_intrinsics'] = pad_intrinsics_covariance(simple['covariance_intrinsics'], nb_extra)
 
         return success, simple
 
