@@ -756,6 +756,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._K_stack = xp.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
         self._T_stack = xp.concatenate([self._T_stack, camera.T[None, ...]], axis=0)
+        self._T_c2w_stack = xp.concatenate([self._T_c2w_stack, camera.T_c2w[None, ...]], axis=0)
         self._P_stack = xp.concatenate([self._P_stack, camera.P[None, ...]], axis=0)
         self._conv_point_cache = None
         self._depths_cache = None
@@ -800,6 +801,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         self._K_stack = _del(self._K_stack)
         self._T_stack = _del(self._T_stack)
+        self._T_c2w_stack = _del(self._T_c2w_stack)
         self._P_stack = _del(self._P_stack)
         self._D_stack = _del(self._D_stack)
         self._conv_point_cache = None
