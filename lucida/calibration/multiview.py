@@ -180,7 +180,7 @@ class MultiviewCalibrationTool:
             cam_idx: int,
             frame_idx: int,
             detection: Union[Detection, np.ndarray],
-            min_area=0.1  # 10% of a grid cell
+            min_area: float = 0.1   # % of weighted image area
         ) -> bool:
         """
         Registers a detection for a specific camera and frame.
