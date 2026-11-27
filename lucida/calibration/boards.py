@@ -43,6 +43,11 @@ class ChessBoard:
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
 
+    @property
+    def black_parity(self) -> int:
+        """Square (r, c) is black when (r + c) % 2 == black_parity (0: the top-left square is black)"""
+        return 0
+
     def __repr__(self) -> str:
         return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
                 f" (dims=[{self.width:.2f}, {self.height:.2f}], squares={self.square_length:.2f})>")
@@ -61,7 +66,7 @@ class ChessBoard:
         for r in range(display_rows):
             line_content = ""
             for c in range(display_cols):
-                is_black = (r + c) % 2 == 0
+                is_black = (r + c) % 2 == self.black_parity
                 line_content += self._repr_char(is_black)
 
             if truncated_c:
@@ -181,8 +186,14 @@ class CharucoBoard(ChessBoard):
             marker_size: int = 4,
             margin: int = 1,
             padding: int = 1,  # black margin inside the markers (i.e. OpenCV's borderBits)
+            marker_length: Optional[float] = None,  # override the derived marker length
+            legacy: bool = False,   # old OpenCV layout (pre-4.6)
+            first_id: int = 0,      # id of first marker (e.g. several boards from one dictionary)
     ):
         super().__init__(rows, cols, square_length)
+
+        self.legacy = legacy
+        self.first_id = first_id
 
         self.markers_size = max(1, marker_size)
         self.margin = max(0, margin)
@@ -193,9 +204,10 @@ class CharucoBoard(ChessBoard):
         mk_l_bits = self.markers_size + padding * 2
         sq_l_bits = mk_l_bits + self.margin * 2
 
-        self.marker_length = mk_l_bits / sq_l_bits * self.square_length
+        self._given_marker_length = marker_length is not None
+        self.marker_length = marker_length if self._given_marker_length else mk_l_bits / sq_l_bits * self.square_length
 
-        dict_size = next(s for s in self.all_dict_sizes if s >= self.rows * self.cols)
+        dict_size = next(s for s in self.all_dict_sizes if s >= self.first_id + self.rows * self.cols)
         self.dict_name = f'DICT_{self.markers_size}X{self.markers_size}_{dict_size}'
 
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dict_name))
@@ -204,7 +216,12 @@ class CharucoBoard(ChessBoard):
         return (f"<{self.__class__.__name__} {self.rows}x{self.cols}"
                 f" (dims=[{self.width:.2f}, {self.height:.2f}],"
                 f" squares={self.square_length:.2f},"
-                f" markers={self.marker_length:.3f})>")
+                f" markers={self.marker_length:.3f}"
+                f"{', legacy' if self.legacy else ''}{f', first_id={self.first_id}' if self.first_id else ''})>")
+
+    @property
+    def black_parity(self) -> int:
+        return int(self.legacy and self.rows % 2 == 0)
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '
@@ -214,10 +231,16 @@ class CharucoBoard(ChessBoard):
         return CharucoDetector(self)
 
     def to_opencv(self) -> cv2.aruco.CharucoBoard:
-        return cv2.aruco.CharucoBoard((self.cols, self.rows),  # number of chessboard squares in x and y directions
-                                      self.square_length,  # chessboard square side length (real world units)
-                                      self.marker_length,  # marker side length (same unit as square_length)
-                                      self.aruco_dict)
+        board = cv2.aruco.CharucoBoard(
+            (self.cols, self.rows),   # number of chessboard squares in x and y directions
+            self.square_length,       # chessboard square side length (real world units)
+            self.marker_length,       # marker side length (same unit as square_length)
+            self.aruco_dict,
+            np.arange(self.first_id, self.first_id + self.rows * self.cols // 2)
+        )
+        board.setLegacyPattern(self.legacy)
+
+        return board
 
     def to_array(self, square_size_px: Optional[int] = None) -> np.ndarray:
         side_pixels = self.markers_size + 2 * self.padding + 2 * self.margin
@@ -232,6 +255,10 @@ class CharucoBoard(ChessBoard):
         d['marker_size'] = self.markers_size
         d['margin'] = self.margin
         d['padding'] = self.padding
+        if self._given_marker_length:
+            d['marker_length'] = self.marker_length
+        d['legacy'] = self.legacy
+        d['first_id'] = self.first_id
         return d
 
     @classmethod
@@ -241,6 +268,9 @@ class CharucoBoard(ChessBoard):
             marker_size=data.get('marker_size', 4),
             margin=data.get('margin', 1),
             padding=data.get('padding', 1),
+            marker_length=data.get('marker_length'),
+            legacy=data.get('legacy', False),
+            first_id=data.get('first_id', 0),
         )
 
 
@@ -317,16 +347,15 @@ def generate_board_svg(
         marker_length_mm = board.marker_length
         markers_dictionary = board.aruco_dict
 
-        mk_l_bits = marker_bits + 2
+        mk_l_bits = marker_bits + 2 * board.padding
+        # Markers are whole bits, the square needn't be (a given marker_length): the white margin takes the rest
         sq_l_bits = sq_l_w / marker_length_mm * mk_l_bits
-        if not int(sq_l_bits) == sq_l_bits:
-            raise AssertionError('Error creating board svg :(')  # TODO make sure this never happens :(
-        else:
-            sq_l_bits = int(sq_l_bits)
+        if np.isclose(sq_l_bits, round(sq_l_bits), rtol=0, atol=1e-6):     # float rounding (0.05 / 0.04 * 8)
+            sq_l_bits = round(sq_l_bits)
 
         # Ratios to convert between world units and bits
         w2bits = sq_l_bits / sq_l_w
-        margin = int((sq_l_bits - mk_l_bits) / 2)
+        margin = (sq_l_bits - mk_l_bits) / 2
 
     else:
         # For classic chessboard, no markers so 1 'bit' = 1 entire square
@@ -335,7 +364,7 @@ def generate_board_svg(
         w2bits = 1.0 / sq_l_w  # 1 mm = 1 / sq_l_w bits
         margin = 0
 
-    chessboard_arr = (~np.indices((board_rows, board_cols)).sum(axis=0) % 2).astype(bool)
+    chessboard_arr = np.indices((board_rows, board_cols)).sum(axis=0) % 2 == board.black_parity
 
     A4_mm = np.array([210, 297])
     A4_size_bits = A4_mm * w2bits
@@ -534,7 +563,8 @@ def generate_board_svg(
             # Add Aruco markers
             cc, rr = np.where(~chessboard_arr)
             for i, rc in enumerate(zip(rr, cc)):
-                marker = markers_dictionary.generateImageMarker(i, mk_l_bits, mk_l_bits).astype(bool)
+                marker = markers_dictionary.generateImageMarker(board.first_id + i, mk_l_bits, mk_l_bits,
+                                                                borderBits=board.padding).astype(bool)
                 py, px = np.where(marker)
                 svg_content.append(f'        <g id="{i}">')
 
