@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "lucida"
-version = "0.9.0"
+version = "0.9.9"
 description = "A precision multi-camera calibration and geometry toolkit."
 readme = "README.md"
 requires-python = ">=3.9"
