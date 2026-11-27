@@ -11,7 +11,6 @@ from lucida.geometry.backend import xp
 from lucida.core.camera_rig import CameraRig
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
@@ -93,12 +92,7 @@ class MultiviewCalibrationTool:
 
         self.calibration_board = calibration_board
 
-        if type(self.calibration_board) == CharucoBoard:
-            self.detectors = [CharucoDetector(calibration_board) for _ in range(self._nb_cameras)]
-        elif type(self.calibration_board) == ChessBoard:
-            self.detectors = [ChessboardDetector(calibration_board) for _ in range(self._nb_cameras)]
-        else:
-            raise AttributeError('Unknown board type!')
+        self.detectors = [calibration_board.get_detector() for _ in range(self._nb_cameras)]
 
         self.coverage_monitors = [CoverageMonitor(grid_cells=20, image_size=cam.image_size) for cam in self.rig]
         self._min_new_area = -1.0

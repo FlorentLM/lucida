@@ -7,7 +7,6 @@ from scipy import stats
 from lucida.geometry.backend import xp
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.profiles import Profile
 from lucida.calibration.calib_commons import (
     solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection, search_focal
@@ -46,12 +45,7 @@ class MonocularCalibrationTool:
         self.camera = camera
         self.calibration_board = calibration_board
 
-        if type(self.calibration_board) == CharucoBoard:
-            self.detector = CharucoDetector(self.calibration_board)
-        elif type(self.calibration_board) == ChessBoard:
-            self.detector = ChessboardDetector(self.calibration_board)
-        else:
-            raise AttributeError('Unknown board type!')
+        self.detector = self.calibration_board.get_detector()
 
         self.coverage_monitor = CoverageMonitor(grid_cells=20, image_size=self.camera.image_size)
 
@@ -362,7 +356,7 @@ class MonocularCalibrationTool:
         points2d_clean = self._current_detection.detected_points
         ids_clean = self._current_detection.detected_ids
 
-        if type(self.calibration_board) == CharucoBoard:
+        if isinstance(self.calibration_board, CharucoBoard):
             if self.calibration_board.to_opencv().checkCharucoCornersCollinear(ids_clean):
                 self._pose_valid = False
                 return False

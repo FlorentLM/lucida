@@ -9,7 +9,6 @@ import numpy as np
 
 from lucida import CameraRig, CameraModel, Extrinsics, Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.detectors import ChessboardDetector, CharucoDetector
 from lucida.calibration.monocular import MonocularCalibrationTool
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.profiles import Profile
@@ -220,14 +219,6 @@ def init_session(
     return rig, work_dir, videos_ordered, board_ref, profile_ref
 
 
-def _detector(board: Board):
-    if isinstance(board, CharucoBoard):
-        return CharucoDetector(board)
-    if isinstance(board, ChessBoard):
-        return ChessboardDetector(board)
-    raise TypeError(f'Unknown board type: {type(board)}')
-
-
 def calibrate_intrinsics(
         rig: 'CameraRig',
         board: Board,
@@ -251,7 +242,7 @@ def calibrate_intrinsics(
     # TODO: Maybe would be good to make sure videos order is correct
 
     tools = [MonocularCalibrationTool(cam, board, min_samples=min_samples, profile=profile) for cam in rig]
-    detector = _detector(board)
+    detector = board.get_detector()
 
     refining = np.zeros(len(rig), dtype=bool)
     best_err = np.full(len(rig), np.inf)
@@ -382,7 +373,7 @@ def calibrate_extrinsics(
         trust_intrinsics = all(cam.intrinsics.covariance is not None for cam in rig)
 
     tool = MultiviewCalibrationTool(rig, board, anchor_cam=anchor, min_samples=min_samples, profile=profile)
-    detector = _detector(board)
+    detector = board.get_detector()
     min_shared = int(tool.profile.multiview.min_shared_samples) if len(rig) > 1 else 0
 
     with MultiVideoCapture(videos) as reader:

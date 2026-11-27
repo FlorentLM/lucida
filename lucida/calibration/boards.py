@@ -129,6 +129,10 @@ class ChessBoard:
     def to_opencv(self):
         raise NotImplementedError()
 
+    def get_detector(self):
+        from lucida.calibration.detectors import ChessboardDetector
+        return ChessboardDetector(self)
+
     def to_array(self, square_size_px: Optional[int] = None) -> np.ndarray:
         s = square_size_px if square_size_px else 1
         return ((np.indices((self.rows * s, self.cols * s)) // s).sum(axis=0) % 2).astype(np.uint8) * 255
@@ -204,6 +208,10 @@ class CharucoBoard(ChessBoard):
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else ' ' + '□' + ' '
+
+    def get_detector(self):
+        from lucida.calibration.detectors import CharucoDetector
+        return CharucoDetector(self)
 
     def to_opencv(self) -> cv2.aruco.CharucoBoard:
         return cv2.aruco.CharucoBoard((self.cols, self.rows),  # number of chessboard squares in x and y directions
@@ -302,7 +310,7 @@ def generate_board_svg(
     board_cols = board.cols
     sq_l_w = board.square_length
 
-    is_charuco = type(board) == CharucoBoard
+    is_charuco = isinstance(board, CharucoBoard)
 
     if is_charuco:
         marker_bits = board.markers_size
