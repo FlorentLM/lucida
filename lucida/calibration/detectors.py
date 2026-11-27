@@ -308,7 +308,7 @@ class CharucoDetector(ChessboardDetector):
             if neighbours.any():
                 xy = points.reshape(-1, 2)
                 spacing = np.linalg.norm(xy[:, None] - xy[None], axis=-1)[neighbours].min()
-                win = int(np.clip(0.12 * spacing, 3, 25))
+                win = int(np.clip(0.3 * spacing, 5, 13))
             else:
                 win = self._win_size[0]
 
