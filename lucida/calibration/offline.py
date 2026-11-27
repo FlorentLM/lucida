@@ -273,8 +273,8 @@ def calibrate_intrinsics(
 
                 for i, tool in enumerate(tools):
 
-                    detection = detector.detect(frame=frames[i], K=rig[i].K, D=rig[i].D,
-                                                 refine_markers=True, refine_points=True)
+                    K, D = (rig[i].K, rig[i].D) if rig[i].distortion_model != 'fisheye' else (None, None)
+                    detection = detector.detect(frame=frames[i], K=K, D=D, refine_markers=True, refine_points=True)
                     if detection.valid:
                         if tool.register_detection(detection):
                             if not refining[i]:
@@ -397,8 +397,9 @@ def calibrate_extrinsics(
                     continue
 
                 for cam_idx, frame in enumerate(frames):
-                    detection = detector.detect(frame=frame, K=rig[cam_idx].K, D=rig[cam_idx].D,
-                                                 refine_markers=True, refine_points=True)
+                    cam = rig[cam_idx]
+                    K, D = (cam.K, cam.D) if cam.distortion_model != 'fisheye' else (None, None)
+                    detection = detector.detect(frame=frame, K=K, D=D, refine_markers=True, refine_points=True)
                     if detection.valid:
                         tool.register_detection(cam_idx, frame_idx, detection)
                 tool.flush(frame_idx)  # all cameras have been read for this frame

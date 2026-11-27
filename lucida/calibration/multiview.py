@@ -224,7 +224,8 @@ class MultiviewCalibrationTool:
             points2d=image_points_subset,
             K=cam.K,
             D=cam.D,
-            refine_method='VVS'
+            refine_method='VVS',
+            distortion_model=cam.distortion_model
         )
 
         if not pose_success:

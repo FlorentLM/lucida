@@ -291,7 +291,12 @@ class PointsCalibrationTool:
         if len(points3d) < self._min_pnp_points:
             return None, np.inf
 
-        success, T, metrics = solve_pnp(points3d, points2d, K, D, refine_method='LM')
+        success, T, metrics = solve_pnp(
+            points3d, points2d,
+            K, D,
+            refine_method='LM',
+            distortion_model=self.rig.distortion_model
+        )
         if not success:
             return None, np.inf
 

@@ -3,8 +3,10 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 from lucida.geometry.backend import xp, ArrayLike
-from lucida.geometry import (project_full, reprojection_metrics, compose_transform_matrix, transform_points,
-                             rotation_matrix, rotation_vector, flip_rotation_180)
+from lucida.geometry import (
+    project_full, reprojection_metrics, compose_transform_matrix, transform_points, rotation_matrix,
+    rotation_vector, flip_rotation_180, undistort_points
+)
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 
 if TYPE_CHECKING:
@@ -127,17 +129,17 @@ PNP_OUTLIER_MEDIAN_FACTOR = 5.0 # this x mdeian
 PNP_OUTLIER_MAX_ROUNDS = 3
 
 
-def _pnp_point_errors(points3d, points2d, rvec, tvec, K, D) -> np.ndarray:
+def _pnp_point_errors(points3d, points2d, rvec, tvec, K, D, model) -> np.ndarray:
     """
     Per-point reprojection error (px), inf for points that do not project.
     """
     T = compose_transform_matrix(xp.asarray(rvec).squeeze(), xp.asarray(tvec).squeeze())
-    reproj = np.asarray(project_full(xp.asarray(points3d), T, xp.asarray(K), xp.asarray(D)), dtype=np.float64)
+    reproj = np.asarray(project_full(xp.asarray(points3d), T, xp.asarray(K), xp.asarray(D), model), dtype=np.float64)
     errors = np.linalg.norm(reproj - points2d, axis=-1)
     return np.where(np.isfinite(errors), errors, np.inf)
 
 
-def _solve_pnp_once(points3d, points2d, K, D, test_planar_ambiguity: bool):
+def _solve_pnp_once(points3d, points2d, K, D, model, test_planar_ambiguity: bool):
     """
     IPPE, then SQPNP, then iterative, + planar flip test.
     """
@@ -155,8 +157,8 @@ def _solve_pnp_once(points3d, points2d, K, D, test_planar_ambiguity: bool):
         rvec_xp = xp.asarray(rvec).squeeze()
         rvec_flip = np.asarray(rotation_vector(flip_rotation_180(rotation_matrix(rvec_xp))))
 
-        err_init = _pnp_point_errors(points3d, points2d, rvec, tvec, K, D)
-        err_flip = _pnp_point_errors(points3d, points2d, rvec_flip, tvec, K, D)
+        err_init = _pnp_point_errors(points3d, points2d, rvec, tvec, K, D, model)
+        err_flip = _pnp_point_errors(points3d, points2d, rvec_flip, tvec, K, D, model)
 
         # Flipped pose must keep as many points in view
         valid_init, valid_flip = np.isfinite(err_init), np.isfinite(err_flip)
@@ -178,7 +180,8 @@ def solve_pnp(
         D: Optional[ArrayLike],
         refine_method: Optional[Literal['VVS', 'LM', 'none']] = None,
         test_planar_ambiguity: bool = True,
-        reject_outliers: bool = True
+        reject_outliers: bool = True,
+        distortion_model: Union['DistortionModel', str] = 'standard'
     ) -> Tuple[bool, Optional[xp.ndarray], Optional[dict]]:
     """
     A robust wrapper for solvePnP.
@@ -228,9 +231,24 @@ def solve_pnp(
 
     points3d = points3d.reshape(-1, 3)
     points2d = points2d.reshape(-1, 2)
+
+    obj_all, img_all, D_all = points3d, points2d, D
+    usable = np.ones(len(points3d), dtype=bool)
+
+    model = distortion_model
+    if distortion_model == 'fisheye':
+        # For fisheye undistort to pinhole view first (cv PnP only works for polynomial models)
+        points2d = np.asarray(undistort_points(xp.asarray(points2d, dtype=xp.float64), xp.asarray(K, dtype=xp.float64),
+                                               xp.asarray(D, dtype=xp.float64), 'fisheye'), dtype=np.float32)
+        usable = np.isfinite(points2d).all(axis=1)
+        if usable.sum() < 4:
+            return False, None, None
+
+        points3d, points2d, D, model = points3d[usable], points2d[usable], np.zeros(5, dtype=np.float32), 'standard'
+
     n = len(points3d)
 
-    solution = _solve_pnp_once(points3d, points2d, K, D, test_planar_ambiguity)
+    solution = _solve_pnp_once(points3d, points2d, K, D, model, test_planar_ambiguity)
     if solution is None:
         return False, None, None
     best_rvec, best_tvec = solution
@@ -240,14 +258,14 @@ def solve_pnp(
     if reject_outliers:
         min_inliers = max(4, int(np.ceil(0.5 * n)))
         for _ in range(PNP_OUTLIER_MAX_ROUNDS):
-            errors = _pnp_point_errors(points3d, points2d, best_rvec, best_tvec, K, D)
+            errors = _pnp_point_errors(points3d, points2d, best_rvec, best_tvec, K, D, model)
             reference = errors[inliers & np.isfinite(errors)]
             if reference.size == 0:
                 break
             new_inliers = errors <= max(PNP_OUTLIER_MIN_PX, PNP_OUTLIER_MEDIAN_FACTOR * float(np.median(reference)))
             if new_inliers.sum() < min_inliers or np.array_equal(new_inliers, inliers):
                 break
-            solution = _solve_pnp_once(points3d[new_inliers], points2d[new_inliers], K, D, test_planar_ambiguity)
+            solution = _solve_pnp_once(points3d[new_inliers], points2d[new_inliers], K, D, model, test_planar_ambiguity)
             if solution is None:
                 break
             best_rvec, best_tvec = solution
@@ -269,12 +287,16 @@ def solve_pnp(
         except (cv2.error, AttributeError, KeyError):
             pass
 
-    T_final = compose_transform_matrix(xp.asarray(best_rvec).squeeze(), xp.asarray(best_tvec).squeeze())
-    final_reproj = project_full(xp.asarray(points3d[inliers]), T_final, xp.asarray(K), xp.asarray(D))
+    inliers_all = np.zeros(len(obj_all), dtype=bool)
+    inliers_all[usable] = inliers
 
-    metrics_dict_final = reprojection_metrics(xp.asarray(points2d[inliers]), final_reproj)
-    metrics_dict_final['inliers'] = inliers
-    metrics_dict_final['nb_outliers'] = int(n - inliers.sum())
+    T_final = compose_transform_matrix(xp.asarray(best_rvec).squeeze(), xp.asarray(best_tvec).squeeze())
+    final_reproj = project_full(xp.asarray(obj_all[inliers_all]), T_final, xp.asarray(K), xp.asarray(D_all),
+                                distortion_model)
+
+    metrics_dict_final = reprojection_metrics(xp.asarray(img_all[inliers_all]), final_reproj)
+    metrics_dict_final['inliers'] = inliers_all
+    metrics_dict_final['nb_outliers'] = int(len(obj_all) - inliers_all.sum())
 
     return True, T_final, metrics_dict_final
 
@@ -459,15 +481,55 @@ def calibrate_camera(
                         success=False,
                         error_message=f"A view has {len(img)} image points for {len(obj)} point ids.")
 
-            (component_rms, K_new, D_new, rvecs, tvecs,
-             std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
-                objectPoints=object_points_stack,
-                imagePoints=image_points_stack,
-                imageSize=image_size_wh,
-                cameraMatrix=K.copy() if K is not None else None,
-                distCoeffs=D.copy() if D is not None else None,
-                flags=calib_flags
-            )
+
+            if distortion_model == 'fisheye':
+                # cv2.fisheye has no aspect ratio flag and no std devs
+                guess = K is not None and D is not None
+
+                flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
+
+                if guess:
+                    flags |= cv2.fisheye.CALIB_USE_INTRINSIC_GUESS
+
+                _, K_new, D_new, rvecs, tvecs = cv2.fisheye.calibrate(
+                    objectPoints=[o.reshape(-1, 1, 3).astype(np.float64) for o in object_points_stack],
+                    imagePoints=[i.astype(np.float64) for i in image_points_stack],
+                    image_size=tuple(int(v) for v in image_size_wh),
+                    K=K.astype(np.float64).copy() if guess else None,
+                    D=np.resize(D.astype(np.float64).ravel(), 4).reshape(4, 1) if guess else None,
+                    flags=flags,
+                    criteria=(cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
+                )
+
+                std_intr = None
+
+                errors = []
+                for obj, img, r, t in zip(object_points_stack, image_points_stack, rvecs, tvecs):
+                    T = compose_transform_matrix(xp.asarray(r.ravel()), xp.asarray(t.ravel()))
+
+                    reproj = project_full(
+                        xp.asarray(obj, dtype=xp.float64),
+                        T,
+                        xp.asarray(K_new),
+                        xp.asarray(D_new.ravel()),
+                        'fisheye'
+                        )
+
+                    errors.append(np.linalg.norm(np.asarray(reproj) - img.reshape(-1, 2), axis=-1))
+
+                pve_opencv = np.array([np.sqrt(np.mean(e ** 2)) for e in errors]) / np.sqrt(2.0)
+                component_rms = np.sqrt(np.mean(np.concatenate(errors) ** 2)) / np.sqrt(2.0)
+
+            else:
+                (component_rms, K_new, D_new, rvecs, tvecs,
+                 std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
+                    objectPoints=object_points_stack,
+                    imagePoints=image_points_stack,
+                    imageSize=image_size_wh,
+                    cameraMatrix=K.copy() if K is not None else None,
+                    distCoeffs=D.copy() if D is not None else None,
+                    flags=calib_flags
+                )
         else:
             # TODO: Support more calibration objects
             return CalibrateCameraResult(
@@ -475,7 +537,7 @@ def calibrate_camera(
 
         # OpenCV's output shapes can vary
         D_new = np.asarray(D_new, dtype=np.float64).ravel()
-        std_intr = np.asarray(std_intr, dtype=np.float64).ravel()
+        std_intr = np.asarray(std_intr, dtype=np.float64).ravel() if std_intr is not None else None
 
         # Check for invalid results
         invalid_vals = not (np.isfinite(K_new).all() and np.isfinite(D_new).all())
@@ -487,14 +549,14 @@ def calibrate_camera(
             return CalibrateCameraResult(
                 success=False, error_message="Calibration resulted in an invalid camera matrix.")
 
-        # Sanity checks for lens distortion (NOT suitable for fisheye) # TODO: support fisheye here
+        # Sanity checks for lens distortion (fisheye: k1, k2 only)
         absurd_distortion = False
         reason = ''
         d_abs = np.abs(D_new)
 
         # TODO: Use DistortionModel and act accordingly
 
-        if len(d_abs) >= 4 and (d_abs[2] > 0.5 or d_abs[3] > 0.5):
+        if distortion_model != 'fisheye' and len(d_abs) >= 4 and (d_abs[2] > 0.5 or d_abs[3] > 0.5):
             # Tangential distortion should always be small for a well-centered lens
             # so |p1| > 0.5 or |p2| > 0.5 is almost certainly wrong
             # TODO: This is not true if the image has been cropped...
@@ -518,10 +580,13 @@ def calibrate_camera(
             return CalibrateCameraResult(success=False, error_message=error_message)
 
         # looks like some OpenCV versions return std vectors of a different size? idk
-        nb_intr_coeffs = 4 + len(D_new)  # 4 K coeffs + number of D coeffs
-        std_clean = np.zeros(nb_intr_coeffs, dtype=np.float64)
-        std_clean[:min(len(std_intr), nb_intr_coeffs)] = std_intr[:min(len(std_intr), nb_intr_coeffs)]
-        std_clean = xp.asarray(std_clean)
+        std_clean = None
+
+        if std_intr is not None:
+            nb_intr_coeffs = 4 + len(D_new)  # 4 K coeffs + number of D coeffs
+            std_clean = np.zeros(nb_intr_coeffs, dtype=np.float64)
+            std_clean[:min(len(std_intr), nb_intr_coeffs)] = std_intr[:min(len(std_intr), nb_intr_coeffs)]
+            std_clean = xp.asarray(std_clean)
 
         # Error conversion:
         # OpenCV returns the Component RMS (divides by 2N), but we want the Euclidean RMS (divides by N)

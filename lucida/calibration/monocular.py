@@ -377,7 +377,8 @@ class MonocularCalibrationTool:
             points2d=points2d_clean,
             K=self.camera.K,
             D=self.camera.D,
-            refine_method='VVS'
+            refine_method='VVS',
+            distortion_model=self.camera.distortion_model
         )
 
         if success:
