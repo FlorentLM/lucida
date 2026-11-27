@@ -532,6 +532,26 @@ def project_full(
 
 
 @jit
+def homography_jacobian(
+        H: xp.ndarray,
+        points: xp.ndarray
+) -> xp.ndarray:
+    """
+    Jacobian of a homography at points (its local affine part).
+
+    Args:
+        H: Homographies (..., 3, 3)
+        points: 2D points (..., 2)
+
+    Returns:
+        d(mapped point) / d(point) (..., 2, 2)
+    """
+    p = (H @ homogenize(points)[..., None])[..., 0]
+    u = dehomogenize(p)
+    return (H[..., :2, :2] - u[..., :, None] * H[..., 2:3, :2]) / p[..., 2:3, None]
+
+
+@jit
 def project_linear(
         points_world: xp.ndarray,
         T_w2c: xp.ndarray,
