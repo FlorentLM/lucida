@@ -1,9 +1,8 @@
 import logging
 from collections import deque
-from typing import Union, Optional, Sequence
+from typing import Union, Optional
 import cv2
 import numpy as np
-from scipy import stats
 from lucida.geometry.backend import xp
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
@@ -78,66 +77,6 @@ class MonocularCalibrationTool:
         status = 'Init' if np.isinf(self.intrinsics_rmse_per_view).any() else f'RMS={self.camera.intrinsics.rms:.3f}'
         return (f"<{self.__class__.__name__} "
                 f"(cam='{self.camera.name}', samples={self.sample_count}/{self.max_samples}, {status})>")
-
-    def _check_new_rmse(self, rmse_per_view: Sequence[float], p_thresh: float = 0.05, ci_thresh: float = 0.95) -> bool:
-        """
-        Tests if the new calibration errors are significantly better.
-        """
-        rmse_new = np.atleast_1d(rmse_per_view)
-        rmse_curr = self.intrinsics_rmse_per_view
-
-        # if current is infinite (uninitialised), new is for sure better
-        if np.isinf(rmse_curr).any():
-            return True
-
-        mean_new, se_new, l_new = np.mean(rmse_new), stats.sem(rmse_new), len(rmse_new)
-        mean_prev, se_prev, l_prev = np.mean(rmse_curr), stats.sem(rmse_curr), len(rmse_curr)
-
-        # Cumulative scores: index 0 = new, index 1 = current
-        scores = np.zeros(2, dtype=np.uint8)
-
-        # T-test to compare means (accuracy)
-        t_stat, p_value = stats.ttest_ind(rmse_new, rmse_curr, equal_var=False)
-
-        if mean_new < mean_prev:
-            scores[0] += 1
-        else:
-            scores[1] += 1
-
-        # If means are significantly different (p < 0.05), take smallest, done
-        if p_value < p_thresh:
-            return scores[0] > scores[1]
-
-        # Standard error (stability)
-        if se_new < se_prev:
-            scores[0] += 1
-        else:
-            scores[1] += 1
-
-        # Confidence interval (consistency)
-        ci_new = stats.t.interval(ci_thresh, l_new - 1, loc=mean_new, scale=se_new)
-        ci_prev = stats.t.interval(ci_thresh, l_prev - 1, loc=mean_prev, scale=se_prev)
-
-        ci_new_spread = ci_new[1] - ci_new[0]
-        ci_prev_spread = ci_prev[1] - ci_prev[0]
-
-        # Check overlap
-        overlapping = not (ci_new[1] < ci_prev[0] or ci_prev[1] < ci_new[0])
-
-        if overlapping:
-            # If they overlap, pick the tighter spread
-            if ci_new_spread < ci_prev_spread:
-                scores[0] += 1
-            else:
-                scores[1] += 1
-        else:
-            # If they don't overlap, pick the lower upper-bound
-            if ci_new[1] < ci_prev[0]:
-                scores[0] += 1
-            else:
-                scores[1] += 1
-
-        return scores[0] > scores[1]
 
     def register_detection(
             self,
@@ -266,17 +205,10 @@ class MonocularCalibrationTool:
 
         new_rms_per_view = calib_results.rms_per_view
 
-        update = False
 
-        # if we don't have a valid calibration yet, take it
-        if not self.camera.intrinsics.is_set or np.isinf(self.intrinsics_rmse_per_view).any():
-            update = True
-            logger.info(f"[{self.camera.name}] Computed initial intrinsics.")
-
-        # or if the new result is better
-        elif self._check_new_rmse(new_rms_per_view):
-            update = True
-            logger.info(f"[{self.camera.name}] Updated intrinsics (Better RMSE/Stability).")
+        update = True
+        first = not self.camera.intrinsics.is_set or np.isinf(self.intrinsics_rmse_per_view).any()
+        logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
 
         checks = self.profile.sanity_checks
 
