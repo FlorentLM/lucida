@@ -303,6 +303,8 @@ def solve_pnp(
     return True, T_final, metrics_dict_final
 
 
+CALIB_CRITERIA = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
+
 FOCAL_SEARCH_FOVS = np.geomspace(0.5, 170.0, 60)   # horizontal FOVs tried (degrees)
 FOCAL_SEARCH_CENTRAL = 0.5                         # keep points within this fraction of the half diagonal
 FOCAL_SEARCH_TOLERANCE = 0.1                       # relative RMS slack defining 'f_range'
@@ -512,7 +514,7 @@ def calibrate_camera(
                 K=K.astype(np.float64).copy() if guess else None,
                 D=np.resize(D.astype(np.float64).ravel(), 4).reshape(4, 1) if guess else None,
                 flags=flags,
-                criteria=(cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
+                criteria=CALIB_CRITERIA
             )
 
             std_intr = None
@@ -542,7 +544,8 @@ def calibrate_camera(
                 imageSize=image_size_wh,
                 cameraMatrix=K.copy() if K is not None else None,
                 distCoeffs=D.copy() if D is not None else None,
-                flags=calib_flags
+                flags=calib_flags,
+                criteria=CALIB_CRITERIA
             )
 
         # OpenCV's output shapes can vary
