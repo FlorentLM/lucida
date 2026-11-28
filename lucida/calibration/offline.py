@@ -224,7 +224,7 @@ def calibrate_intrinsics(
         board: Board,
         videos: Sequence[Union[str, Path]],
         min_samples: Optional[int] = None,
-        min_coverage: float = 75.0,
+        min_coverage: float = 60.0,
         step: int = 1,
         stabilize: int = 500,
         profile: Optional[Profile] = None,
@@ -234,19 +234,22 @@ def calibrate_intrinsics(
     Runs per-camera intrinsics calibration over pre-recorded videos
     The rig is refined in place.
 
+    Views are collected until every camera has min_samples views covering min_coverage of its image and none has
+    gained coverage for 'stabilize' frames (or the videos end). Each camera is then solved once (on all its views).
+
     min_samples: Overrides the profile's [monocular] min_samples
 
     on_progress(frame_idx, cams), if given, is called periodically with one
-    dict per camera: {name, state ('collecting'/'refining'), coverage, error}.
+    dict per camera: {name, state ('collecting'/'covered'), coverage}.
     """
     # TODO: Maybe would be good to make sure videos order is correct
 
     tools = [MonocularCalibrationTool(cam, board, min_samples=min_samples, profile=profile) for cam in rig]
     detector = board.get_detector()
 
-    refining = np.zeros(len(rig), dtype=bool)
-    best_err = np.full(len(rig), np.inf)
-    stale = np.zeros(len(rig), dtype=np.uint32)
+    covered = np.zeros(len(rig), dtype=bool)        # enough views and coverage for the solve
+    best_coverage = np.zeros(len(rig))
+    stale = np.zeros(len(rig), dtype=np.uint32)     # frames since the coverage last grew (by a point)
 
     with MultiVideoCapture(videos) as reader:
         frame_idx = 0
@@ -259,42 +262,28 @@ def calibrate_intrinsics(
                     frame_idx += 1
                     continue
 
-                stable = True
-                any_refining = False
-
                 for i, tool in enumerate(tools):
 
                     K, D = (rig[i].K, rig[i].D) if rig[i].distortion_model != 'fisheye' else (None, None)
                     detection = detector.detect(frame=frames[i], K=K, D=D, refine_markers=True, refine_points=True)
                     if detection.valid:
-                        if tool.register_detection(detection):
-                            if not refining[i]:
-                                stable = False
-                                if tool.current_coverage >= min_coverage and tool.sample_count >= tool.min_samples:
-                                    refining[i] = True
-                            else:
-                                any_refining = True
-                                stale[i] += step
-                                if (frame_idx // step) % 25 == 0:
-                                    tool.compute_intrinsics(keep_samples=True)
-                                    err = np.nanmean(tool.intrinsics_rmse_per_view)
-                                    if err < best_err[i]:
-                                        best_err[i], stale[i] = err, 0
-                                    elif stale[i] < stabilize:
-                                        stable = False
-                    elif refining[i]:
-                        stale[i] += step
+                        tool.register_detection(detection)
+
+                    stale[i] += step
+                    if tool.current_coverage >= best_coverage[i] + 1.0:
+                        best_coverage[i], stale[i] = tool.current_coverage, 0
+                    covered[i] = tool.current_coverage >= min_coverage and tool.sample_count >= tool.min_samples
 
                 if on_progress is not None and frame_idx > 0 and (frame_idx // step) % 10 == 0:
                     cams = [{
                         'name': rig[i].name,
-                        'state': 'refining' if refining[i] else 'collecting',
+                        'state': 'covered' if covered[i] else 'collecting',
                         'coverage': tools[i].current_coverage,
-                        'error': None if np.isinf(best_err[i]) else float(best_err[i]),
                     } for i in range(len(rig))]
                     on_progress(frame_idx, cams)
 
-                if stable and any_refining:
+                # Every camera covered, and none still gaining coverage
+                if covered.all() and (stale >= stabilize).all():
                     break
                 frame_idx += 1
         except KeyboardInterrupt:
@@ -310,9 +299,7 @@ def calibrate_intrinsics(
                            f"(needs {tool.min_samples}).")
 
         intr = rig[i].intrinsics
-        # accepted by the final solve, or by one of the solves made while collecting (the final one can then be
-        # rejected for not improving on it)
-        from_video = tool.last_result_accepted or (intr.rms is not None and intr.rms != tool.initial_intrinsics.rms)
+        from_video = tool.last_result_accepted
 
         # Nothing usable from the video and nothing to start from: a rough estimate (untrusted). A camera that
         # already has intrinsics, even a bare guess from lens specs, keeps them: the extrinsics pass recovers from a

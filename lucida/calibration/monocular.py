@@ -142,7 +142,7 @@ class MonocularCalibrationTool:
     def register_detection(
             self,
             detection: Union[Detection, np.ndarray],
-            min_area=0.1  # 10% of a grid cell
+            min_area: float = 0.1   # % of weighted image area
     ) -> bool:
         """
        Attempts to add a new detection to the calibration stack.

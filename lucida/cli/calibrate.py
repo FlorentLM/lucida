@@ -48,11 +48,7 @@ def _bar_progress(bar):
 
     def cb(frame_idx, stats):
         if isinstance(stats, list):  # intrinsics: one dict per camera
-            text = " | ".join(
-                f"{c['name']}: {c['state']} ({c['coverage']:.0f}%"
-                + (f", {c['error']:.3f}px)" if c['error'] is not None else ")")
-                for c in stats
-            )
+            text = " | ".join(f"{c['name']}: {c['state']} ({c['coverage']:.0f}%)" for c in stats)
         else:  # extrinsics: one summary dict
             cov = ", ".join(f"{c:.0f}%" for c in stats['coverage'])
             text = f"samples {stats['samples']}/{stats['min_samples']} | coverage [{cov}]"
@@ -260,7 +256,9 @@ def main():
     parser.add_argument("--step", type=int, default=1, help="Process every Nth frame")
     parser.add_argument("--samples", type=int, default=None,
                          help="Min samples required (overrides the profile's [monocular] and [multiview] min_samples)")
-    parser.add_argument("--coverage", type=float, default=70.0, help="Min frame coverage percent")
+    parser.add_argument("--coverage", type=float, default=70.0, help="Min frame coverage percent (extrinsics pass)")
+    parser.add_argument("--mono-coverage", type=float, default=60.0,
+                        help="Min frame coverage percent before a camera refines its intrinsics (intrinsics pass). ")
     parser.add_argument("--yes", action="store_true", help="Never prompt, take the best inferable default")
 
     board = parser.add_argument_group("board (no defaults -- your board is your board)")
@@ -313,7 +311,7 @@ def main():
         with alive_bar(title='Intrinsics', unknown='waves') as bar:
             ok = offline.calibrate_intrinsics(
                 rig, board_obj, videos,
-                min_samples=args.samples, min_coverage=args.coverage, step=args.step,
+                min_samples=args.samples, min_coverage=args.mono_coverage, step=args.step,
                 profile=profile, on_progress=_bar_progress(bar)
             )
 
