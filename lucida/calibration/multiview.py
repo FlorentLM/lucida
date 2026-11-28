@@ -815,7 +815,7 @@ class MultiviewCalibrationTool:
             bounds=self.profile.distortion_bounds,
         )
 
-        def ba_args(fit_model: str, start: dict, title: str) -> dict:
+        def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0) -> dict:
 
             synth_extr, synth_intr = synthetic_prior_covariances(
                 nb_cameras=self._nb_cameras,
@@ -836,9 +836,9 @@ class MultiviewCalibrationTool:
                 # the rig's covariance if usable (same shape and f and pp estimated)
                 if (prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
                         and valid_prior(prior_intr)):
-                    cov_intr = np.asarray(prior_intr, dtype=np.float64)
+                    cov_intr = np.asarray(prior_intr, dtype=np.float64) / noise ** 2
 
-            cov_extr = prior_extr if prior_extr is not None else synth_extr
+            cov_extr = np.asarray(prior_extr, dtype=np.float64) / noise ** 2 if prior_extr is not None else synth_extr
 
             return dict(
                 **common, **start,
@@ -860,7 +860,21 @@ class MultiviewCalibrationTool:
         best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
 
         if nested:
-            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
+            return self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
+
+        # Rig's covariances are in the parameters' units, and reprojection residuals are in px
+        # With a noise of s px, priors are loosened by 1/s (s: residual level of the first solve, median over the views)
+        per_view = np.asarray(best[1]['rms_per_view'], dtype=np.float64)
+        noise = float(np.median(per_view[np.isfinite(per_view)])) if np.isfinite(per_view).any() else np.nan
+
+        if (prior_intr is not None or prior_extr is not None) and np.isfinite(noise) and noise > 0:
+            res = best[1]
+            start = dict(K=res['K_opt'], cameras_poses=res['camera_poses_opt'], object_poses=res['object_poses_opt'])
+
+            best = run_bundle_adjustment(
+                D=np.asarray(res['D_opt'], dtype=np.float64),
+                **ba_args(model, start, label, noise=noise)
+            )
         return best
 
     @staticmethod
