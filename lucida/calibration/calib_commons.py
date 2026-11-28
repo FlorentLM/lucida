@@ -431,6 +431,9 @@ def calibrate_camera(
     ) -> CalibrateCameraResult:
     """
     A convenience wrapper for OpenCV's camera calibration functions.
+
+    fix_highorder_k: keep the highest radial orders at their starting values (0 without a guess): k3 for the
+                     standard model, k4-k6 for the rational family. A fit with implausible distortion is retried
     """
 
     # OpenCV needs numpy no matter what
@@ -466,7 +469,7 @@ def calibrate_camera(
         calib_flags |= (cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
                         cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6 |
                         cv2.CALIB_FIX_TANGENT_DIST)
-    elif distortion_model == 'simple':
+    elif distortion_model == 'simple' or (distortion_model == 'standard' and fix_highorder_k):
         calib_flags |= (cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
     elif distortion_model in ('rational', 'thinprism', 'tilted'):
         calib_flags |= cv2.CALIB_RATIONAL_MODEL
@@ -584,9 +587,11 @@ def calibrate_camera(
                 absurd_distortion = True
                 reason = "Unplausible higher-order distortion (k3-k6)"
 
-        if absurd_distortion and distortion_model in ('rational', 'thinprism', 'tilted') and not fix_highorder_k:
-            # Rational, thinprism and tilted retried with k4-k6 fixed when the fit diverges
-            # (k1-k3 and k4-k6 are numerator and denominator and can cancel out)
+        if (absurd_distortion and distortion_model in ('standard', 'rational', 'thinprism', 'tilted')
+                and not fix_highorder_k):
+            # Retried without the highest radial orders when the fit diverges: k4-k6 for rational, thinprism and
+            # tilted (k1-k3 and k4-k6 are numerator and denominator and can cancel out), k3 for standard (views
+            # that cover little of the image do not determine it)
             return calibrate_camera(
                 board=board,
                 image_points_samples=image_points_samples,
@@ -612,7 +617,8 @@ def calibrate_camera(
 
             if fix_highorder_k:
                 # not estimated
-                std_clean[4 + 5:4 + 8] = np.sqrt(Intrinsics.placeholder_variance)
+                fixed = slice(8, 9) if distortion_model == 'standard' else slice(9, 12)     # k3, or k4-k6
+                std_clean[fixed] = np.sqrt(Intrinsics.placeholder_variance)
 
             std_clean = xp.asarray(std_clean)
 

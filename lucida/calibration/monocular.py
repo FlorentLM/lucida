@@ -18,6 +18,7 @@ from lucida.geometry.projective import undistort_to_norm
 
 DEFAULT_FOV_DEG = 60.0   # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
+K3_MIN_SIGMAS = 5.0     # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +228,26 @@ class MonocularCalibrationTool:
             distortion_model=self.camera.distortion_model,
             fix_aspect_ratio=fix_aspect_ratio and has_guess     # not from focal search (fx == fy)
         )
+
+        calib_results = None
+        for start in starts:
+            res = calibrate_camera(**views, **start)
+
+            # k3 only kept if the views can determine it. Within a few std devs of zero it fits mostly noise
+            # so solve again without it.
+            # (Note: OpenCV's std devs assume independent pixel noise, hence the high bar)
+            std = res.std_devs_intrinsics
+            if (res.success and self.camera.distortion_model == 'standard' and std is not None
+                    and 0 < abs(res.D[4]) < K3_MIN_SIGMAS * float(std[8])):
+
+                logger.info(
+                    f"[{self.camera.name}] k3 = {res.D[4]:.2f} +- {float(std[8]):.2f} is not determined by "
+                    f"the views: solved again without it."
+                    )
+                res = calibrate_camera(**views, **start, fix_highorder_k=True)
+
+            if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
+                calib_results = res
 
         if not calib_results.success:
             logger.warning(f"[{self.camera.name}] Intrinsics calibration failed: {calib_results.error_message}")
