@@ -432,7 +432,11 @@ def run_bundle_adjustment(
     try:
         J = jac_wrapped(res.x)
         results['jacobian'] = csr_matrix(J)
-        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(res, J, layout)
+        full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(
+            res, J, layout,
+            nb_data=3 * C * P * N,
+            nb_observed=2 * int(n_valid)
+        )
 
         if cov_intr_final is not None:
             results['covariance_intrinsics'] = layout.to_stored(cov_intr_final)

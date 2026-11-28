@@ -48,11 +48,14 @@ def covariance_from_jacobian(
         result,
         J,
         layout: 'ParameterLayout',
+        nb_data: Optional[int] = None,
+        nb_observed: Optional[int] = None,
         residual_variance: Optional[float] = None
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
     """
     Estimates the camera intrinsics and extrinsics covariance from the Jacobian at the solution:
-    Cov = sigma^2 * (J^T @ J)^{-1}, with sigma^2 the residual variance.
+    Cov = (Jd^T @ Jd / sigma^2 + Jp^T @ Jp)^{-1}, with Jd the rows of the data (noise variance sigma^2,
+        estimated from their residuals) and Jp the rows of the priors.
 
     Per-point / per-frame parameters are eliminated with the Schur complement if possible,
     otherwise the full matrix is inverted.
@@ -61,6 +64,10 @@ def covariance_from_jacobian(
         result: scipy.optimize.OptimizeResult from least_squares
         J: Jacobian at the solution (dense or sparse)
         layout: Layout of the optimisation vector
+        nb_data: Number of leading rows that are data (reprojection and depth barrier), the rest are priors.
+                 None: all of them.
+        nb_observed: Number of actual observations among them (2 per visible point: the rows of points that are
+                     not seen are always zero and do not count as degrees of freedom). None: all of them
         residual_variance: If None, estimated from residuals. Otherwise use this value.
 
     Returns:
@@ -72,13 +79,21 @@ def covariance_from_jacobian(
     n_params = len(result.x)
 
     # Estimate residual variance if not provided
+    nb_data = len(result.fun) if nb_data is None else nb_data
+    nb_observed = nb_data if nb_observed is None else nb_observed
+    nb_priors = len(result.fun) - nb_data
+
     if residual_variance is None:
-        n_residuals = len(result.fun)
-        dof = max(1, n_residuals - n_params)
-        residual_variance = np.sum(result.fun ** 2) / dof
+        dof = max(1, nb_observed + nb_priors - n_params)
+        residual_variance = np.sum(result.fun[:nb_data] ** 2) / dof
+
+    # Prior rows (in units of the data rows (x sigma) so that sigma^2 * (J^T @ J)^{-1} is the covariance above)
+    row_scale = np.ones(len(result.fun))
+    row_scale[nb_data:] = np.sqrt(residual_variance)
+    J = csr_matrix(J).multiply(row_scale[:, None]).tocsr()
 
     # J^T @ J (Hessian approximation)
-    JtJ = (J.T @ J) if issparse(J) else (np.asarray(J).T @ np.asarray(J))
+    JtJ = J.T @ J
     reg = 1e-8 * float(JtJ.diagonal().sum()) / n_params    # regularisation
 
     camera_cov = None
