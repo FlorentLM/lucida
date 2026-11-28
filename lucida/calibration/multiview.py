@@ -911,7 +911,8 @@ class MultiviewCalibrationTool:
         if scenario.fix_intrinsics or D_start.size == 0 or D_start.any(axis=-1).all():
             return best
 
-        for k1 in (-2 * scenario.distortion_change, -4 * scenario.distortion_change):
+        bound = ba_args['bounds'].k_radial
+        for k1 in dict.fromkeys(-min(m * scenario.distortion_change, bound) for m in (2, 4)):
             D_start[:, 0] = k1
             ok, res = run_bundle_adjustment(D=D_start, **ba_args)
             if res['cost'] < best[1]['cost']:
