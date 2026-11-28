@@ -340,11 +340,11 @@ class PointsCalibrationTool:
             logger.error(f"[PointsTool] No camera pair shares enough points (min {self._min_pair_points}).")
             return None
 
-        # RANSAC threshold  ~1.5 px (in normalised coordinates)
+        # USAC threshold  ~1.5 px (in normalised coordinates)
         m = vis[a] & vis[b]
         threshold = 1.5 / float(np.mean([K[a, 0, 0], K[a, 1, 1], K[b, 0, 0], K[b, 1, 1]]))
         try:
-            E, inliers = cv2.findEssentialMat(norm[a][m], norm[b][m], np.eye(3), method=cv2.RANSAC,
+            E, inliers = cv2.findEssentialMat(norm[a][m], norm[b][m], np.eye(3), method=cv2.USAC_DEFAULT,
                                               prob=0.999, threshold=threshold)
             if E is None or E.shape != (3, 3):
                 raise cv2.error("no unique essential matrix")
