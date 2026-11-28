@@ -485,6 +485,31 @@ def fit_plane(
     return centroid, normal
 
 
+def are_collinear(
+        points: xp.ndarray,
+        tolerance: float = 0.2
+) -> xp.ndarray:
+    """
+    Whether a set of points lies on (or close to) a line: their spread across the line (second singular value of the
+    centred points) is under tolerance x their spread along it (first singular value).
+
+    Args:
+        points: Input points (..., N, 2) or (..., N, 3)
+        tolerance: Max spread across the line relative to the spread along it (0 = exactly on a line)
+
+    Returns:
+        collinear: (...) bool. True for fewer than 3 points
+    """
+
+    if points.shape[-2] < 3:
+        return xp.ones(points.shape[:-2], dtype=bool)
+
+    centered = points - xp.mean(points, axis=-2, keepdims=True)
+    spread = xp.linalg.svd(centered, compute_uv=False)
+
+    return spread[..., 1] <= tolerance * spread[..., 0]
+
+
 def estimate_volume(
         points3d: xp.ndarray,
         errors: Optional[xp.ndarray] = None,

@@ -21,7 +21,7 @@ from lucida.geometry import (triangulate, reprojection_metrics, quaternion_avera
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points, project_to_views,
-                             project_object_to_views)
+                             project_object_to_views, are_collinear)
 
 logger = logging.getLogger(__name__)
 
@@ -212,6 +212,9 @@ class MultiviewCalibrationTool:
         cam = self.rig[cam_idx]
 
         object_points_subset, image_points_subset = detection.get_correspondences(self.calibration_board.object_points)
+
+        if are_collinear(xp.asarray(object_points_subset).reshape(-1, 3)):
+            return False
 
         pose_success, T_o2c, errors_dict = solve_pnp(
             points3d=object_points_subset,

@@ -4,8 +4,7 @@ import cv2
 import numpy as np
 from lucida.geometry.backend import xp, ArrayLike
 from lucida.geometry import (
-    project_full, reprojection_metrics, compose_transform_matrix, transform_points, rotation_matrix,
-    rotation_vector, flip_rotation_180, undistort_points
+    project_full, reprojection_metrics, compose_transform_matrix, transform_points, undistort_points
 )
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.core.commons import dist_coeffs_names
@@ -131,19 +130,9 @@ PNP_OUTLIER_MEDIAN_FACTOR = 5.0 # this x mdeian
 PNP_OUTLIER_MAX_ROUNDS = 3
 
 
-def _pnp_point_errors(points3d, points2d, rvec, tvec, K, D, model) -> np.ndarray:
+def _solve_pnp_once(points3d, points2d, K, D):
     """
-    Per-point reprojection error (px), inf for points that do not project.
-    """
-    T = compose_transform_matrix(xp.asarray(rvec).squeeze(), xp.asarray(tvec).squeeze())
-    reproj = np.asarray(project_full(xp.asarray(points3d), T, xp.asarray(K), xp.asarray(D), model), dtype=np.float64)
-    errors = np.linalg.norm(reproj - points2d, axis=-1)
-    return np.where(np.isfinite(errors), errors, np.inf)
-
-
-def _solve_pnp_once(points3d, points2d, K, D, model, test_planar_ambiguity: bool):
-    """
-    IPPE, then SQPNP, then iterative, + planar flip test.
+    IPPE, then SQPNP, then iterative.
     """
 
     rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'IPPE')
@@ -154,24 +143,6 @@ def _solve_pnp_once(points3d, points2d, K, D, model, test_planar_ambiguity: bool
     if rvec is None:
         return None
 
-    if test_planar_ambiguity:
-        # tvec doesn't change during the flip (rotation around object origin)
-        rvec_xp = xp.asarray(rvec).squeeze()
-        rvec_flip = np.asarray(rotation_vector(flip_rotation_180(rotation_matrix(rvec_xp))))
-
-        err_init = _pnp_point_errors(points3d, points2d, rvec, tvec, K, D, model)
-        err_flip = _pnp_point_errors(points3d, points2d, rvec_flip, tvec, K, D, model)
-
-        # Flipped pose must keep as many points in view
-        valid_init, valid_flip = np.isfinite(err_init), np.isfinite(err_flip)
-        if valid_flip.sum() >= valid_init.sum() and valid_flip.any():
-
-            rms_init = np.sqrt(np.mean(err_init[valid_init] ** 2)) if valid_init.any() else np.inf
-            rms_flip = np.sqrt(np.mean(err_flip[valid_flip] ** 2))
-
-            if rms_flip < rms_init:
-                rvec = rvec_flip.reshape(np.shape(rvec))
-
     return rvec, tvec
 
 
@@ -181,7 +152,6 @@ def solve_pnp(
         K: Optional[ArrayLike],
         D: Optional[ArrayLike],
         refine_method: Optional[Literal['VVS', 'LM', 'none']] = None,
-        test_planar_ambiguity: bool = True,
         reject_outliers: bool = True,
         distortion_model: Union['DistortionModel', str] = 'standard'
     ) -> Tuple[bool, Optional[xp.ndarray], Optional[dict]]:
@@ -189,7 +159,6 @@ def solve_pnp(
     A robust wrapper for solvePnP.
 
     Args:
-        test_planar_ambiguity: True: Test a 180-degree flipped rotation (for planar targets ambiguity)
         reject_outliers: True: Points too incorrect are excluded and pose is solved again
                                 (keeps at least half the points)
 
@@ -250,7 +219,7 @@ def solve_pnp(
 
     n = len(points3d)
 
-    solution = _solve_pnp_once(points3d, points2d, K, D, model, test_planar_ambiguity)
+    solution = _solve_pnp_once(points3d, points2d, K, D)
     if solution is None:
         return False, None, None
     best_rvec, best_tvec = solution
@@ -260,16 +229,24 @@ def solve_pnp(
     if reject_outliers:
         min_inliers = max(4, int(np.ceil(0.5 * n)))
         for _ in range(PNP_OUTLIER_MAX_ROUNDS):
-            errors = _pnp_point_errors(points3d, points2d, best_rvec, best_tvec, K, D, model)
+
+            # per-point reprojection error (px), NaN for points that do not project
+            T = compose_transform_matrix(xp.asarray(best_rvec).squeeze(), xp.asarray(best_tvec).squeeze())
+            reproj = np.asarray(project_full(xp.asarray(points3d), T, xp.asarray(K), xp.asarray(D), model))
+            errors = np.linalg.norm(reproj - points2d, axis=-1)
+
             reference = errors[inliers & np.isfinite(errors)]
             if reference.size == 0:
                 break
+
             new_inliers = errors <= max(PNP_OUTLIER_MIN_PX, PNP_OUTLIER_MEDIAN_FACTOR * float(np.median(reference)))
             if new_inliers.sum() < min_inliers or np.array_equal(new_inliers, inliers):
                 break
-            solution = _solve_pnp_once(points3d[new_inliers], points2d[new_inliers], K, D, model, test_planar_ambiguity)
+
+            solution = _solve_pnp_once(points3d[new_inliers], points2d[new_inliers], K, D)
             if solution is None:
                 break
+
             best_rvec, best_tvec = solution
             inliers = new_inliers
 
