@@ -22,6 +22,8 @@ class PriorInfo:
     intrinsics_mean: Optional[jnp.ndarray] = None   # (nb_intr_sets, dim)
     extrinsics_srim: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6, 6), origin camera excluded
     extrinsics_mean: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6), [rvec, tvec]
+    points_mean: Optional[jnp.ndarray] = None       # (nb_points_to_optim, 3)
+    points_std: Optional[jnp.ndarray] = None        # (3,) per axis, 0 = held at the mean
 
     @classmethod
     def build(cls,
@@ -29,6 +31,8 @@ class PriorInfo:
             initial_params: Dict[str, np.ndarray],
             covariance_intrinsics: Optional[np.ndarray] = None,
             covariance_extrinsics: Optional[np.ndarray] = None,
+            object_points: Optional[np.ndarray] = None,
+            object_points_std=None,
             reg: float = 1e-8
         ) -> 'PriorInfo':
         """
@@ -37,6 +41,8 @@ class PriorInfo:
             initial_params: Initial parameter values (the means)
             covariance_intrinsics: (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...]
             covariance_extrinsics: (C-1, 6, 6), origin camera excluded (or (C, 6, 6) without origin camera)
+            object_points: Initial 3D points (the means), with object_points_std their std dev (same units),
+                           one value or one per axis (0 = that coordinate is not optimised)
             reg: Regularisation added to the variances before inverting, relative to each variance
                  (absolute for zero variances)
         """
@@ -79,5 +85,9 @@ class PriorInfo:
             else:
                 prior.intrinsics_srim = srim(cov)
                 prior.intrinsics_mean = jnp.array(mean)
+
+        if object_points_std is not None and 'object_points' in layout:
+            prior.points_mean = jnp.array(object_points).reshape(-1, 3)
+            prior.points_std = jnp.array(np.broadcast_to(np.asarray(object_points_std, dtype=np.float64), (3,)))
 
         return prior

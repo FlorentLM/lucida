@@ -552,7 +552,7 @@ class MultiviewCalibrationTool:
                    (ignored if using a refine() scenario that sets solver_tolerance)
 
         Returns:
-            True if the result was kept. Otherwise the rig (and the tool) are left unchanged.
+            True if the result was kept. Otherwise the rig, the board (and the tool) are left unchanged.
         """
 
         if not np.all(self.positioned_mask):
@@ -631,6 +631,7 @@ class MultiviewCalibrationTool:
 
                 current_T_c2w = results['camera_poses_opt']
                 current_obj_poses = results['object_poses_opt']
+                self._object_points = xp.asarray(results['object_points_opt'], dtype=xp.float32)
 
                 cov_extr_final = results.get('covariance_extrinsics')
                 cov_intr_final = results.get('covariance_intrinsics')
@@ -761,6 +762,8 @@ class MultiviewCalibrationTool:
                 self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
                 # Persist data for this successful refinement
+                if self.profile.multiview.board_tolerance > 0:
+                    self.calibration_board.object_points = np.asarray(self._object_points)
                 self._refined_object_poses = current_obj_poses
                 self._final_points2d = np.array(self._ba_points2d).copy()
                 self._final_points2d[~np.asarray(self._ba_visibility)] = np.nan
@@ -816,7 +819,7 @@ class MultiviewCalibrationTool:
             origin_cam_idx=self._anchor_cam_idx,
             fix_intrinsics=scenario.fix_intrinsics,
             fix_extrinsics=scenario.fix_extrinsics,
-            fix_object_points=scenario.fix_object_points,
+            fix_object_points=True,
             fix_object_poses=scenario.fix_object_poses,
             fix_aspect_ratio=scenario.fix_aspect_ratio,
             shared_intrinsics=scenario.shared_intrinsics,
@@ -874,23 +877,52 @@ class MultiviewCalibrationTool:
         best = run_bundle_adjustment(D=D0, **args)
         best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
 
+        def noise_level(res: Dict) -> float:
+            per_view = np.asarray(res['rms_per_view'], dtype=np.float64)
+            noise = float(np.median(per_view[np.isfinite(per_view)])) if np.isfinite(per_view).any() else np.nan
+            return noise if np.isfinite(noise) and noise > 0 else 1.0
+
         if nested:
-            return self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
+            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
 
         # Rig's covariances are in the parameters' units, and reprojection residuals are in px
         # With a noise of s px, priors are loosened by 1/s (s: residual level of the first solve, median over the views)
-        per_view = np.asarray(best[1]['rms_per_view'], dtype=np.float64)
-        noise = float(np.median(per_view[np.isfinite(per_view)])) if np.isfinite(per_view).any() else np.nan
-
-        if (prior_intr is not None or prior_extr is not None) and np.isfinite(noise) and noise > 0:
+        elif prior_intr is not None or prior_extr is not None:
             res = best[1]
-            start = dict(K=res['K_opt'], cameras_poses=res['camera_poses_opt'], object_poses=res['object_poses_opt'])
-
             best = run_bundle_adjustment(
                 D=np.asarray(res['D_opt'], dtype=np.float64),
-                **ba_args(model, start, label, noise=noise)
+                **ba_args(model, self._continue_from(res), label, noise=noise_level(res))
             )
+
+        # A printed board is rarely the ideal grid: refine points in its plane
+        square = self.calibration_board.square_length
+        tolerance = self.profile.multiview.board_tolerance / 100 * square
+        if tolerance > 0:
+            res = best[1]
+            D = np.asarray(res['D_opt'], dtype=np.float64)
+            fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
+            noise = noise_level(res)
+
+            args = ba_args(fit_model, self._continue_from(res), f'{label} (board)', noise=noise)
+            args.update(fix_object_points=False, object_points_std=np.array([tolerance, tolerance, 0.0]) / noise)
+            ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
+
+            if refined['rms'] < res['rms']:
+                moved = np.linalg.norm(refined['object_points_opt'] - np.asarray(self._object_points), axis=-1)
+                logger.info(
+                    f"[BA] {label}: board points refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a "
+                    f"square RMS (max {100 * moved.max() / square:.2f}%), "
+                    f"component RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
+                )
+                refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))
+                best = best[0] and ok, refined
+
         return best
+
+    @staticmethod
+    def _continue_from(res: Dict) -> dict:
+        """Starting point of a bundle adjustment from the result of another."""
+        return dict(K=res['K_opt'], cameras_poses=res['camera_poses_opt'], object_poses=res['object_poses_opt'])
 
     @staticmethod
     def _extends_simple_model(model: str) -> bool:
@@ -928,25 +960,18 @@ class MultiviewCalibrationTool:
         From a simple-model fit, fits the rig's model and keeps its extra coefficients only if they pass a BIC test
         (otherwise they stay at 0): fitted from a rough start, they can land in a wrong minimum that reprojects well.
         """
-        def continue_from(res: Dict) -> dict:
-            return dict(
-                K=res['K_opt'],
-                cameras_poses=res['camera_poses_opt'],
-                object_poses=res['object_poses_opt']
-            )
-
         # Polish simple fit first
         success, simple = best
         polished = run_bundle_adjustment(
             D=np.asarray(simple['D_opt'], dtype=np.float64),
-            **ba_args('simple', continue_from(simple), f'{label} (simple model)')
+            **ba_args('simple', self._continue_from(simple), f'{label} (simple model)')
         )
         if polished[1]['cost'] <= simple['cost']:
             success, simple = polished
 
         nb_extra = np.asarray(self.rig.D).shape[-1] - 4
         D_padded = np.pad(np.asarray(simple['D_opt'], dtype=np.float64), ((0, 0), (0, nb_extra)))
-        full = run_bundle_adjustment(D=D_padded, **ba_args(model, continue_from(simple), f'{label} ({model} model)'))
+        full = run_bundle_adjustment(D=D_padded, **ba_args(model, self._continue_from(simple), f'{label} ({model} model)'))
 
         # BIC: relative cost gain must beat log(nb_observations) per extra parameter
         nb_obs = 2 * np.count_nonzero(np.asarray(self._ba_visibility))
@@ -1186,6 +1211,7 @@ class MultiviewCalibrationTool:
                 'metadata': copy.deepcopy(self.rig.metadata),
                 'stats': copy.deepcopy(self.rig.stats),
                 'anchor': self._anchor_cam_idx,
+                'object_points': self._object_points,
                 'current_object_pose': self._current_object_pose,
                 'object_poses_stack': list(self._object_poses_stack),
                 'refined_object_poses': self._refined_object_poses,
@@ -1212,6 +1238,7 @@ class MultiviewCalibrationTool:
             self.rig.stats.update(copy.deepcopy(state['stats']))
 
         self._anchor_cam_idx = state['anchor']
+        self._object_points = state['object_points']
         self._current_object_pose = state['current_object_pose']
         self._object_poses_stack = deque(state['object_poses_stack'], maxlen=self._object_poses_stack.maxlen)
         self._refined_object_poses = state['refined_object_poses']

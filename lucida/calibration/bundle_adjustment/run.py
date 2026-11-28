@@ -88,6 +88,7 @@ def run_bundle_adjustment(
         shared_intrinsics: bool = False,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
+        object_points_std: Optional[ArrayLike] = None,
         settings: SolverSettings = SolverSettings(),
         bounds: Optional[DistortionBounds] = None,
         title: Optional[Any] = None,
@@ -117,6 +118,10 @@ def run_bundle_adjustment(
         covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
                                If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
+        object_points_std: Optional, std dev of the optimised 3D points around their initial values (same units):
+                           one value, or one per axis (0 = that coordinate stays fixed, e.g. z for a flat board).
+                           For a rigid object (points and poses optimised), this is what defines its frame and its
+                           scale: the points end as close to the initial ones as the observations allow
         settings: Solver tuning
         bounds: Distortion coefficient bounds (the profile's [distortion_bounds]), defaults if None
         title: Optional BA name or label, for progress report only
@@ -250,7 +255,8 @@ def run_bundle_adjustment(
     }
 
     # Prepare prior information from covariances
-    prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics)
+    prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics,
+                                 object_points, object_points_std)
 
     # JIT compilation
     # The layout and fixed data are baked in
@@ -416,7 +422,8 @@ def run_bundle_adjustment(
         'D_opt': np.asarray(D_opt),
         'camera_poses_opt': np.asarray(cam_poses_opt),
         'object_poses_opt': np.asarray(obj_poses_opt),
-        'object_points_opt': np.asarray(obj_points_opt),
+        'object_points_opt': np.asarray(obj_points_opt if prior_info.points_mean is None else jnp.where(
+            prior_info.points_std <= 0, prior_info.points_mean, obj_points_opt)),
         'rms': rms,
         'mre': mre,
         'nb_obs': int(n_valid),

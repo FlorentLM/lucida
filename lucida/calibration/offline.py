@@ -339,7 +339,7 @@ def calibrate_extrinsics(
 ) -> Tuple[bool, np.ndarray]:
     """
     Runs multiview extrinsics Bundle Adjustment over pre-recorded videos.
-    Rig is refined in place.
+    Rig is refined in place (and optionally the board's points).
 
     Collection stops once there are min_samples samples, all cameras are linked by min_shared_samples samples,
     and all cameras have reached min_coverage.

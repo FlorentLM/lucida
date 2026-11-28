@@ -27,10 +27,8 @@ class RefineSettings:
     outlier_scale: float = 2.5
     shared_intrinsics: bool = False
 
-    # TODO: every scenario currently optimises everything but the board geometry
     fix_intrinsics: bool = False
     fix_extrinsics: bool = False
-    fix_object_points: bool = True
     fix_object_poses: bool = False
     fix_aspect_ratio: bool = True
 
@@ -84,6 +82,9 @@ class MultiviewSettings:
 
     # Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
     max_sample_rms: float = 5.0
+
+    # Std dev of the positions of the board's printed points, % of a square
+    board_tolerance: float = 0.0
 
 
 @dataclass

@@ -220,6 +220,10 @@ def cost_function(
 
     K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs = layout.unpack(params, fixed_params)
 
+    if prior_info.points_mean is not None:
+        held = prior_info.points_std <= 0     # e.g. a board's z: it stays a plane
+        object_points = jnp.where(held, prior_info.points_mean, object_points)
+
     all_residuals = []
 
     dist_model = layout.dist_model_idx
@@ -343,5 +347,9 @@ def cost_function(
         # intrinsics_srim is (nb_sets, dim, dim), delta is (nb_sets, dim)
         intr_residuals = jnp.einsum('sij,sj->si', prior_info.intrinsics_srim, delta)
         all_residuals.append(intr_residuals.ravel())
+
+    # Object points
+    if prior_info.points_mean is not None:
+        all_residuals.append(((object_points - prior_info.points_mean) / jnp.where(held, 1.0, prior_info.points_std)).ravel())
 
     return jnp.concatenate(all_residuals)

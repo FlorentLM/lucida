@@ -1,4 +1,3 @@
-from copy import deepcopy
 from pathlib import Path
 from typing import Optional, Union, Any, Tuple
 import cv2
@@ -12,7 +11,8 @@ class ChessBoard:
             self,
             rows: int,  # TODO: rows and cols should have nice default values
             cols: int,
-            square_length: float  # in real-life units (e.g. mm)
+            square_length: float,  # in real-life units (e.g. mm)
+            points: Optional[np.ndarray] = None   # measured or refined inner points, instead of the ideal grid
     ):
 
         if rows < 2 or cols < 2:
@@ -34,6 +34,9 @@ class ChessBoard:
         self._diagonal_world = float(np.linalg.norm([self._width_world, self._height_world]))
 
         self._N = self._object_points.shape[0]
+        self._grid_points = self._object_points
+        if points is not None:
+            self.object_points = points
 
         # Board outer corners in 3D (these ones aren't detected)
         self._corners = np.array([
@@ -107,8 +110,23 @@ class ChessBoard:
 
     @property
     def object_points(self) -> np.ndarray:
-        """Returns the 3D locations in object-local space (X, Y, Z=0) of the inner points."""
+        """
+        Returns the 3D locations in object-local space of the inner points: the ideal grid (X, Y, Z=0), unless
+        measured or refined points were set (a printed board is rarely exactly the ideal grid).
+        """
         return self._object_points
+
+    @object_points.setter
+    def object_points(self, points: np.ndarray):
+        points = np.asarray(points, dtype=np.float32)
+        if points.shape != (self._N, 3) or not np.isfinite(points).all():
+            raise ValueError(f"{type(self).__name__} has {self._N} inner points, expected finite ({self._N}, 3) points.")
+        self._object_points = points
+
+    @property
+    def is_grid(self) -> bool:
+        """False if the inner points were measured or refined (i.e. not the ideal grid)."""
+        return self._object_points is self._grid_points
 
     @property
     def corner_points(self) -> np.ndarray:
@@ -146,19 +164,23 @@ class ChessBoard:
         return generate_board_svg(self, multi_size=multi_size, sizes_factor=factor, dpi=dpi)
 
     def copy(self):
-        return deepcopy(self)
+        return self.from_dict(self.to_dict())
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             'type': 'chess',
             'rows': self.rows,
             'cols': self.cols,
             'square_length': self.square_length,
         }
+        if not self.is_grid:
+            d['points'] = [[round(float(v), 6) for v in p] for p in self._object_points]
+        return d
 
     @classmethod
     def from_dict(cls, data: dict) -> 'ChessBoard':
-        return cls(rows=data['rows'], cols=data['cols'], square_length=data['square_length'])
+        return cls(rows=data['rows'], cols=data['cols'], square_length=data['square_length'],
+                   points=data.get('points'))
 
     def save(self, path: Union[Path, str]):
         """Saves the board definition to a TOML file."""
@@ -189,8 +211,9 @@ class CharucoBoard(ChessBoard):
             marker_length: Optional[float] = None,  # override the derived marker length
             legacy: bool = False,   # old OpenCV layout (pre-4.6)
             first_id: int = 0,      # id of first marker (e.g. several boards from one dictionary)
+            points: Optional[np.ndarray] = None   # measured or refined inner points (not the ideal grid)
     ):
-        super().__init__(rows, cols, square_length)
+        super().__init__(rows, cols, square_length, points)
 
         self.legacy = legacy
         self.first_id = first_id
@@ -259,7 +282,8 @@ class CharucoBoard(ChessBoard):
             d['marker_length'] = self.marker_length
         d['legacy'] = self.legacy
         d['first_id'] = self.first_id
-        return d
+        d['points'] = d.pop('points', None)
+        return {k: v for k, v in d.items() if v is not None}
 
     @classmethod
     def from_dict(cls, data: dict) -> 'CharucoBoard':
@@ -271,6 +295,7 @@ class CharucoBoard(ChessBoard):
             marker_length=data.get('marker_length'),
             legacy=data.get('legacy', False),
             first_id=data.get('first_id', 0),
+            points=data.get('points'),
         )
 
 

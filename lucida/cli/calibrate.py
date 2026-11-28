@@ -369,6 +369,11 @@ def main():
             np.savez(work_dir / 'detections.npz', observed)
             print('[INFO] Rig file updated.')
 
+            if not board_obj.is_grid:
+                board_path = offline.resolve_path(work_dir, board_ref)
+                board_obj.save(board_path)
+                print(f'[INFO] Refined board points saved to {board_path}.')
+
 
 if __name__ == '__main__':
     try:

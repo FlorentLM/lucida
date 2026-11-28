@@ -19,6 +19,8 @@ class ParameterLayout:
     """
     Structure of the optimisation vector x in blocks (only the free parameters):
         [K (per intrinsics set) | D (per set) | extrinsics (rvecs, tvecs) | object poses (rvecs, tvecs) | object points]
+    The points of a rigid object (object poses optimised too) are shared by all the frames, like the cameras:
+    they come before the object poses, which stay the only per-frame block.
     """
 
     def __init__(self,
@@ -69,11 +71,14 @@ class ParameterLayout:
         if not fix_extrinsics:
             sizes['extrinsics'] = 6 * len(self.optim_cams)
 
+        local = {}
         if not fix_object_poses and nb_frames > 0:
-            sizes['object_poses'] = 6 * nb_frames
+            local['object_poses'] = 6 * nb_frames
 
         if not fix_object_points and nb_points_to_optim > 0:
-            sizes['object_points'] = 3 * nb_points_to_optim
+            local['object_points'] = 3 * nb_points_to_optim
+
+        sizes.update(reversed(local.items()))
 
         self.blocks: Dict[str, slice] = {}
 
@@ -214,12 +219,15 @@ class ParameterLayout:
             parts.append(camera_rvecs[optim_cams].ravel())
             parts.append(camera_tvecs[optim_cams].ravel())
 
+        local = {}
         if 'object_poses' in self:
-            parts.append(object_rvecs.ravel())
-            parts.append(object_tvecs.ravel())
+            local['object_poses'] = [object_rvecs.ravel(), object_tvecs.ravel()]
 
         if 'object_points' in self:
-            parts.append(object_points.ravel())
+            local['object_points'] = [object_points.ravel()]
+
+        for name in sorted(local, key=lambda n: self.blocks[n].start):
+            parts.extend(local[name])
 
         return np.concatenate(parts) if parts else np.array([])
 
@@ -386,21 +394,18 @@ class ParameterLayout:
 
     def local_blocks(self) -> Optional[Tuple[int, int, np.ndarray]]:
         """
-        Per-frame / per-point parameters that can be eliminated with Schur complement: a single such block (object
-        poses or object points) placed after all the camera parameters.
+        Per-frame / per-point parameters that can be eliminated with Schur complement: the last block (object
+        poses, or object points in world coordinates), after the parameters shared by all the frames.
 
         Returns (offset, block size, order), where order groups each frame's (or point's) parameters together.
         """
 
-        local = [name for name in ('object_poses', 'object_points') if name in self]
-
-        if len(local) != 1:
+        local = next((name for name in ('object_poses', 'object_points') if name in self), None)
+        if local is None:
             return None
-        b = self.blocks[local[0]]
-        if b.stop != self.size:
-            return None
+        b = self.blocks[local]
 
-        if local[0] == 'object_poses':
+        if local == 'object_poses':
             # all rvecs, all tvecs -> [rvec_p, tvec_p] per frame
             P = (b.stop - b.start) // 6
             first = np.concatenate([3 * np.arange(P)[:, None], 3 * P + 3 * np.arange(P)[:, None]], axis=1)   # (P, 2)
@@ -484,6 +489,12 @@ class ParameterLayout:
             S.resize(curr_row + self.nb_sets * dim, self.size)
             for s in range(self.nb_sets):
                 S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
+            curr_row += self.nb_sets * dim
+
+        if prior_info.points_mean is not None:
+            b = self.blocks['object_points']
+            S.resize(curr_row + b.stop - b.start, self.size)
+            S[curr_row + np.arange(b.stop - b.start), np.arange(b.start, b.stop)] = True
 
         return S.tocsr()
 
