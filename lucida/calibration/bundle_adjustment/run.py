@@ -266,6 +266,16 @@ def run_bundle_adjustment(
     def fun_wrapped(x):
         return np.array(cost_fn_jitted(x), dtype=np.float64)
 
+    # Cauchy loss is for the reprojection residuals. The depth barrier and the priors
+    # keep their full weight.
+    nb_reprojection = 2 * C * P * N
+
+    def reprojection_loss(z):
+        rho = np.stack([z, np.ones_like(z), np.zeros_like(z)])
+        zr = z[:nb_reprojection]
+        rho[:, :nb_reprojection] = np.log1p(zr), 1.0 / (1.0 + zr), -1.0 / (1.0 + zr) ** 2
+        return rho
+
     # Dense or sparse Jacobian
 
     nb_residuals = 3 * C * P * N  # (priors are negligible?)
@@ -343,7 +353,8 @@ def run_bundle_adjustment(
                 f_scale=settings.outlier_scale,
                 tolerance=settings.tolerance,
                 max_nfev=settings.max_evaluations,
-                local_blocks=layout.local_blocks()
+                local_blocks=layout.local_blocks(),
+                nb_robust=nb_reprojection
             )
         else:
             # Solved for (x - x0) / x_scale (so xtol does not depend on units or world origin)
@@ -353,7 +364,7 @@ def run_bundle_adjustment(
                 jac=lambda z: np.asarray(jac_wrapped(x0 + z * scales)) * scales,
                 bounds=((np.asarray(lb) - x0) / scales, (np.asarray(ub) - x0) / scales),
                 method='trf',
-                loss='cauchy',
+                loss=reprojection_loss,
                 f_scale=settings.outlier_scale,
                 ftol=settings.tolerance,
                 xtol=settings.tolerance,

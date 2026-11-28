@@ -113,7 +113,8 @@ def sparse_least_squares(
         f_scale: float = 2.5,
         tolerance: float = 1e-6,
         max_nfev: int = 500,
-        local_blocks: Optional[Tuple[int, int, np.ndarray]] = None
+        local_blocks: Optional[Tuple[int, int, np.ndarray]] = None,
+        nb_robust: Optional[int] = None
     ) -> OptimizeResult:
     """
     Bounded Levenberg-Marquardt on the normal equations for sparse Jacobians.
@@ -137,6 +138,8 @@ def sparse_least_squares(
         max_nfev: Maximum number of function evaluations
         local_blocks: (offset, block size, order) from _local_block_layout: these parameters are eliminated
             (Schur complement) instead of solving the whole system
+        nb_robust: The Cauchy loss applies to the first nb_robust residuals, the others are plain squares
+            (None: to all of them)
     """
 
     lb = np.asarray(lb, dtype=np.float64)
@@ -147,7 +150,8 @@ def sparse_least_squares(
     c2 = float(f_scale) ** 2
 
     def robust_cost(residuals):
-        return 0.5 * c2 * float(np.sum(np.log1p(residuals * residuals / c2)))
+        sq = residuals * residuals
+        return 0.5 * (c2 * float(np.sum(np.log1p(sq[:nb_robust] / c2))) + float(np.sum(sq[len(sq) if nb_robust is None else nb_robust:])))
 
     def solve_damped(H, rhs, mu):
         """
@@ -189,7 +193,8 @@ def sparse_least_squares(
             J = csr_matrix(jac(x), dtype=np.float64)
             njev += 1
 
-            weights = 1.0 / (1.0 + f * f / c2)
+            weights = np.ones_like(f)
+            weights[:nb_robust] = 1.0 / (1.0 + f[:nb_robust] ** 2 / c2)
             Js = J @ sparse_diags(scale)         # Jacobian wrt x / x_scale
             g = np.asarray(Js.T @ (weights * f)).ravel()
             H = (Js.T @ sparse_diags(weights) @ Js).tocsr()
