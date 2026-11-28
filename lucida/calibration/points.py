@@ -135,8 +135,10 @@ class PointsCalibrationTool:
 
         # Only keep frames with usable points
         frames = np.flatnonzero(X_ok.any(axis=1))
-        if len(frames) == 0 or vis.sum() < 2 * self._min_pnp_points * C:
-            logger.error("[PointsTool] Not enough usable observations.")
+
+        min_obs = (1 if known_points else 2) * self._min_pnp_points * C
+        if len(frames) == 0 or vis.sum() < min_obs:
+            logger.error(f"[PointsTool] Not enough usable observations ({int(vis.sum())}, needs {min_obs}).")
             return False
 
         uv, vis, X, X_ok = uv[:, frames], vis[:, frames], X[frames], X_ok[frames]
