@@ -9,7 +9,7 @@ from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSe
 from lucida.calibration.calib_commons import solve_pnp
 from lucida.calibration.covariance import valid_prior
 from lucida.geometry import (
-    reprojection_metrics, undistort_to_norm, invert_transform, triangulate_linear, transform_points
+    reprojection_metrics, undistort_to_norm, invert_transform, triangulate_linear, transform_points, project_to_views
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ class PointsCalibrationTool:
 
         self._min_pnp_points = 6
         self._min_pair_points = 8
+        self._max_error = self.profile.multiview.max_sample_rms    # px, median reprojection error of a kept result
 
         # Results state
         self._final_points3d: Optional[np.ndarray] = None    # (P, N, 3)
@@ -151,6 +152,22 @@ class PointsCalibrationTool:
         K, D, T_c2w = (results[k].astype(np.float64) for k in ('K_opt', 'D_opt', 'camera_poses_opt'))
         if not known_points:
             X = results['object_points_opt'].astype(np.float64).reshape(P, N, 3)
+
+        # A result that does not explain the observations is refused
+        reproj = np.asarray(project_to_views(
+            X.reshape(P * N, 3), invert_transform(T_c2w), K, D,
+            self.rig.distortion_model
+        ), dtype=np.float64).reshape(C, P, N, 2)
+
+        errors = np.linalg.norm(reproj - uv, axis=-1)[vis]
+        median_error = float(np.median(np.where(np.isfinite(errors), errors, np.inf)))
+
+        if not median_error <= self._max_error:
+            logger.error(
+                f"[PointsTool] Rejected result: median reprojection error {median_error:.3g} px is above "
+                f"max_sample_rms ({self._max_error:.2f} px). Rig unchanged."
+            )
+            return False
 
         X = np.where(X_ok[..., None], X, np.nan)
 
