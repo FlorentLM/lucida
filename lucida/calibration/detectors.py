@@ -211,6 +211,8 @@ class CharucoDetector(ChessboardDetector):
         super().__init__(board)
         self._board = board
 
+        self._max_win = 13      # largest subpixel window (half-size, px) for the corners
+
         self._board_opencv = board.to_opencv()
         self._detector_parameters = cv2.aruco.DetectorParameters()
         self._detector_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -301,25 +303,20 @@ class CharucoDetector(ChessboardDetector):
             return Detection(image_points=image_points, valid=False)
 
         if refine_points:
-            # Window = from smallest spacing between grid neighbours: blurry big squares benefit from bigger window
-            rc = np.stack(np.divmod(ids.ravel(), self._n_inner_size[0]), axis=1)
-            neighbours = np.abs(rc[:, None] - rc[None]).sum(axis=-1) == 1
-
-            if neighbours.any():
-                xy = points.reshape(-1, 2)
-                spacing = np.linalg.norm(xy[:, None] - xy[None], axis=-1)[neighbours].min()
-                win = int(np.clip(0.3 * spacing, 5, 13))
-            else:
-                win = self._win_size[0]
+            # big blurry squares are refined in a big window
+            markers = np.concatenate(markers_coords).reshape(-1, 2)
+            room = np.linalg.norm(points.reshape(-1, 1, 2) - markers[None], axis=-1).min(axis=1) - 2.0
+            wins = np.minimum(room.astype(int), self._max_win)
 
             try:
-                points = cv2.cornerSubPix(
-                    frame,
-                    points,
-                    winSize=(win, win),
-                    zeroZone=self._zero_zone,
-                    criteria=self._subpix_criteria
-                )
+                for win in np.unique(wins[wins > 10]):
+                    points[wins == win] = cv2.cornerSubPix(
+                        frame,
+                        points[wins == win],
+                        winSize=(int(win), int(win)),
+                        zeroZone=self._zero_zone,
+                        criteria=self._subpix_criteria
+                    )
             except cv2.error as e:
                 logger.error(e)
 
