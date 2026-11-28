@@ -84,7 +84,7 @@ class MultiviewSettings:
     max_sample_rms: float = 5.0
 
     # Std dev of the positions of the board's printed points, % of a square
-    board_tolerance: float = 0.0
+    board_tolerance: float = 1.0
 
 
 @dataclass

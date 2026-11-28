@@ -23,7 +23,7 @@ max_depth_ratio = 2.0
 # Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
 max_sample_rms = 5.0
 # Std dev of the board's printed points positions, % of a square. 0 = board is the exact grid
-board_tolerance = 0.0
+board_tolerance = 1.0
 
 # Optimiser bounds for the distortion coefficients
 [distortion_bounds]
