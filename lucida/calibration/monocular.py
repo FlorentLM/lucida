@@ -207,26 +207,37 @@ class MonocularCalibrationTool:
         if len(self._image_points_stack) < self._min_samples:
             return False
 
-        # Nothing known about this camera -> focal search
-        has_guess = self.camera.intrinsics.is_set
-        seed_K = None if (has_guess or self._initial_intrinsics.is_set) else self._search_seed()
+        # Starting points: current intrinsics (if any), focal search (if nothing known).
+        # A guess (lens specs, never calibrated) is not necessarily in the right basin, so focal search
+        # is tried too and the fit with the lowest RMS is kept (same views so the two RMS compare)
+        intr = self.camera.intrinsics
+        has_guess = intr.is_set
+        bare_guess = has_guess and intr.covariance is None and intr.rms is None
+        seed_K = self._search_seed() if bare_guess or not (has_guess or self._initial_intrinsics.is_set) else None
 
+        starts = []
         if has_guess:
-            K_guess, D_guess = self.camera.K, self.camera.D
-        elif seed_K is not None:
-            K_guess, D_guess = seed_K, np.zeros_like(np.asarray(self.camera.D, dtype=np.float64).ravel())
-        else:
-            K_guess, D_guess = None, None
+            starts.append(dict(K=self.camera.K, D=self.camera.D, fix_aspect_ratio=fix_aspect_ratio))
 
-        calib_results = calibrate_camera(
+        if seed_K is not None:
+            no_distortion = np.zeros_like(np.asarray(self.camera.D, dtype=np.float64).ravel())
+            if has_guess:
+                # the guess at f of the search (fx/fy ratio is kept)
+                K = np.array(self.camera.K, dtype=np.float64)
+                K[[0, 1], [0, 1]] *= 2.0 * seed_K[0, 0] / (K[0, 0] + K[1, 1])
+                starts.append(dict(K=K, D=no_distortion, fix_aspect_ratio=fix_aspect_ratio))
+            else:
+                starts.append(dict(K=seed_K, D=no_distortion))      # fx == fy in the search: ratio left free
+
+        if not starts:
+            starts.append({})
+
+        views = dict(
             board=self.calibration_board,
             image_points_samples=self._image_points_stack,
             image_points_ids_samples=self._points_ids_stack,
             image_size_wh=self.camera.image_size,
-            K=K_guess,
-            D=D_guess,
-            distortion_model=self.camera.distortion_model,
-            fix_aspect_ratio=fix_aspect_ratio and has_guess     # not from focal search (fx == fy)
+            distortion_model=self.camera.distortion_model
         )
 
         calib_results = None

@@ -403,11 +403,16 @@ class MultiviewCalibrationTool:
 
         # Depth consistency: assume all cameras are within _DEPTH_CONSISTENCY_RATIO from the board
         board_distances = xp.linalg.norm(sample.T_o2c[:, :3, 3], axis=-1)
-        ref_distance = xp.median(board_distances[is_known])
-        depth_plausible = (
-            (board_distances >= ref_distance / self._max_depth_ratio) &
-            (board_distances <= ref_distance * self._max_depth_ratio)
-        )
+
+        trusted = np.array([self.rig[int(i)].intrinsics.covariance is not None for i in active_indices])
+        depth_plausible = np.ones(len(active_indices), dtype=bool)
+
+        if np.any(trusted & np.asarray(is_known)):
+            ref_distance = xp.median(board_distances[trusted & np.asarray(is_known)])
+            depth_plausible = ~trusted | np.asarray(
+                (board_distances >= ref_distance / self._max_depth_ratio) &
+                (board_distances <= ref_distance * self._max_depth_ratio)
+            )
 
         # Only keep sample if it strengthens a weak link or adds new info to at least 1 camera
         should_add = self._weakest_pair_link(sample.cam_indices) < self._min_shared_samples
@@ -655,14 +660,20 @@ class MultiviewCalibrationTool:
                 points3d = points3d_flat.reshape(P, N, 3)  # (P, N, 3)
 
                 # A camera started from the focal search has a range of focals (not a single value):
-                # measure the focal against the nearest point of that range
+                # measure the focal against the nearest point of that range. A guess (lens specs: no
+                # covariance, no rms, no range) counts as the range guess / max_focal_ratio to guess x max_focal_ratio
                 ref_K = initial_K.copy()
+                max_ratio = self.profile.sanity_checks.max_focal_ratio
 
                 for i, cam in enumerate(self.rig):
                     lo = cam.intrinsics.stats.get('focal_range_min')
+                    hi = cam.intrinsics.stats.get('focal_range_max', np.inf)
+
+                    if lo is None and cam.intrinsics.covariance is None and cam.intrinsics.rms is None:
+                        f_guess = 0.5 * (ref_K[i, 0, 0] + ref_K[i, 1, 1])
+                        lo, hi = f_guess / max_ratio, f_guess * max_ratio
 
                     if lo is not None:
-                        hi = cam.intrinsics.stats.get('focal_range_max', np.inf)
                         f_now = 0.5 * (float(current_K[i][0, 0]) + float(current_K[i][1, 1]))
                         f_ref = 0.5 * (ref_K[i, 0, 0] + ref_K[i, 1, 1])
                         f_near = float(np.clip(f_now, lo, hi))
