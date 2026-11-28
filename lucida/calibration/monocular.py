@@ -26,12 +26,12 @@ logger = logging.getLogger(__name__)
 class MonocularCalibrationTool:
 
     def __init__(self,
-                 camera: CameraModel,
-                 calibration_board: Union['ChessBoard', 'CharucoBoard'],
-                 min_samples: Optional[int] = None,
-                 max_samples: Optional[int] = None,
-                 profile: Optional[Profile] = None
-                 ):
+            camera: CameraModel,
+            calibration_board: Union['ChessBoard', 'CharucoBoard'],
+            min_samples: Optional[int] = None,
+            max_samples: Optional[int] = None,
+            profile: Optional[Profile] = None
+        ):
         """
         Args:
             camera: The CameraModel instance to be optimised (it is modified in-place)

@@ -404,7 +404,8 @@ class MultiviewCalibrationTool:
             self._keep_if_linking(sample)
             return
 
-        # Depth consistency: assume all cameras are within _DEPTH_CONSISTENCY_RATIO from the board
+        # Depth consistency: assume all cameras are within max_depth_ratio from the board. PnP distance scales
+        # with f so it only tells something for cameras with trusted intrinsics (a covariance)
         board_distances = xp.linalg.norm(sample.T_o2c[:, :3, 3], axis=-1)
 
         trusted = np.array([self.rig[int(i)].intrinsics.covariance is not None for i in active_indices])
@@ -904,7 +905,7 @@ class MultiviewCalibrationTool:
                               best: Tuple[bool, Dict], label: str) -> Tuple[bool, Dict]:
         """
         If a camera starts from zero, rerun with all the cameras' k1 at barrel values
-        (2 and 4 times distortion_change) and keep the lowest cost.
+        (2x and 4x distortion_change, within the profile's bounds) and keep the lowest cost.
         """
 
         D_start = np.array(D0, dtype=np.float64)
