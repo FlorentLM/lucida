@@ -1,23 +1,30 @@
 from pathlib import Path
-from typing import Optional, Any, Dict, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Any, Dict, Sequence, Tuple, Union
 import numpy as np
 import cv2
 import matplotlib
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.colors import LinearSegmentedColormap, ListedColormap
 from mpl_toolkits.mplot3d import Axes3D
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection, Line3DCollection
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.spatial import ConvexHull, QhullError
+from scipy.sparse import coo_matrix
 
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
-from lucida.core.commons import coordinate_systems, dist_coeffs_names
+from lucida.core.commons import coordinate_systems, dist_coeffs_names, EXTRINSICS_NAMES
 from lucida.geometry.backend import xp, ArrayLike, xp_float
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax, lookat_matrix
 
+if TYPE_CHECKING:
+    from lucida.calibration.bundle_adjustment import ParameterLayout
+
 
 CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2', '#073b4c', '#ee6c4d']
+
+CORR_CMAP = 'Spectral_r'
+DIAG_COLOUR = '#4c72b0'
 
 
 # ──────────────── Some helpers ────────────────
@@ -970,157 +977,421 @@ def plot_spatial_metric(
     plt.show()
 
 
-def plot_metric_correlations(
-        metrics_dict: Dict[str, Any],
-        figsize: Tuple[int, int] = (14, 4)
-) -> None:
+def plot_metric_correlations(metrics_dict: Dict[str, Any]):
     """
-    Plots correlations between different point quality metrics.
-    - Error vs. parallax
-    - Error vs. observation count
-    - std dev vs. error (is high error consistently high or just noisy?)
+    Corner pair plot of per-point quality metrics: reprojection error, std, parallax and
+    observation count.
     """
+    import pandas as pd
+    import seaborn as sns
 
-    mre = np.asarray(xp.asarray(metrics_dict.get('mre_per_point', [])))
-    para = np.asarray(xp.asarray(metrics_dict.get('parallax_score', [])))
-    track = np.asarray(xp.asarray(metrics_dict.get('observation_count', [])))
-    std = np.asarray(xp.asarray(metrics_dict.get('std_per_point', [])))
+    columns = {
+        'MRE (px)': 'mre_per_point',
+        'std (px)': 'std_per_point',
+        'Parallax score': 'parallax_score',
+        'Observations': 'observation_count'
+    }
+    data = {name: np.asarray(xp.asarray(metrics_dict[key]), dtype=np.float64).ravel()
+            for name, key in columns.items() if metrics_dict.get(key) is not None}
 
-    if len(mre) == 0:
+    if 'MRE (px)' not in data:
         print("No per-point metrics found to plot.")
-        return
+        return None
 
-    mask = np.isfinite(mre)
-    if len(para) > 0: mask &= np.isfinite(para)
-    if len(track) > 0: mask &= np.isfinite(track)
-    if len(std) > 0: mask &= np.isfinite(std)
+    df = pd.DataFrame(data).replace([np.inf, -np.inf], np.nan).dropna()
 
-    mre = mre[mask]
-    if len(para) > 0: para = para[mask]
-    if len(track) > 0: track = track[mask]
-    if len(std) > 0: std = std[mask]
+    g = sns.PairGrid(df, corner=True, diag_sharey=False, height=2.2)
+    g.map_diag(sns.histplot, color=DIAG_COLOUR, alpha=0.5, edgecolor=DIAG_COLOUR, linewidth=0.6)
 
-    fig, axes = plt.subplots(1, 3, figsize=figsize)
+    lower = list(zip(*np.tril_indices(df.shape[1], -1)))
+    for (i, j), colour in zip(lower, sns.color_palette('Set2', len(lower))):
+        g.axes[i, j].scatter(df.iloc[:, j], df.iloc[:, i], s=8, facecolor=[*colour, 0.3],
+                             edgecolor=[*0.8 * np.array(colour), 0.6], linewidth=0.5)
 
-    # Error vs. Parallax
-    if len(para) > 0:
-        axes[0].scatter(para, mre, s=5, alpha=0.4, c='teal')
-        axes[0].set_xlabel('Parallax score (higher is better)')
-        axes[0].set_ylabel('Mean Reprojection Error (px)')
-        axes[0].set_title('Error vs. Parallax')
-        axes[0].set_ylim(0, np.percentile(mre, 98))
-        axes[0].grid(True, alpha=0.3)
-    else:
-        axes[0].text(0.5, 0.5, "No parallax data", ha='center')
-
-    # Error vs. Observation count
-    if len(track) > 0:
-        unique_tracks = np.unique(track)
-        if len(unique_tracks) < 20:
-            data_to_plot = [mre[track == t] for t in unique_tracks]
-            axes[1].boxplot(data_to_plot, positions=unique_tracks, widths=0.6, showfliers=False)
-            axes[1].set_xlabel('Observation count (cameras)')
-            axes[1].set_ylabel('Mean Reprojection Error (px)')
-            axes[1].set_title('Error vs. Observation count')
-        else:
-            axes[1].scatter(track, mre, s=5, alpha=0.4, c='purple')
-    else:
-        axes[1].text(0.5, 0.5, "No obs. count data", ha='center')
-
-    # std vs. error
-    if len(std) > 0:
-        axes[2].scatter(mre, std, s=5, alpha=0.4, c='orange')
-        axes[2].set_xlabel('Mean Reprojection Error (px)')
-        axes[2].set_ylabel('std dev of Error (px)')
-        axes[2].set_title('Consistency check')
-        lim = max(np.percentile(mre, 98), np.percentile(std, 98))
-        axes[2].plot([0, lim], [0, lim], 'k--', alpha=0.5, label='y=x')
-        axes[2].set_xlim(0, lim)
-        axes[2].set_ylim(0, lim)
-        axes[2].grid(True, alpha=0.3)
-        axes[2].legend()
-    else:
-        axes[2].text(0.5, 0.5, "No std data", ha='center')
-
-    plt.tight_layout()
-    plt.show()
+    return g
 
 
-def plot_parameter_correlations(
-        camera: 'CameraModel',
-        figsize: Tuple[int, int] = (14, 6),
-        cmap: str = 'RdBu_r'
-) -> None:
-    """Plots the Correlation matrices for Intrinsics and Extrinsics."""
+def plot_parameter_correlations(camera: 'CameraModel', cmap: str = CORR_CMAP):
+    """
+    Correlation matrices of a camera's intrinsics and extrinsics.
+    """
+    import seaborn as sns
 
-    has_intr = camera.intrinsics.covariance is not None
-    has_extr = camera.extrinsics.covariance is not None
+    parts = []
+    if camera.intrinsics.covariance is not None:
+        coeffs = dist_coeffs_names(camera.distortion_model)
+        parts.append((f"Intrinsics ({camera.distortion_model} model)", camera.intrinsics.covariance,
+                      ['fx', 'fy', 'cx', 'cy'] + coeffs))
+    if camera.extrinsics.covariance is not None:
+        parts.append(("Extrinsics (se(3))", camera.extrinsics.covariance, EXTRINSICS_NAMES))
 
-    if not has_intr and not has_extr:
+    if not parts:
         print(f"Camera '{camera.name}' has no covariance data.")
-        return
+        return None
 
-    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    fig, axes = plt.subplots(1, len(parts), figsize=(6.5 * len(parts), 5.5), squeeze=False, layout='constrained')
 
-    # Intrinsics
-    if has_intr:
-        cov_I = np.asarray(camera.intrinsics.covariance)
-        corr_I = covariance_to_correlation(cov_I)
-        coeffs_names = dist_coeffs_names(camera.distortion_model)
-        labels_I = ['fx', 'fy', 'cx', 'cy'] + coeffs_names
+    for ax, (title, cov, labels) in zip(axes[0], parts):
+        corr = covariance_to_correlation(np.asarray(cov, dtype=np.float64))
+        labels = labels[:len(corr)]
+        sns.heatmap(corr, ax=ax, mask=np.triu(np.ones_like(corr, dtype=bool), 1), cmap=cmap, vmin=-1, vmax=1,
+                    annot=True, fmt='.2f', annot_kws=dict(size=7), square=True,
+                    xticklabels=labels, yticklabels=labels, cbar_kws=dict(shrink=0.7))
+        ax.set_title(title)
 
-        # Truncate labels if matrix size doesn't match expected model (e.g. partial calibration)
-        if len(labels_I) != corr_I.shape[0]:
-            labels_I = labels_I[:corr_I.shape[0]]
+    fig.suptitle(f"Correlation matrices: camera {camera.name}")
 
-        im1 = axes[0].imshow(corr_I, cmap=cmap, vmin=-1, vmax=1)
-        axes[0].set_title(f"Intrinsics Correlation\n{camera.distortion_model.title()} model ({', '.join(coeffs_names)})")
+    return fig
 
-        # Ticks
-        axes[0].set_xticks(range(len(labels_I)))
-        axes[0].set_yticks(range(len(labels_I)))
-        axes[0].set_xticklabels(labels_I, rotation=45)
-        axes[0].set_yticklabels(labels_I)
 
-        # Annotate values
-        for i in range(len(labels_I)):
-            for j in range(len(labels_I)):
-                val = corr_I[i, j]
-                if abs(val) > 0.3:  # only show significant correlations
-                    color = "white" if abs(val) > 0.7 else "black"
-                    axes[0].text(j, i, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8)
+# ──────────────── Bundle adjustment matrices ────────────────
 
-        plt.colorbar(im1, ax=axes[0], fraction=0.046, pad=0.04)
+def _param_axis(layout: 'ParameterLayout', camera_names: Optional[Sequence[str]] = None) -> Dict[str, np.ndarray]:
+    """Parameters of the layout regrouped per camera / frame / point."""
+
+    section, group, label = np.array(layout.labels(camera_names)).T
+    axis = dict(idx=np.arange(len(section)), section=section, group=group, label=label)
+    _, first, inverse = np.unique(_group_keys(axis), return_index=True, return_inverse=True)
+    order = np.argsort(first[inverse], kind='stable')
+
+    return {k: a[order] for k, a in axis.items()}
+
+
+def _runs(keys: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Starts and stops of the runs of equal consecutive keys."""
+    change = np.flatnonzero(keys[1:] != keys[:-1]) + 1
+    return np.r_[0, change], np.r_[change, len(keys)]
+
+
+def _group_keys(axis: Dict[str, np.ndarray]) -> np.ndarray:
+    return np.char.add(np.char.add(axis['section'], '\0'), axis['group'])
+
+
+def _draw_axis_labels(ax, axis: Dict[str, np.ndarray], side: str, max_fine: int, max_groups: int):
+
+    top = side == 'top'
+    n = len(axis['idx'])
+    offset = 2.0
+    unit = (ax.bbox.width if top else ax.bbox.height) * 72 / ax.figure.dpi / n     # points per element (approx.)
+
+    def place(pos, off):
+        if top:
+            return dict(xy=(pos, 1), xycoords=('data', 'axes fraction'), xytext=(0, off), textcoords='offset points')
+        return dict(xy=(1, pos), xycoords=('axes fraction', 'data'), xytext=(off, 0), textcoords='offset points')
+
+    def text(pos, s, off, fs, rotate):
+        align = dict(ha='center', va='bottom') if top else dict(ha='left', va='center')
+        ax.annotate(s, **place(pos, off), **align, fontsize=fs, rotation=(90 if top else 270) if rotate else 0)
+
+    def tick(pos, length, lw, color):
+        ax.annotate('', **place(pos, length), arrowprops=dict(arrowstyle='-', lw=lw, color=color, shrinkA=0, shrinkB=0))
+
+    if n <= max_fine and any(axis['label']) and unit >= 4.5:
+        fs = min(6.0, unit - 0.5)
+        rotate = top and n > 40
+
+        for k, s in enumerate(axis['label']):
+            text(k, s, offset, fs, rotate)
+
+        longest = max(len(s) for s in axis['label'])
+        offset += (0.65 * fs * longest if rotate or not top else fs) + 3
+
+    starts, stops = _runs(_group_keys(axis))
+    room = unit * np.min(stops - starts)        # narrowest group, in points
+
+    if len(starts) <= max_groups and any(axis['group']) and room >= 5:
+        fs = 8 if len(starts) <= 24 else 6
+
+        width = 0.65 * fs * max(len(axis['group'][a]) for a in starts)
+        along = width + 4 <= room       # text runs along the axis edge (horizontal on top, vertical on the right)
+        for a, b in zip(starts, stops):
+            text((a + b - 1) / 2, axis['group'][a], offset, min(fs, room - 1), along != top)
+
+        offset += (fs if along else width) + 4
+        for a in starts[1:]:
+            tick(a - 0.5, offset, 0.6, '#3d5a98')
+
+    starts, stops = _runs(axis['section'])
+    if len(starts) > 1:
+        for a, b in zip(starts, stops):
+            if unit * (b - a) >= 0.65 * 11 * len(axis['section'][a]):
+                text((a + b - 1) / 2, axis['section'][a], offset, 11, not top)
+        for a in starts[1:]:
+            tick(a - 0.5, offset + 14, 1.0, '#a3268c')
+
+
+def _draw_block_matrix(
+        M,
+        rows: Dict[str, np.ndarray],
+        cols: Dict[str, np.ndarray],
+        scale: str,
+        drop_empty_rows: bool,
+        max_pixels: int,
+        max_fine: int,
+        max_groups: int,
+        aspect: str,
+        figsize: Tuple[float, float],
+        title: Optional[str]
+    ):
+    """
+    Draw a matrix (dense or sparse) with its rows and columns reordered and labelled.
+    Very large matrices are pooled to max_pixels.
+    """
+
+    M = coo_matrix(M)
+    nz = M.data != 0
+    r, c, v = M.row[nz], M.col[nz], M.data[nz]
+
+    if scale == 'auto':
+        if M.dtype == bool:
+            scale = 'structure'
+        else:
+            unit = M.shape[0] == M.shape[1] and np.allclose(M.diagonal(), 1) and np.all(np.abs(v) <= 1 + 1e-9)
+            scale = 'signed' if unit else 'log'
+    if scale not in ('structure', 'log', 'signed'):
+        raise ValueError(f"scale must be 'auto', 'structure', 'log' or 'signed', got '{scale}'")
+
+    def positions(axis, size):
+        pos = np.full(size, -1, dtype=np.int64)
+        pos[axis['idx']] = np.arange(len(axis['idx']))
+        return pos
+
+    pr, pc = positions(rows, M.shape[0])[r], positions(cols, M.shape[1])[c]
+    shown = (pr >= 0) & (pc >= 0)
+    pr, pc, v = pr[shown], pc[shown], v[shown].astype(np.float64)
+
+    if drop_empty_rows:
+        has = np.zeros(len(rows['idx']), dtype=bool)
+        has[pr] = True
+        rows = {k: a[has] for k, a in rows.items()}
+        pr = np.cumsum(has)[pr] - 1
+
+    nr, nc = len(rows['idx']), len(cols['idx'])
+    H, W = min(nr, max_pixels), min(nc, max_pixels)
+
+    vals = {
+        'structure': np.ones_like(v),
+        'log': np.log10(np.abs(v)),
+        'signed': v
+    }[scale]
+
+    order = np.argsort(np.abs(v), kind='stable')
+    img = np.full((H, W), np.nan)
+    img[(pr * H // nr)[order], (pc * W // nc)[order]] = vals[order]
+
+    fig, ax = plt.subplots(figsize=figsize, layout='constrained')
+    ax.set_facecolor('#fbfbee')
+
+    if scale == 'structure':
+        cmap, vmin, vmax = ListedColormap(['#8c8c8c']), 0, 1
+
+    elif scale == 'signed':
+        lim = float(np.max(np.abs(v))) if len(v) else 1.0
+        cmap, vmin, vmax = 'RdBu_r', -lim, lim
     else:
-        axes[0].text(0.5, 0.5, "No Intrinsics covariance", ha='center')
-        axes[0].axis('off')
+        cmap = 'viridis'
+        vmin, vmax = (np.percentile(vals, 1), np.max(vals)) if len(v) else (0, 1)
 
-    # Extrinsics
-    if has_extr:
-        cov_E = np.asarray(camera.extrinsics.covariance)
-        corr_E = covariance_to_correlation(cov_E)
-        labels_E = ['rx', 'ry', 'rz', 'tx', r'$\tau$y', r'$\tau$z']
+    im = ax.imshow(img, extent=(-0.5, nc - 0.5, nr - 0.5, -0.5), interpolation='nearest', aspect=aspect,
+                   cmap=cmap, vmin=vmin, vmax=vmax, zorder=1)
 
-        im2 = axes[1].imshow(corr_E, cmap=cmap, vmin=-1, vmax=1)
-        axes[1].set_title("Extrinsics Correlation\nLie Algebra SE(3)")
+    # Grid, group and section lines
+    if nr <= max_fine and nc <= max_fine:
+        ax.vlines(np.arange(1, nc) - 0.5, -0.5, nr - 0.5, color='#b9d9a6', lw=0.3, zorder=2)
+        ax.hlines(np.arange(1, nr) - 0.5, -0.5, nc - 0.5, color='#b9d9a6', lw=0.3, zorder=2)
 
-        axes[1].set_xticks(range(6))
-        axes[1].set_yticks(range(6))
-        axes[1].set_xticklabels(labels_E, rotation=45)
-        axes[1].set_yticklabels(labels_E)
+    for axis, lines, other in ((cols, ax.vlines, nr), (rows, ax.hlines, nc)):
+        starts = _runs(_group_keys(axis))[0][1:]
+        if len(starts) <= 4 * max_groups:
+            lines(starts - 0.5, -0.5, other - 0.5, color='#3d5a98', lw=0.5, alpha=0.6, zorder=3)
+        lines(_runs(axis['section'])[0][1:] - 0.5, -0.5, other - 0.5, color='#a3268c', lw=1.0, zorder=4)
 
-        for i in range(6):
-            for j in range(6):
-                val = corr_E[i, j]
-                if abs(val) > 0.3:
-                    color = "white" if abs(val) > 0.7 else "black"
-                    axes[1].text(j, i, f"{val:.2f}", ha="center", va="center", color=color, fontsize=8)
+    ax.set_xticks([])
+    ax.set_yticks([])
 
-        plt.colorbar(im2, ax=axes[1], fraction=0.046, pad=0.04)
+    _draw_axis_labels(ax, cols, 'top', max_fine, max_groups)
+    _draw_axis_labels(ax, rows, 'right', max_fine, max_groups)
+
+    if scale != 'structure':
+        label = 'log$_{10}$ |value|' if scale == 'log' else 'value'
+        fig.colorbar(im, ax=ax, location='bottom', fraction=0.03, pad=0.01, aspect=50, label=label)
+
+    if title:
+        fig.suptitle(title)
+
+    return fig
+
+
+def plot_parameter_matrix(
+        M,
+        layout: 'ParameterLayout',
+        camera_names: Optional[Sequence[str]] = None,
+        scale: str = 'auto',
+        max_pixels: int = 2000,
+        max_fine: int = 150,
+        max_groups: int = 60,
+        figsize: Tuple[float, float] = (12, 12),
+        title: Optional[str] = None
+    ):
+    """
+    Plots a matrix of the bundle adjustment: J^T J, a covariance or a correlation,
+    over the whole optimisation vector or only its camera part.
+
+    Parameters are regrouped per camera / frame / point.
+
+    Similar to figures in 10.3390/s24237416
+
+    Args:
+        M: Square matrix, dense or sparse. Boolean for the structure only
+        layout: Layout of the optimisation vector
+        camera_names: Optional camera names
+        scale: 'structure' (non-zero entries), 'log' (log10 of the magnitude), 'signed' (diverging, e.g. correlation),
+               or 'auto' (structure if boolean, signed if unit diagonal and |values| <= 1, log otherwise)
+        max_pixels: Larger matrices are pooled to this many pixels per side
+        max_fine: Per-parameter labels and grid up to this many parameters
+        max_groups: Group labels up to this many groups per side
+        figsize: Figure size
+        title: Optional title
+    """
+
+    axis = _param_axis(layout, camera_names)
+    axis = {k: a[axis['idx'] < M.shape[0]] for k, a in axis.items()}
+
+    return _draw_block_matrix(
+        M=M,
+        rows=axis,
+        cols=axis,
+        scale=scale,
+        drop_empty_rows=False,
+        max_pixels=max_pixels,
+        max_fine=max_fine,
+        max_groups=max_groups,
+        aspect='equal',
+        figsize=figsize,
+        title=title
+    )
+
+
+def plot_jacobian(
+        J,
+        layout: 'ParameterLayout',
+        camera_names: Optional[Sequence[str]] = None,
+        scale: str = 'auto',
+        drop_empty_rows: bool = True,
+        max_pixels: int = 2000,
+        max_fine: int = 150,
+        max_groups: int = 60,
+        figsize: Tuple[float, float] = (10, 12),
+        title: Optional[str] = None
+    ):
+    """
+    Plots the bundle adjustment Jacobian (residuals x parameters).
+
+    Args:
+        J: Jacobian (dense or sparse), or its sparsity pattern
+        layout: Layout of the optimisation vector
+        drop_empty_rows: Hide the rows without any non-zero entry (unobserved points)
+    """
+
+    if J.shape[1] != layout.size:
+        raise ValueError(f"Jacobian has {J.shape[1]} columns, the layout {layout.size} parameters")
+
+    section, group = layout.residual_labels(J.shape[0], camera_names)
+
+    rows = dict(
+        idx=np.arange(J.shape[0]),
+        section=section,
+        group=group,
+        label=np.full(J.shape[0], '')
+    )
+
+    return _draw_block_matrix(
+        M=J,
+        rows=rows,
+        cols=_param_axis(layout=layout,camera_names=camera_names),
+        scale=scale,
+        drop_empty_rows=drop_empty_rows,
+        max_pixels=max_pixels,
+        max_fine=max_fine,
+        max_groups=max_groups,
+        aspect='auto',
+        figsize=figsize,
+        title=title
+    )
+
+
+def plot_parameter_pairs(
+        camera_or_cov: Union['CameraModel', ArrayLike],
+        part: str = 'intrinsics',
+        labels: Optional[Sequence[str]] = None,
+        nb_samples: int = 1000,
+        seed: int = 0,
+        cmap: str = CORR_CMAP
+    ):
+    """
+    Corner pair plot of samples drawn from a posterior covariance, points coloured by their correlation
+    coefficient.
+
+    Parameters with zero variance (fixed) are not plotted.
+
+    Args:
+        camera_or_cov: A CameraModel, or a covariance matrix
+        part: 'intrinsics' or 'extrinsics' (CameraModel only)
+        labels: Parameter names (covariance only)
+        nb_samples: Samples drawn from the Gaussian
+        seed: Random seed for the samples
+        cmap: Diverging colormap for the correlation
+    """
+    import pandas as pd
+    import seaborn as sns
+
+    title = None
+
+    if isinstance(camera_or_cov, CameraModel):
+        cam = camera_or_cov
+        if part == 'intrinsics':
+            cov, labels = cam.intrinsics.covariance, ['fx', 'fy', 'cx', 'cy'] + dist_coeffs_names(cam.distortion_model)
+        elif part == 'extrinsics':
+            cov, labels = cam.extrinsics.covariance, EXTRINSICS_NAMES
+        else:
+            raise ValueError(f"part must be 'intrinsics' or 'extrinsics', got '{part}'")
+        if cov is None:
+            raise ValueError(f"Camera '{cam.name}' has no {part} covariance")
+
+        title = f"{part.title()} posterior: camera {cam.name}"
+
     else:
-        axes[1].text(0.5, 0.5, "No Extrinsics Covariance", ha='center')
-        axes[1].axis('off')
+        cov = camera_or_cov
 
-    plt.suptitle(f"Correlation matrices: Camera {camera.name}")
-    plt.tight_layout()
-    plt.show()
+    cov = np.asarray(cov, dtype=np.float64)
+    labels = list(labels) if labels is not None else [f'p{i}' for i in range(len(cov))]
+    free = np.diag(cov) > 0
+    cov = cov[np.ix_(free, free)]
+    labels = [f'Δ{l}' for l, f in zip(labels, free) if f]
+
+    samples = np.random.default_rng(seed).multivariate_normal(np.zeros(len(labels)), cov, nb_samples, method='eigh')
+
+    corr = covariance_to_correlation(cov)
+    cm = plt.get_cmap(cmap)
+
+    g = sns.PairGrid(pd.DataFrame(samples, columns=labels), corner=True, diag_sharey=False, height=1.6)
+    g.map_diag(sns.kdeplot, fill=True, color=DIAG_COLOUR, alpha=0.35, linewidth=1)
+
+    for i, j in zip(*np.tril_indices(len(labels), -1)):
+        ax, colour = g.axes[i, j], np.array(cm(0.5 + 0.5 * corr[i, j]))
+
+        ax.scatter(samples[:, j], samples[:, i], s=10, facecolor=[*colour[:3], 0.3],
+                   edgecolor=[*0.8 * colour[:3], 0.6], linewidth=0.5)
+
+        ax.text(0.04, 0.96, f'ρ={corr[i, j]:.2f}', transform=ax.transAxes, ha='left', va='top', fontsize=7,
+                color='0.2', fontweight='bold' if abs(corr[i, j]) > 0.5 else 'normal',
+                bbox=dict(boxstyle='round,pad=0.15', facecolor='white', edgecolor='none', alpha=0.8), zorder=3)
+
+    g.tick_params(axis='x', labelrotation=45, labelsize=7)
+    g.tight_layout()
+
+    if title:
+        g.figure.suptitle(title)
+        g.figure.subplots_adjust(top=0.95)
+
+    return g

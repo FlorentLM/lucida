@@ -28,6 +28,7 @@ dependencies = [
     "rtoml",
     "alive-progress",
     "matplotlib",
+    "seaborn>=0.13.2",
 ]
 
 [project.optional-dependencies]
