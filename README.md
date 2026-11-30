@@ -1,187 +1,230 @@
 # Lucida
 
-**Lucida** is a Python toolkit for precision camera geometry, single-view calibration, and multi-view rig calibration. It features a backend-agnostic geometry kernel (NumPy/JAX) and supports robust Bundle Adjustment (JAX only).
+Camera geometry and calibration in Python: camera models, single-camera (intrinsics) calibration, and multi-camera
+calibration with bundle adjustment, from a board or from tracked points.
 
-## Ultra basic usage examples
+## Install
 
-### 1. Camera models and geometry
+```bash
+pip install "lucida[jax] @ git+https://github.com/FlorentLM/lucida"
+```
 
-Create a camera model from specifications, project 3D points, and visualise rays.
+The geometry code can run on JAX or pure NumPy. Bundle adjustment (multi-camera calibration) needs JAX.
+
+## Using it as a library
+
+### Camera models
 
 ```python
 import numpy as np
-from lucida import CameraModel, Intrinsics, Extrinsics
+from lucida import CameraModel, CameraRig, Intrinsics, Extrinsics
 
-# Define Intrinsics (from physical specs)
-intrinsics = Intrinsics.from_specs(
-    image_size=(1920, 1080),
-    focal=35.0,             # 35mm lens
-    sensor='Full frame',    # 36x24mm sensor
-    distortion_model='standard'
-)
+intrinsics = Intrinsics.from_specs(image_size=(1920, 1080), focal=35.0, sensor='Full frame')
+cam = CameraModel(intrinsics, Extrinsics(rvec=[0, 0, 0], tvec=[0, 0, 0]), name='cam_01')
 
-# Define Extrinsics (Camera at origin, looking forward)
-extrinsics = Extrinsics(
-    tvec=[0, 0, 0],
-    rvec=[0, 0, 0], 
-    convention='c2w' # Camera-to-World
-)
-
-# Create camera model
-cam = CameraModel(intrinsics, extrinsics, name="cam_01")
-
-# Project 3D points
-points_3d = np.array([
-    [0, 0, 1000],  # 1m in front
-    [500, 200, 2000]
-])
-
-pixels, valid_mask = cam.project(points_3d)
-print(f"Projected Pixels:\n{pixels}")
-
-# Raycast (back-projection)
+pixels = cam.project(np.array([[0, 0, 1000], [500, 200, 2000]]))
 origins, directions = cam.raycast(pixels)
+
+cam.save('cam_01.toml')
+rig = CameraRig(cameras=[cam, CameraModel.load('cam_02.toml')])
+rig.save('camera_rig.toml')
 ```
 
-### 2. Creating calibration boards
-Generate SVG files for Charuco or Chessboards to print.
+> [!NOTE]
+> `Extrinsics` defaults to world-to-camera, pass `convention='c2w'` for camera-to-world.
+
+### Boards
 
 ```python
 from lucida.calibration import CharucoBoard
 
-# Define a 5x7 Charuco board with 30mm squares
-board = CharucoBoard(
-    rows=5, 
-    cols=7, 
-    square_length=30.0, # in millimetres
-    marker_size=4       # Aruco marker size (in squares)
-)
-
-# Generate SVG for printing
-svg_content = board.to_svg()
-with open("calibration_target.svg", "w") as f:
-    f.write(svg_content)
+board = CharucoBoard(rows=6, cols=5, square_length=20.0, marker_size=4)   # square_length in mm
+# or ChessBoard if you use a board without markers
+board.save('board.toml')
+open('board.svg', 'w').write(board.to_svg())
 ```
 
-### 3. Monocular calibration
-Calibrate a single camera using the calibration board. Note that **detection** and **calibration logic** are decoupled.
+### Single camera (intrinsics)
+
+The tools take detections one at a time, so they work the same with a live camera, a video, or a folder of images.
+The camera is updated in place.
 
 ```python
 import cv2
-from lucida import CameraModel, Intrinsics, Extrinsics
-from lucida.calibration import MonocularCalibrationTool, CharucoBoard, CharucoDetector
+from lucida.calibration import MonocularCalibrationTool
 
-# Setup camera (with a guess), and the board
-cam = CameraModel(
-    Intrinsics.from_specs((1920, 1080), focal=50, sensor='APS-C'),
-    Extrinsics()
-)
-
-board = CharucoBoard(rows=10, cols=7, square_length=25.0)
-
-# Init detection and solver separately
-detector = CharucoDetector(board)
+detector = board.get_detector()
 tool = MonocularCalibrationTool(cam, board)
 
-# Feed it frames
-# (mock loop, in reality, read from cv2.VideoCapture)
-for i in range(50):
-    frame = cv2.imread(f"data/calib_img_{i}.jpg")
-    
-    # Detect (stateless)
-    detection = detector.detect(frame, K=cam.K, D=cam.D)
-    
+for path in image_paths:
+    detection = detector.detect(cv2.imread(path), K=cam.K, D=cam.D)
     if detection.valid:
-        # Register (stateful)
-        # Returns True only if the frame improved calibration coverage
-        accepted = tool.register_detection(detection.image_points)
-        
-        if accepted:
-            print(f"Frame {i} accepted. Current coverage: {tool.current_coverage:.1f}%")
+        tool.register_detection(detection)
 
-# Run calibration
 if tool.compute_intrinsics():
-    print(f"Calibration successful! RMS: {cam.intrinsics.rms:.4f}")
-    cam.save("calibrated_camera.toml")
+    print(cam.intrinsics.rms)
 ```
+> [!NOTE]
+> Detectors are stateless, so detection can run in worker threads while the tool stays in the main thread.
 
-### 4. Multi-camera calibration
-Calibrate relative poses between multiple cameras.
+
+### Camera rig (extrinsics), from a board
+
+The cameras need some intrinsics to start from (a monocular calibration, or lens specs). Bundle adjustment refines poses
+and intrinsics together, along with the board's printed points (see [Imperfect boards](#imperfect-boards)).
 
 ```python
-from lucida import CameraRig
-from lucida.calibration import MultiviewCalibrationTool, CharucoDetector
+from lucida.calibration import MultiviewCalibrationTool
 
-# Load a rig with rough initial guesses
-rig = CameraRig.load("initial_rig.toml")
-board = CharucoBoard(rows=5, cols=7, square_length=30.0)
+rig = CameraRig.load('camera_rig.toml')
+tool = MultiviewCalibrationTool(rig, board, anchor_cam='cam_01')
 
-# Init tools
-detector = CharucoDetector(board)
-tool = MultiviewCalibrationTool(rig, board, anchor_cam="cam_01")
-
-# Feed synchronized frames
-# (mock example with a frame_dict = { 'cam_01': img1, 'cam_02': img2 ... } )
-for idx, frame_dict in enumerate(synchronized_stream):
-    for cam_name, img in frame_dict.items():
-
-        # Detect (stateless)
-        cam_idx = rig.get_index(cam_name)
+for frame_idx, frames in enumerate(synchronised_frames):    # one image per camera
+    for cam_idx, img in enumerate(frames):
         detection = detector.detect(img, K=rig[cam_idx].K, D=rig[cam_idx].D)
-
         if detection.valid:
-            # Buffer for stereo matching
-            # Returns True if PnP solved and frame buffered
-            tool.register_detection(cam_idx, idx, detection.image_points)
+            tool.register_detection(cam_idx, frame_idx, detection)
+    tool.flush(frame_idx)     # all cameras done for this frame
 
-# Optimize geometry
-success = tool.refine()
-
-if success:
-    print("Bundle Adjustment complete.")
-    rig.save("optimized_rig.toml")
+if tool.refine():
+    rig.save('camera_rig.toml')
 ```
 
-### 5. Threaded pipeline example
-Since the `Detector` classes are stateless, you can offload image processing to worker threads while keeping the Calibration Tool in the main thread.
+### Camera rig, from points (no board)
+
+From synchronised 2D observations of anything: a waved LED, a wand, tracked features, etc
 
 ```python
-import queue
-import threading
+from lucida.calibration import PointsCalibrationTool
 
-def worker(input_queue, output_queue, detector):
-    """Consumes images, produces detections."""
-    while True:
-        frame_data = input_queue.get()
-        if frame_data is None: break
-        
-        img = frame_data['image']
-        # Heavy image processing happens here, releasing the GIL (well, mostly)
-        det = detector.detect(img)
-        
-        output_queue.put({'det': det, 'orig': frame_data})
+tool = PointsCalibrationTool(rig)
 
-######
+# points2d: (cameras, frames, points per frame, 2), NaN where not seen
 
-# Main thread
-detector = CharucoDetector(board)
-tool = MonocularCalibrationTool(cam, board)
-# setup queues, start worker, etc ...
+tool.calibrate(points2d, distance_pair=(42, 43), known_distance=0.5)    # unknown 3D, points 42 and 43 0.5 apart: these set the scale
+tool.calibrate(points2d, points3d=points3d)     # known 3D (e.g. motion capture): rig ends up in that frame
+tool.calibrate(points2d, distance_pair=(42, 43), known_distance=0.5, refine_intrinsics=True)
 
-while True:
-    try:
-        result = out_queue.get_nowait()
-        detection = result['det']
-        
-        # Visualisation (always draw, even if rejected by tool)
-        if detection.valid:
-            draw_points(result['orig']['image'], detection.image_points)
-            
-        # Calibration Logic (lightweight)
-        if detection.valid:
-            if tool.register_detection(detection.image_points):
-                print("Added sample!")
-                
-    except queue.Empty:
-        pass
+print(tool.metrics['rms'])
 ```
+
+### Videos, from Python
+
+What `lucida-calibrate` does, without the prompts:
+
+```python
+from lucida.calibration import (CharucoBoard, Profile, init_session,
+                                calibrate_intrinsics, calibrate_extrinsics, report)
+
+rig, work_dir, videos, _, _ = init_session('my_rig')    # loads or builds the rig, matches cameras to videos
+
+board = CharucoBoard.load('board.toml')
+profile = Profile.load('generic')
+
+calibrate_intrinsics(rig, board, videos, profile=profile)
+ok, points2d = calibrate_extrinsics(rig, board, videos, profile=profile)
+
+rig.save(work_dir / 'camera_rig.toml')
+report(rig, points2d)
+```
+
+### Profiles
+
+A profile holds the thresholds and solver settings used by the tools. Two ship by default, in
+`lucida/calibration/presets/`:
+
+- `generic`: most lenses.
+- `macro`: high magnification, shallow depth of field. Tighter distortion bounds and sanity checks, and intrinsics
+  are re-estimated from scratch during the extrinsics pass instead of being used as a prior.
+
+To tune one, copy the TOML and pass its path to `Profile.load` (or `--profile`).
+
+## Command line
+
+Three commands, for calibrating a rig from one video per camera.
+
+```bash
+lucida-board board.toml                  # board.svg, to print
+lucida-board board.toml --multi-size     # several sizes on one sheet
+lucida-calibrate my_rig                  # calibrate
+lucida-report my_rig                     # inspect
+```
+
+### `lucida-calibrate`
+
+Point it at a folder of videos (or a folder with a `calibration/` subfolder holding them). You will be prompted
+for what the tool doesn't know: camera names, lens specs, and the board parameters. These can also be passed as flags:
+
+```bash
+lucida-calibrate my_rig --rows 6 --cols 5 --square 20 --marker 4 \
+    --image-size 1440x1080 --focal 25 --pixel-pitch 3.45 --profile generic
+```
+
+Use `--board path/to/board.toml` for a board you already have. Leave out `--marker` for a plain chessboard. The lens
+flags apply to every camera. For mixed lenses, answer the prompts per camera or write the `camera_rig.toml` yourself.
+
+It then runs two passes:
+
+1. Intrinsics, per camera.
+2. Extrinsics, all cameras together, with bundle adjustment refining poses and intrinsics.
+
+Results end up in:
+
+```
+my_rig/calibration/
+├── cam_A.mp4, cam_B.mp4, ...
+├── board.toml          # unless --board points elsewhere
+├── camera_rig.toml     # intrinsics, extrinsics, and paths to the board and profile
+└── detections.npz      # 2D observations, for lucida-report
+```
+
+After that, `lucida-calibrate my_rig` with no flags reruns with the same board and profile.
+
+Other options:
+
+- `--mode intrinsics` / `--mode extrinsics`: one pass only (extrinsics needs intrinsics on disk).
+- `--step N`: use every Nth frame.
+- `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
+- `--anchor NAME`: camera at the origin.
+- `--names a,b,c`: camera names, in video order.
+- `--yes`: no prompts.
+
+Board and profile paths are stored relative to the rig folder when they are inside it, so the folder can be moved.
+Several rigs can share one board file by passing the same `--board`.
+
+### `lucida-report`
+
+Prints the intrinsics, extrinsics and reprojection errors, and plots the camera layout, error maps and parameter
+correlations. `--frame N` shows a given frame, `--select worst_frame` or `--select worst_point` picks the worst one.
+
+## Printing a board
+
+```bash
+lucida-board board.toml                    # writes board.svg next to it
+lucida-board board.toml -o prints/a4.svg   # custom output path
+```
+
+The SVG is an A4 page, with the board at the size given in the TOML. Print it at 100 % (no "fit to page"), then
+measure a square with calipers: if it differs from `square_length`, put the measured value in the TOML.
+
+`--multi-size` puts several copies on the sheet, each smaller by `--factor` (default 2), down to the smallest your
+printer can resolve at `--dpi` (default 1200). Each copy is labelled with its dimensions and square size. Cut out the
+one that fits your field of view, and set `square_length` to its printed value (markers scale with it).
+
+Glue it to something flat and rigid: the calibration treats the board as a plane.
+
+## Imperfect boards
+
+Printed boards are never exactly the grid in the file. The extrinsics pass refines each board point within the
+board's plane, limited by the profile's tolerance (std dev, in % of a square):
+
+```toml
+[multiview]
+board_tolerance = 1.0    # default (0 treats the board as exact)
+```
+
+The refined points are saved in the board TOML and used by later calibrations with it. From Python, `tool.refine()`
+updates `tool.calibration_board` in place; call `board.save()` to keep them.
+
+The shape is recovered from the views, the scale is not: `square_length` still has to be measured. Around 1 % suits a
+printed board, much larger values let the board absorb errors that belong to the cameras.
