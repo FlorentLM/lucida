@@ -161,8 +161,8 @@ class PointsCalibrationTool:
             self.rig.distortion_model
         ), dtype=np.float64).reshape(C, P, N, 2)
 
-        errors = np.linalg.norm(reproj - uv, axis=-1)[vis]
-        median_error = float(np.median(np.where(np.isfinite(errors), errors, np.inf)))
+        errors = np.linalg.norm(reproj - uv, axis=-1)
+        median_error = float(np.median(np.where(np.isfinite(errors[vis]), errors[vis], np.inf)))
 
         if not median_error <= self._max_error:
             logger.error(
@@ -170,6 +170,17 @@ class PointsCalibrationTool:
                 f"max_sample_rms ({self._max_error:.2f} px). Rig unchanged."
             )
             return False
+
+        # Excluding obvious outliers (BA robust loss ignores them and so should the metrics)
+        max_error = max(SolverSettings.outlier_scale, 5.0 * median_error)
+        outliers = vis & ~(errors <= max_error)
+        if outliers.any():
+            per_cam = ', '.join(f"'{cam.name}': {int(n)}" for cam, n in zip(self.rig, outliers.sum(axis=(1, 2))) if n)
+            logger.warning(
+                f"[PointsTool] {int(outliers.sum())} of {int(vis.sum())} observations are outliers "
+                f"(> {max_error:.1f} px), excluded from the metrics ({per_cam})."
+            )
+            vis = vis & ~outliers
 
         X = np.where(X_ok[..., None], X, np.nan)
 
@@ -237,6 +248,7 @@ class PointsCalibrationTool:
         )
         metrics.update(distance_stats)
         metrics['scale_is_known'] = known_points or known_distance is not None
+        metrics['nb_outliers'] = int(outliers.sum())
 
         self.rig.update_stats(
             global_metrics=metrics,
