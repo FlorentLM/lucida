@@ -740,6 +740,10 @@ class CoverageMonitor:
 
         return rows, cols
 
+    def cells(self, points: np.ndarray) -> np.ndarray:
+        """Flat indices of the grid cells these points fall in."""
+        return np.ravel_multi_index(self._get_active_cells(points), self._grid_shape)
+
     def predict_gain(self, points: np.ndarray) -> float:
         """
         Calculates percentage of weighted area that is currently empty
