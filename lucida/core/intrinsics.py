@@ -1,6 +1,7 @@
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple, Optional, Dict, Any, Union, Sequence, cast
+import cv2
 import numpy as np
 
 from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
@@ -44,6 +45,10 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     # Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]
     # (size depends on the distortion model)
     _covariance: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
+
+    # Image undistortion tables
+    _remap: Optional[tuple] = field(init=False, repr=False, compare=False, default=None)
+    _remap_key: Optional[tuple] = field(init=False, repr=False, compare=False, default=None)
 
     placeholder_variance = 1000.0   # covariance padding: parameter never estimated
 
@@ -519,6 +524,40 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
         # back to pixels
         return norm_to_px(points_distorted_norm, self._K)
+
+    @synchronized
+    def undistort_image(self, image: np.ndarray, interpolation: int = cv2.INTER_LINEAR) -> np.ndarray:
+        """
+        Removes lens distortion from an image.
+        Remap tables (OpenCV fixed point, 1/32 px) cached, so frames of a video are cheap.
+        """
+
+        w, h = self._image_size
+        if image.shape[:2] != (h, w):
+            raise ValueError(f"Image is {image.shape[1]}x{image.shape[0]}, the intrinsics are for {w}x{h}.")
+
+        key = (self._K_version, self._D_version, self._image_size, self._model)
+
+        if self._remap_key != key:
+
+            px = np.stack(np.meshgrid(
+                np.arange(w, dtype=np.float64),
+                np.arange(h, dtype=np.float64)
+            ), axis=-1)
+
+            src = np.asarray(self.distort(px), dtype=np.float64)
+
+            du = np.gradient(src, axis=1)
+            dv = np.gradient(src, axis=0)
+
+            if (du[..., 0] * dv[..., 1] - du[..., 1] * dv[..., 0] <= 0).any():
+                back = np.asarray(self.undistort(src))
+                src[~(np.linalg.norm(back - px, axis=-1) < 1e-3)] = -1.0
+
+            self._remap = cv2.convertMaps(src[..., 0].astype(np.float32), src[..., 1].astype(np.float32), cv2.CV_16SC2)
+            self._remap_key = key
+
+        return cv2.remap(image, *self._remap, interpolation)
 
     # ──────────────── (De)serialisation and copy ────────────────
 

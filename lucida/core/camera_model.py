@@ -1,4 +1,6 @@
 from dataclasses import dataclass, field
+import cv2
+import numpy as np
 from typing import Dict, Any, Optional, Tuple, Union
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates, synced_property
@@ -613,6 +615,14 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     def distort(self, points2d: ArrayLike) -> xp.ndarray:
         """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
         return self._intrinsics.distort(points2d)
+
+    @synchronized
+    def undistort_image(self, image: np.ndarray, interpolation: int = cv2.INTER_LINEAR) -> np.ndarray:
+        """
+        Removes lens distortion from an image.
+        Remap tables (OpenCV fixed point, 1/32 px) cached, so frames of a video are cheap.
+        """
+        return self._intrinsics.undistort_image(image, interpolation)
 
     # ──────────────── Full camera methods ────────────────
 
