@@ -24,6 +24,7 @@ from lucida.geometry import (
     undistort_points,
     undistort_to_norm,
     px_to_ray,
+    norm_to_ray,
     project_to_views,
     project_to_views_multi,
     project_object_to_views,
@@ -1433,13 +1434,20 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     def raycast(
             self,
             points2d: ArrayLike,
-            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            remove_distortion: bool = True
     ) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Converts 2D pixel coordinates into 3D rays in world coordinates for all cameras.
+
+        Args:
+            points2d: 2D points per camera (C, N, 2)
+            cameras: Optional, subset of cameras to use
+            remove_distortion: If False, assumes points2d are already undistorted (linear)
+
         Returns:
             origins: (C, 3)
-            directions: (C, N, 3)
+            directions: (C, N, 3), NaN where the lens model can't be inverted
         """
         self._ensure_synced()
 
@@ -1449,7 +1457,17 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         points2d = xp.asarray(points2d)
 
-        ray_dirs_cam = px_to_ray(points2d, K_subset)  # (C, N, 3)
+        if remove_distortion:
+            ray_dirs_cam = norm_to_ray(
+                undistort_to_norm(
+                    points2d,
+                    K_subset,
+                    self._D_stack[idx],
+                    self.distortion_model
+                )
+            )  # (C, N, 3)
+        else:
+            ray_dirs_cam = px_to_ray(points2d, K_subset)
 
         # Transform directions to world frame
         R_w2c = T_subset[:, :3, :3]  # (C, 3, 3)

@@ -10,6 +10,7 @@ from lucida.geometry import (
     project_full,
     unproject,
     px_to_ray,
+    norm_to_ray,
     transform_vectors,
     projection_matrix,
     triangulate_norm,
@@ -658,23 +659,29 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def raycast(self, points2d: ArrayLike) -> Tuple[xp.ndarray, xp.ndarray]:
+    def raycast(self, points2d: ArrayLike, remove_distortion: bool = True) -> Tuple[xp.ndarray, xp.ndarray]:
         """
         Converts 2D pixel coordinates into 3D rays in 'world' coordinates.
 
         Args:
             points2d: Pixel coordinates (..., N, 2) or (..., 2)
+            remove_distortion: If False, assumes points2d are already undistorted (linear)
 
         Returns:
             origins: Ray origins in world coordinates (..., 3)
-            directions: Normalised ray direction vectors in world coordinates (..., 3)
+            directions: Normalised ray direction vectors in world coordinates (..., 3), NaN where the lens model
+                can't be inverted
         """
         self._check_updates()
 
         # origins in 'world' coordinates is just the camera centre
         ray_origins = self.extrinsics.center
 
-        ray_dirs = px_to_ray(xp.atleast_2d(points2d), self.K)
+        points2d = xp.atleast_2d(xp.asarray(points2d))
+        if remove_distortion:
+            ray_dirs = norm_to_ray(undistort_to_norm(points2d, self.K, self.D, self.intrinsics.distortion_model))
+        else:
+            ray_dirs = px_to_ray(points2d, self.K)
 
         ray_dirs_world = transform_vectors(ray_dirs, self.T_c2w)
 
