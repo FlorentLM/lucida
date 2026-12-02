@@ -270,7 +270,7 @@ class CharucoBoard(ChessBoard):
         w = self.cols * side_pixels + 2 * self.margin
         h = self.rows * side_pixels + 2 * self.margin
         s = square_size_px if square_size_px else 1
-        return self.to_opencv().generateImage((w * s, h * s), marginSize=self.margin, borderBits=self.padding)
+        return self.to_opencv().generateImage((w * s, h * s), marginSize=self.margin * s, borderBits=self.padding)
 
     def to_dict(self) -> dict:
         d = super().to_dict()
