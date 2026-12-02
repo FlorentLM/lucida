@@ -313,10 +313,10 @@ def _distortion_jacobian(
     if distorted is None:
         distorted = apply_distortion(points_norm, D, distortion_model)
 
-    h = float(xp.finfo(points_norm.dtype).eps) ** 0.5
+    h = float(xp.finfo(points_norm.dtype).eps) ** 0.5 * xp.maximum(1.0, xp.linalg.norm(points_norm, axis=-1, keepdims=True))
     columns = [
-        (apply_distortion(points_norm + offset, D, distortion_model) - distorted) / h
-            for offset in h * xp.eye(2, dtype=points_norm.dtype)
+        (apply_distortion(points_norm + h * e, D, distortion_model) - distorted) / h
+            for e in xp.eye(2, dtype=points_norm.dtype)
     ]
 
     return xp.stack(columns, axis=-1)
@@ -338,6 +338,9 @@ def remove_distortion(
 
     A solution counts if its residual is within tol and the model is not folded there (positive Jacobian determinant).
 
+    Only the main branch (centre to first fold) is solved: the first guess inverts the radial part in 1D, and points
+    that cross the fold are dropped.
+
     Args:
         points_norm_dist: Distorted normalised coordinates (..., 2)
         D: Distortion coefficients (..., N)
@@ -349,7 +352,7 @@ def remove_distortion(
         Undistorted normalised coordinates (..., 2), NaN where the model cannot be inverted
     """
 
-    if distortion_model == 'none':
+    if distortion_model == 'none' or points_norm_dist.size == 0:
         return points_norm_dist
 
     dtype = points_norm_dist.dtype
@@ -363,13 +366,37 @@ def remove_distortion(
 
     identity = xp.eye(2, dtype=dtype)
 
-    # First guess: same division step(as OpenCV's first iteration
-    # (NaN / inf ratios fail the range test and fal back to 1)
-    r_d = xp.linalg.norm(points_norm_dist, axis=-1, keepdims=True)
-    r_f = xp.linalg.norm(apply_distortion(points_norm_dist, D, distortion_model), axis=-1, keepdims=True)
+    # First guess: radial part of the model, inverted in 1D by tables (per lens)
+    radial = D
+    if distortion_model != 'fisheye':
+        radial = D * xp.asarray([i not in (2, 3, 8, 9, 10, 11, 12, 13) for i in range(D.shape[-1])], dtype=D.dtype)
+    radial = align_batch_dims(points_norm_dist.ndim - 1, radial, data_dims=1)[..., None, :]     # (..., 1, N)
 
-    ratio = r_d / xp.maximum(r_f, _tiny)
-    ratio = xp.where((r_d > _tiny) & (ratio > 0.2) & (ratio < 5.0), ratio, 1.0)
+    S, M = 2048, 512
+    r = xp.tan(xp.linspace(0.0, 0.499 * xp.pi, S, dtype=dtype))
+    rho_s = apply_distortion(xp.stack([r, xp.zeros_like(r)], axis=-1), radial, distortion_model)[..., 0]  # (..., S)
+
+    # Main branch: up to first sample where the (distorted) radius stops growing
+    rising = xp.diff(rho_s, axis=-1) > 0
+    last = xp.where(xp.all(rising, axis=-1), S - 1, xp.argmin(rising, axis=-1))[..., None]
+    rho_max = xp.take_along_axis(rho_s, last, axis=-1)                                   # (..., 1)
+    rho_s = xp.where(xp.arange(S) <= last, rho_s, rho_max)
+
+    # Inverse over the radii the points need
+    rho = xp.linalg.norm(points_norm_dist, axis=-1, keepdims=True)
+    top = xp.minimum(rho_max, xp.nanmax(rho))
+    rho_j = top * xp.linspace(0.0, 1.0, M, dtype=dtype)                                  # (..., M)
+
+    k = xp.clip(xp.sum(rho_s[..., None, :] < rho_j[..., :, None], axis=-1), 1, S - 1)
+    lo, hi = xp.take_along_axis(rho_s, k - 1, axis=-1), xp.take_along_axis(rho_s, k, axis=-1)
+    r_j = r[k - 1] + (rho_j - lo) / xp.maximum(hi - lo, _tiny) * (r[k] - r[k - 1])
+
+    u = rho / xp.maximum(top, _tiny) * (M - 1)
+    j = xp.clip(xp.floor(xp.nan_to_num(u)), 0, M - 2).astype(xp.int32)
+    table = xp.broadcast_to(r_j, xp.broadcast_shapes(u.shape[:-1], r_j.shape[:-1]) + (M,))
+    r0, r1 = xp.take_along_axis(table, j, axis=-1), xp.take_along_axis(table, j + 1, axis=-1)
+    r_start = xp.where(rho > rho_max, r[xp.maximum(last - 1, 0)], r0 + (u - j) * (r1 - r0))
+    ratio = xp.where(rho > _tiny, r_start / xp.maximum(rho, _tiny), 1.0)
 
     def cond_fun(state):
         i, _, max_err = state
@@ -383,7 +410,8 @@ def remove_distortion(
 
         # Newton step J^-1 @ error: where the model is folded (det <= 0) Newton would go the wrong way,
         # so solve against identity instead
-        folded = ~(safe_det(J) > _tiny)[..., None, None]
+        d = safe_det(J)
+        folded = ~(d > _tiny)[..., None, None]
         step = xp.linalg.solve(xp.where(folded, identity, J), error[..., None])[..., 0]
 
         # Damping: a step is at most a fraction of current radius (+ a floor near the centre)
@@ -391,7 +419,9 @@ def remove_distortion(
         step = step * xp.minimum(1.0, max_len / xp.maximum(xp.linalg.norm(step, axis=-1, keepdims=True), _tiny))
 
         max_err = xp.max(xp.where(xp.isfinite(error), xp.abs(error), 0.0))
-        return i + 1, guess - step, max_err
+
+        # Started on main branch but clearly past the fold: point has left main branch
+        return i + 1, xp.where((d < 0.0)[..., None], xp.nan, guess - step), max_err
 
     _, result, _ = lax.while_loop(cond_fun, body_fun, (0, points_norm_dist * ratio, xp.array(1e9, dtype=dtype)))
 
