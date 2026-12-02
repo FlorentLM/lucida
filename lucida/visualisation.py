@@ -26,6 +26,10 @@ CUSTOM_COLORS = ['#9B5DE5', '#EF476F', '#FFD166', '#00BBF9', '#00F5D4', '#118ab2
 CORR_CMAP = 'Spectral_r'
 DIAG_COLOUR = '#4c72b0'
 
+MAGNITUDE_CMAP = LinearSegmentedColormap.from_list('magnitude', ['#cce3fd', '#9dc8f7', '#6aabf1', '#338ced', '#2370cd', '#1757ac', '#0e3d7e'])
+INK = '#2b2b2b'
+NO_DATA = '#d4d4d4'
+
 
 # ──────────────── Some helpers ────────────────
 
@@ -789,7 +793,7 @@ def plot_intrinsics(
         arrow_scale: Optional[float] = None,
         alpha: float = 0.5,
         vmin: Optional[float] = 0.0,
-        vmax: Optional[float] = 0.65,
+        vmax: Optional[float] = None,
         figsize: tuple = (12, 9)
     ):
     """
@@ -798,7 +802,7 @@ def plot_intrinsics(
     If image_path is provided:
         Displays the undistorted image with a straight grid overlay.
     If image_path is None:
-        Displays a quiver plot (vector field) and heatmap of the distortion.
+        Over the sensor: how far the lens moves each ray from its pinhole position.
     """
 
     if isinstance(intrinsics_or_camera, CameraModel):
@@ -808,8 +812,9 @@ def plot_intrinsics(
         intrinsics = intrinsics_or_camera
         name = None
 
-    w, h = intrinsics_or_camera.image_size
-    model = intrinsics_or_camera.distortion_model
+    w, h = intrinsics.image_size
+    model = intrinsics.distortion_model
+    camera_name = f' (camera {name})' if name else ''
 
     # Image Mode: undistort and check straightness
     if image_path:
@@ -817,107 +822,109 @@ def plot_intrinsics(
         img = cv2.imread(str(image_path))
         if img is None:
             raise FileNotFoundError(f"Could not load image at {image_path}")
-        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-
-        # Generate the undistortion map using the intrinsics objects's logic
-        u, v = np.meshgrid(np.arange(w), np.arange(h))
-        dst_points = np.stack([u.ravel(), v.ravel()], axis=1)
-        # Find where each 'ideal' pixel came from in the 'distorted' image
-        src_points = np.asarray(intrinsics_or_camera.distort(dst_points)).astype(np.float32)
-
-        map_x = src_points[:, 0].reshape((h, w))
-        map_y = src_points[:, 1].reshape((h, w))
-
-        # Remap the image (undistort)
-        undistorted_img = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR)
+        undistorted_img = cv2.cvtColor(intrinsics.undistort_image(img), cv2.COLOR_BGR2RGB)
 
         fig, ax = plt.subplots(figsize=figsize)
 
         ax.imshow(undistorted_img)
 
-        # Overlay a faint, perfectly straight grid
-        x_grid = np.linspace(0, w, grid_steps)
-        y_grid = np.linspace(0, h, grid_steps)
-
-        for x in x_grid:
+        # Overlay a faint straight grid
+        for x in np.linspace(0, w, grid_steps):
             ax.axvline(x, color='cyan', linewidth=0.5, alpha=alpha)
-        for y in y_grid:
+
+        for y in np.linspace(0, h, grid_steps):
             ax.axhline(y, color='cyan', linewidth=0.5, alpha=alpha)
 
-        camera_name = f' (camera {name})' if name else ''
         plt.title(f"Undistorted image{camera_name}: {model} model")
 
-        # image size in bottom left
         ax.text(0.01, -0.02, f"Resolution: {w} x {h}", transform=ax.transAxes,
                 fontsize=10, color='gray', verticalalignment='top')
 
         plt.axis('off')
         plt.show()
 
-    # Vector mode: Quiver and heatmap
+    # Vector mode: heatmap, contours and arrows
     else:
-        # Create grid for vectors
-        u, v = np.meshgrid(
-            np.linspace(0, w, grid_steps),
-            np.linspace(0, h, grid_steps)
-        )
-        ideal_pts = np.stack([u.ravel(), v.ravel()], axis=1)
-        distorted_pts = np.asarray(intrinsics.distort(ideal_pts))
+        # Lens displacement at sensor pixels
+        def displacement(u, v):
+            p = np.stack([u, v], axis=-1)
+            return p - np.asarray(intrinsics.undistort(p))
 
-        d = distorted_pts - ideal_pts
-        du = d[:, 0]
-        dv = d[:, 1]
-        max_dist = np.max(np.sqrt(du ** 2 + dv ** 2))
+        step = max(1, min(w, h) // 300)
+        u, v = np.meshgrid(np.arange(0, w, step, dtype=float), np.arange(0, h, step, dtype=float))
+        mag = np.linalg.norm(displacement(u, v), axis=-1)
+        folded = np.isnan(mag)
 
-        # Auto-scale arrows if not provided:
-        # Longest arrow should be roughly 3% of the image width to be visible
-        if arrow_scale is None:
-            target_len = w * 0.03
-            arrow_scale = 1.0 if max_dist < 1e-6 else (target_len / max_dist)
-
-        if vmin is None:
-            vmin = np.nanpercentile(np.abs(d), 2)  # robust min
-
+        diagonal = float(np.hypot(w, h))
         if vmax is None:
-            vmax = np.nanpercentile(np.abs(d), 98)  # robust max
+            vmax = min(float(np.nanpercentile(mag, 99)), diagonal) if not folded.all() else 1.0
+        vmin = 0.0 if vmin is None else vmin
 
         fig, ax = plt.subplots(figsize=figsize)
 
-        # Heatmap
-        dense_steps = 150
-        ud, vd = np.meshgrid(np.linspace(0, w, dense_steps), np.linspace(0, h, dense_steps))
-        dense_ideal = np.stack([ud.ravel(), vd.ravel()], axis=1)
-        dense_distorted = np.asarray(intrinsics.distort(dense_ideal))
-        dense_dist = np.linalg.norm(dense_distorted - dense_ideal, axis=1).reshape((dense_steps, dense_steps))
+        cmap = MAGNITUDE_CMAP.copy()
+        cmap.set_bad(NO_DATA)
 
-        im = ax.imshow(dense_dist, extent=(0, w, h, 0), origin='upper', cmap='magma', alpha=0.9, vmin=vmin, vmax=vmax)
+        im = ax.imshow(
+            mag,
+            extent=(-0.5, w - 0.5, h - 0.5, -0.5),
+            origin='upper',
+            cmap=cmap,
+            vmin=vmin,
+            vmax=vmax,
+            interpolation='nearest'
+        )
 
-        # Match colorbar height
         divider = make_axes_locatable(ax)
         cax = divider.append_axes("right", size="3%", pad=0.15)
-        plt.colorbar(im, cax=cax, label='Distortion Magnitude (pixels)')
+        plt.colorbar(im, cax=cax, label='Distortion (px)')
 
-        # Plot arrows
-        ax.quiver(u, v, du, dv, color='white', alpha=0.8,
-                  angles='xy', scale_units='xy',
-                  scale=1 / arrow_scale,  # because matplotlib's scale is 'units per arrow length'
-                  width=0.0015, headwidth=4, headlength=5)
+        # Contours at round values
+        levels = [lv for lv in matplotlib.ticker.MaxNLocator(nbins=6).tick_values(vmin, vmax) if vmin < lv <= vmax]
+        if levels and not folded.all():
+            cs = ax.contour(u, v, np.where(folded, np.nan, mag), levels=levels, colors=INK, linewidths=0.6, alpha=0.7)
+            ax.clabel(cs, fmt=lambda lv: f'{lv:g} px', fontsize=8, colors=INK)
 
-        ax.scatter(intrinsics.cx, intrinsics.cy, color='red', marker='+', s=150, linewidth=1, label='Principal Point')
-        camera_name = f' (camera {name})' if name else ''
-        ax.set_title(f'Distortion{camera_name}: {intrinsics.distortion_model} model', pad=20)
+        # No ray: striped
+        handles = []
+        if folded.any():
+            with matplotlib.rc_context({'hatch.color': '#8a8a8a', 'hatch.linewidth': 0.6}):
+                ax.contourf(u, v, folded.astype(float), levels=[0.5, 1.5], colors='none', hatches=['///'])
+            handles.append(matplotlib.patches.Patch(facecolor=NO_DATA, edgecolor='#8a8a8a', hatch='///',
+                                                    label=f'No ray: model folds, or beyond 90° ({100 * folded.mean():.1f}%)'))
 
-        # Remove axes labels and ticks
+        # Arrows
+        ua, va = np.meshgrid(np.linspace(0, w - 1, grid_steps), np.linspace(0, h - 1, grid_steps))
+        d = displacement(ua, va)
+
+        length = np.linalg.norm(d, axis=-1, keepdims=True)
+        max_dist = float(np.nanmax(length)) if np.isfinite(d).any() else 0.0
+        d = d * np.minimum(1.0, vmax / np.maximum(length, 1e-12))
+
+        if arrow_scale is None:
+            arrow_scale = 1.0 if vmax < 1e-6 else w * 0.03 / vmax
+
+        ax.quiver(ua, va, d[..., 0], d[..., 1], color='white', edgecolor=INK, linewidth=0.4, pivot='tip',
+                  angles='xy', scale_units='xy', scale=1 / arrow_scale,
+                  width=0.0018, headwidth=4, headlength=5)
+
+        handles.append(ax.scatter(intrinsics.cx, intrinsics.cy, color=INK, marker='+', s=150, linewidth=1.2,
+                                  label='Principal point'))
+        ax.set_title(f'Distortion{camera_name}: {model} model', pad=20)
+
+        ax.set_xlim(-0.5, w - 0.5)
+        ax.set_ylim(h - 0.5, -0.5)
+
         ax.set_xticks([])
         ax.set_yticks([])
+
         for spine in ax.spines.values():
             spine.set_visible(False)
 
-        # image size in bottom left
-        ax.text(0.01, -0.02, f"Resolution: {w} x {h}", transform=ax.transAxes,
+        ax.text(0.01, -0.02, f"Resolution: {w} x {h}   |   largest distortion: {max_dist:.1f} px", transform=ax.transAxes,
                 fontsize=10, color='gray', verticalalignment='top')
 
-        ax.legend(loc='upper right', framealpha=0.5)
+        ax.legend(handles=handles, loc='upper right', framealpha=0.8)
         plt.show()
 
 
