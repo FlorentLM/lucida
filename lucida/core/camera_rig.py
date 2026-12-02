@@ -27,7 +27,7 @@ from lucida.geometry import (
     project_to_views,
     project_to_views_multi,
     project_object_to_views,
-    triangulate_linear, px_to_norm, estimate_volume, check_hull_inclusion,
+    triangulate_norm, px_to_norm, estimate_volume, check_hull_inclusion,
 )
 
 
@@ -1348,7 +1348,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             points2d: ArrayLike,
             weights: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
-            undistorted: bool = False
+            undistorted: bool = False,
+            method: str = 'linear'
     ) -> xp.ndarray:
         """
         Triangulates 3D points from 2D observations across all cameras.
@@ -1359,6 +1360,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             weights: Optional confidence weights (C, N), or (C,) for a single point
             cameras: Optional, subset of cameras to use (points2d and weights passed only for the subset)
             undistorted: If True, input is already undistorted pixels
+            method: 'linear' (DLT, default), 'rays' (point closest to observation rays: for blobs, markers,
+                    body parts) or 'reprojection' (least reprojection error: for sharp image features)
 
         Returns:
             points3d: Triangulated 3D points in world coordinates (N, 3), or (3,) for a single point
@@ -1387,11 +1390,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 distortion_model=self.distortion_model
             )
 
-        points3d = triangulate_linear(
+        K = self._K_stack[idx]
+
+        points3d = triangulate_norm(
             points_norm=pts2d_norm,
             T_w2c=self._T_stack[idx],
-            weights=weights
+            weights=weights,
+            focal=xp.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1),
+            method=method
         )
+
         return points3d[0] if single_point else points3d
 
     @synchronized

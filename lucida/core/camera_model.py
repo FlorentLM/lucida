@@ -12,7 +12,7 @@ from lucida.geometry import (
     px_to_ray,
     transform_vectors,
     projection_matrix,
-    triangulate_linear,
+    triangulate_norm,
     fundamental_matrix,
     reprojection_metrics,
     undistort_to_norm,
@@ -688,7 +688,8 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             points2d_self: ArrayLike,
             points2d_other: ArrayLike,
             weights_self: Optional[ArrayLike] = None,
-            weights_other: Optional[ArrayLike] = None
+            weights_other: Optional[ArrayLike] = None,
+            method: str = 'linear'
     ) -> xp.ndarray:
         """
         Triangulates 3D points from corresponding observations in this camera and another camera.
@@ -699,6 +700,8 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             points2d_other: 2D points in the other camera (N, 2)
             weights_self: Optional confidence weights for this camera (N,)
             weights_other: Optional confidence weights for the other camera (N,)
+            method: 'linear' (DLT, default), 'rays' (point closest to observation rays: for blobs, markers,
+                    body parts) or 'reprojection' (least reprojection error: for sharp image features)
 
         Returns:
             points3d: Triangulated 3D points in world coordinates (N, 3)
@@ -727,7 +730,12 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         if weights_self is not None and weights_other is not None:
             weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
 
-        return triangulate_linear(points2d_both, T_both, weights=weights_both)
+        focal = xp.stack([
+            xp.stack([cam.K[0, 0], cam.K[1, 1]])
+                for cam in (self, other)
+        ])
+
+        return triangulate_norm(points2d_both, T_both, weights=weights_both, focal=focal, method=method)
 
     @synchronized
     def F_with(self, other: 'CameraModel') -> xp.ndarray:

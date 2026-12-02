@@ -811,7 +811,9 @@ def _triangulate_core(
         lambda_reg: float = 0.0
 ) -> xp.ndarray:
     """
-    Core triangulation using Direct Linear Transform.
+    Core triangulation using Direct Linear Transform. DLT minimises an algebraic error,
+    which weighs the cameras by their distance to the points. This matters if the cameras
+    are at very different distances from the points.
 
     The input coordinates and projection matrices must be consistent:
     - Normalised coords with P = [R|t]
@@ -874,6 +876,117 @@ def _triangulate_core(
     return xp.where(reliable[..., None], points3d, xp.nan)
 
 
+@jit
+def triangulate_rays(
+        points_norm: xp.ndarray,
+        T_w2c: xp.ndarray,
+        weights: Optional[xp.ndarray] = None
+) -> xp.ndarray:
+    """
+    Triangulate 3D points as the points closest to the observation rays (least sum of squared distances).
+
+    Every ray counts the same no matter the distance of the camera: use when uncertainty is in
+    the object (a blob, a body part, an error of a given size in space) rather than in the image.
+
+    Args:
+        points_norm: Normalised 2D observations (C, ..., 2)
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        weights: Optional confidence weights (C, ...)
+
+    Returns:
+        Triangulated 3D points in world frame (..., 3)
+    """
+    C = points_norm.shape[0]
+    original_shape = points_norm.shape[1:-1]
+    x = points_norm.reshape(C, -1, 2)
+
+    seen = xp.isfinite(x[..., 0]) & xp.isfinite(x[..., 1])
+    w = seen.astype(x.dtype) if weights is None else xp.where(seen, xp.asarray(weights).reshape(C, -1), 0.0)
+    x = xp.where(seen[..., None], x, 0.0)
+    n_obs = xp.sum((w > _tiny).astype(xp.float32), axis=0)
+
+    R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
+    centres = -xp.einsum('cji,cj->ci', R, t)
+
+    d = xp.einsum('cji,cnj->cni', R, homogenize(x))     # Ray directions in world frame
+    d = d / xp.linalg.norm(d, axis=-1, keepdims=True)
+
+    Q = (xp.eye(3, dtype=d.dtype) - d[..., :, None] * d[..., None, :]) * (w ** 2)[..., None, None]
+    M = Q.sum(axis=0)
+    b = xp.einsum('cnij,cj->ni', Q, centres)
+
+    damping = 1e-9 * xp.trace(M, axis1=-2, axis2=-1) + _tiny
+    points3d = xp.linalg.solve(M + damping[:, None, None] * xp.eye(3, dtype=M.dtype), b[..., None])[..., 0]
+
+    points3d = xp.where((n_obs >= 2)[:, None], points3d, xp.nan)
+
+    return points3d.reshape(original_shape + (3,))
+
+
+@partial(jit, static_argnames=['iterations'])
+def refine_triangulation(
+        points3d: xp.ndarray,
+        points_norm: xp.ndarray,
+        T_w2c: xp.ndarray,
+        weights: Optional[xp.ndarray] = None,
+        focal: Optional[xp.ndarray] = None,
+        iterations: int = 3
+) -> xp.ndarray:
+    """
+    Refine triangulated points by minimising their reprojection error (a few Gauss-Newton steps per point,
+    cameras fixed).
+
+    The error is measured in undistorted coordinates: normalised coordinates, or pixels if 'focal' is given
+    (the lens distortion's local stretch is ignored)
+
+    Args:
+        points3d: Initial 3D points in world frame (..., 3), e.g. from triangulate_linear. NaN stay NaN
+        points_norm: Normalised 2D observations (C, ..., 2). NaN when missing
+        T_w2c: World-to-camera transforms (C, 4, 4)
+        weights: Optional confidence weights (C, ...)
+        focal: Optional focal lengths (C, 2): fx, fy of each camera
+        iterations: Number of Gauss-Newton steps
+
+    Returns:
+        Refined 3D points (..., 3). Point whose error did not decrease are returned unchanged.
+    """
+    C = points_norm.shape[0]
+    x = points_norm.reshape(C, -1, 2)
+    X0 = points3d.reshape(-1, 3)
+
+    seen = xp.isfinite(x[..., 0]) & xp.isfinite(x[..., 1])
+    w = seen.astype(x.dtype) if weights is None else xp.where(seen, xp.asarray(weights).reshape(C, -1), 0.0)
+    x = xp.where(seen[..., None], x, 0.0)
+    scale = w[..., None] * (1.0 if focal is None else xp.asarray(focal)[:, None, :])    # (C, N, 2) or (C, N, 1)
+
+    finite = xp.isfinite(X0).all(axis=-1)
+    X_init = xp.where(finite[:, None], X0, 0.0)
+    R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
+
+    def project(X):
+        Xc = xp.einsum('cij,nj->cni', R, X) + t[:, None, :]
+        z = Xc[..., 2]
+        z = xp.where(xp.abs(z) < _tiny, _tiny, z)
+        return Xc, z, (Xc[..., :2] / z[..., None] - x) * scale
+
+    X = X_init
+    for _ in range(iterations):
+        Xc, z, r = project(X)
+        zero = xp.zeros_like(z)
+        J = xp.stack([xp.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
+                      xp.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)], axis=-2)     # (C, N, 2, 3), camera frame
+        J = xp.einsum('cnij,cjk->cnik', J, R) * scale[..., None]
+        H = xp.einsum('cnij,cnik->njk', J, J)
+        g = xp.einsum('cnij,cni->nj', J, r)
+        damping = 1e-9 * xp.trace(H, axis1=-2, axis2=-1) + _tiny
+        H = H + damping[:, None, None] * xp.eye(3, dtype=H.dtype)
+        X = X - xp.linalg.solve(H, g[..., None])[..., 0]
+
+    improved = (project(X)[2] ** 2).sum(axis=(0, 2)) <= (project(X_init)[2] ** 2).sum(axis=(0, 2))
+    X = xp.where((improved & finite)[:, None], X, X0)
+    return X.reshape(points3d.shape)
+
+
 def triangulate(
         points_dist: xp.ndarray,
         T_w2c: xp.ndarray,
@@ -881,7 +994,8 @@ def triangulate(
         D: xp.ndarray,
         weights: Optional[xp.ndarray] = None,
         distortion_model: str = 'standard',
-        skip_undistortion: bool = False
+        skip_undistortion: bool = False,
+        method: str = 'linear'
 ) -> xp.ndarray:
     """
     High-level triangulation from multi-view observations.
@@ -895,6 +1009,8 @@ def triangulate(
         weights: Optional confidence weights (C, ...)
         distortion_model: Distortion model string
         skip_undistortion: If True, skip undistortion step (input is undistorted pixels)
+        method: 'linear' (DLT, default), 'rays' (point closest to observation rays: for blobs, markers,
+                    body parts) or 'reprojection' (least reprojection error: for sharp image features)
 
     Returns:
         Triangulated 3D points (..., 3)
@@ -912,7 +1028,37 @@ def triangulate(
         weights = xp.isfinite(points_dist[..., 0]).astype(points_dist.dtype)
     weights = weights.astype(xp.float32)
 
-    return triangulate_linear(points_norm, T_w2c, weights=weights)
+    return triangulate_norm(points_norm, T_w2c, weights, xp.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1), method)
+
+
+def triangulate_norm(
+        points_norm: xp.ndarray,
+        T_w2c: xp.ndarray,
+        weights: Optional[xp.ndarray] = None,
+        focal: Optional[xp.ndarray] = None,
+        method: str = 'linear'
+) -> xp.ndarray:
+    """
+    Triangulate from normalised observations (C, ..., 2) with the chosen method:
+
+        'linear'        DLT. Fast, the default
+        'rays'          The point closest to the observation rays. For blobs, markers, body parts: errors of a
+                        given size in space, whatever the distance of the camera
+        'reprojection'  The linear solution refined to minimise the reprojection error (in pixels with 'focal':
+                        (C, 2)). For sharp image features: errors of a given size in the image
+
+    These only really differ when cameras are at different distances from the points.
+    """
+    if method == 'rays':
+        return triangulate_rays(points_norm, T_w2c, weights=weights)
+    if method not in ('linear', 'reprojection'):
+        raise ValueError(f"Unknown triangulation method '{method}': 'linear', 'rays' or 'reprojection'.")
+
+    points3d = triangulate_linear(points_norm, T_w2c, weights=weights)
+    if method == 'reprojection':
+        points3d = refine_triangulation(points3d, points_norm, T_w2c, weights=weights, focal=focal)
+
+    return points3d
 
 
 @jit
