@@ -16,6 +16,7 @@ fallback = true
 min_samples = 100
 max_samples = 300
 min_shared_samples = 50            # Min samples shared by linked cameras (0 disables)
+protected_links = 10               # Min number of samples shared by camera pairs (even when buffer is full)
 # Online consensus: max disagreement between two estimates of the same pose
 max_rotation_disagreement = 10.0   # Degrees
 max_position_disagreement = 250    # % of the board diagonal

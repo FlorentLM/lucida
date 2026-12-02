@@ -36,7 +36,7 @@ class MonocularCalibrationTool:
             camera: The CameraModel instance to be optimised (it is modified in-place)
             calibration_board: The target board definition
             min_samples: Minimum number of frames required to run intrinsics optimisation
-            max_samples: Maximum size of the rolling buffer for samples
+            max_samples: Maximum number of samples kept (then the most redundant ones are dropped)
             profile: Calibration profile (defaults for the above). Defaults to 'generic'
         """
 
@@ -70,8 +70,9 @@ class MonocularCalibrationTool:
         self._seed_K: Optional[np.ndarray] = None
 
         # Deques to store all samples
-        self._image_points_stack: deque = deque(maxlen=self._max_samples)
-        self._points_ids_stack: deque = deque(maxlen=self._max_samples)
+        self._image_points_stack: deque = deque()
+        self._points_ids_stack: deque = deque()
+        self._cells_stack: deque = deque()
 
     def __repr__(self) -> str:
         status = 'Init' if np.isinf(self.intrinsics_rmse_per_view).any() else f'RMS={self.camera.intrinsics.rms:.3f}'
@@ -112,15 +113,27 @@ class MonocularCalibrationTool:
 
         if should_add:
 
-            if len(self._image_points_stack) == self._max_samples:
-                oldest_points = self._image_points_stack.popleft()
-                self._points_ids_stack.popleft()
-                self.coverage_monitor.update(oldest_points[0], remove=True)
-
             self._image_points_stack.append(self._current_image_points)
             self._points_ids_stack.append(self._current_points_ids)
+            self._cells_stack.append(self.coverage_monitor.cells(detected_points))
 
             self.coverage_monitor.update(detected_points, remove=False)
+
+            if len(self._image_points_stack) > self._max_samples:
+                # Drop most redundant view: the one whose least covered cell is covered by most other views
+                # If several equally redundant: one with fewest points, then the oldest
+                counts = self.coverage_monitor.grid.flat
+
+                victim = max(
+                    range(len(self._cells_stack)),
+                    key=lambda i: (int(counts[self._cells_stack[i]].min()), -len(self._cells_stack[i]))
+                )
+                dropped = self._image_points_stack[victim]
+
+                for stack in (self._image_points_stack, self._points_ids_stack, self._cells_stack):
+                    del stack[victim]
+
+                self.coverage_monitor.update(dropped[0], remove=True)
 
             return True
 
@@ -535,6 +548,7 @@ class MonocularCalibrationTool:
         self.coverage_monitor.reset()
         self._image_points_stack.clear()
         self._points_ids_stack.clear()
+        self._cells_stack.clear()
 
     @property
     def sample_count(self) -> int:

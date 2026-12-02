@@ -49,8 +49,9 @@ class MultiviewSample:
     frame_idx: int
     cam_indices: xp.ndarray      # Indices of the subset of cameras that saw the board (C,)
     T_o2c: xp.ndarray            # Poses in those cameras (C, 4, 4)
-
     image_points: xp.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
+    rms: float = np.inf          # RMS against the rig when sample was taken
+    cells: Optional[List[np.ndarray]] = None   # Coverage grid cells of each camera's points
 
     @property
     def visibility_mask(self) -> xp.ndarray:
@@ -80,7 +81,7 @@ class MultiviewCalibrationTool:
             calibration_board: The target board definition
             anchor_cam: Optional, the name or index of the camera to use as anchor during the online estimation
             min_samples: Minimum number of frames required to run the final Bundle Adjustment
-            max_samples: Maximum size of the rolling buffer for samples
+            max_samples: Maximum number of samples kept (above this, the most redundant ones are dropped)
             profile: Calibration profile. Defaults to 'generic'.
         """
 
@@ -101,6 +102,7 @@ class MultiviewCalibrationTool:
         self._link_counts = np.zeros((self._nb_cameras, self._nb_cameras), dtype=int)
         settings = self.profile.multiview
         self._min_shared_samples = int(settings.min_shared_samples)
+        self._protected_links = int(settings.protected_links)
 
         # Online consensus thresholds
         self._max_rotation_disagreement_rad = np.deg2rad(settings.max_rotation_disagreement)
@@ -124,7 +126,7 @@ class MultiviewCalibrationTool:
         # Samples for BA
         self._min_samples = min_samples if min_samples is not None else settings.min_samples
         self._max_samples = max_samples if max_samples is not None else settings.max_samples
-        self._samples_stack = deque(maxlen=self._max_samples)
+        self._samples_stack = deque()
 
         # Temporary attributes to run the BA
         self._ba_points2d: Optional[xp.ndarray] = None
@@ -312,24 +314,29 @@ class MultiviewCalibrationTool:
 
     def _evict_one_sample(self):
         """
-        Drop a sample:
-            Oldest that no weak link depends on, and that does not cover an image cell alone.
-            Otherwise, oldest that no weak link depends on.
-            Otherwise, just the oldest.
+        Drops the sample that adds the least image coverage.
+
+        A sample whose cells are all crowded is evicted first. Among equal samples, the one that
+        fitted the rig worst is evicted.
+
+        Samples of a camera pair that shares protected_links samples or fewer are kept.
         """
+        grids = [monitor.grid for monitor in self.coverage_monitors]
 
-        fallback = None
-        for victim, sample in enumerate(self._samples_stack):
-            if self._weakest_pair_link(sample.cam_indices) <= self._min_shared_samples:
-                continue
+        def value(sample):
+            gain = sum(float(np.sum(1.0 / np.maximum(grids[c].flat[cells], 1)))
+                       for c, cells in zip(sample.cam_indices, sample.cells))
+            return gain, -sample.rms
 
-            if not any(self.coverage_monitors[c].covers_alone(np.asarray(sample.image_points[i]))
-                       for i, c in enumerate(sample.cam_indices)):
-                break
-            if fallback is None:
-                fallback = victim
-        else:
-            victim = fallback if fallback is not None else 0
+        def protected(sample):
+            cams = np.asarray(sample.cam_indices)
+            if self._protected_links <= 0 or len(cams) < 2:
+                return False
+            counts = self._link_counts[np.ix_(cams, cams)]
+            return counts[~np.eye(len(cams), dtype=bool)].min() <= self._protected_links
+
+        free = [i for i, s in enumerate(self._samples_stack) if not protected(s)]
+        victim = min(free or range(len(self._samples_stack)), key=lambda i: value(self._samples_stack[i]))
 
         popped = self._samples_stack[victim]
         del self._samples_stack[victim]
@@ -452,11 +459,16 @@ class MultiviewCalibrationTool:
         self._store_sample(sample)
 
     def _store_sample(self, sample: MultiviewSample):
-        if len(self._samples_stack) == self._samples_stack.maxlen:
-            self._evict_one_sample()
+        sample.cells = [
+            self.coverage_monitors[c].cells(np.asarray(sample.image_points[i]))
+                for i, c in enumerate(sample.cam_indices)
+        ]
 
-        self._samples_stack.append(sample)  # TODO: Maybe only store the disambiguated poses???
+        self._samples_stack.append(sample)
         self._update_monitors(sample, remove=False)
+
+        if len(self._samples_stack) > self._max_samples:
+            self._evict_one_sample()
 
     def _keep_if_linking(self, sample: MultiviewSample):
         """
@@ -908,10 +920,32 @@ class MultiviewCalibrationTool:
             ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
 
             if refined['rms'] < res['rms']:
-                moved = np.linalg.norm(refined['object_points_opt'] - np.asarray(self._object_points), axis=-1)
+                # Board size is weakly constrained (a larger board further away looks the same),
+                # so refined points drift in size with the samples.
+                # -> whole scene is scaled so that the board is as large as it was given
+                nominal = np.asarray(self._object_points, dtype=np.float64)
+                points = np.asarray(refined['object_points_opt'], dtype=np.float64)
+
+                def size(p):
+                    return np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=-1)))
+
+                scale = size(nominal) / size(points)
+
+                refined['object_points_opt'] = points * scale
+                for key in ('camera_poses_opt', 'object_poses_opt'):
+                    T = np.array(refined[key], dtype=np.float64)
+                    T[..., :3, 3] *= scale
+                    refined[key] = T
+
+                cov = refined.get('covariance_extrinsics')
+                if cov is not None and np.shape(cov)[-1] == 6:
+                    S = np.diag([1.0, 1.0, 1.0, scale, scale, scale])    # rvec, tvec
+                    refined['covariance_extrinsics'] = S @ np.asarray(cov) @ S
+
+                moved = np.linalg.norm(refined['object_points_opt'] - nominal, axis=-1)
                 logger.info(
                     f"[BA] {label}: board points refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a "
-                    f"square RMS (max {100 * moved.max() / square:.2f}%), "
+                    f"square RMS (max {100 * moved.max() / square:.2f}%, was {100 * (1 / scale - 1):+.3f}%), "
                     f"component RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
                 )
                 refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))
@@ -1158,6 +1192,8 @@ class MultiviewCalibrationTool:
         if frame_rms > self._max_sample_rms:
             logger.debug(f"[QUALITY_REJECT] Frame {sample.frame_idx} rejected. High Euclidean RMS: {frame_rms:.2f}px")
             return False
+
+        sample.rms = float(frame_rms)
 
         logger.debug(f"[ACCEPTED] Frame {sample.frame_idx} Euclidean RMS: {frame_rms:.2f} px.")
         return True

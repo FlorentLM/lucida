@@ -72,6 +72,7 @@ class MultiviewSettings:
     min_samples: int = 100
     max_samples: int = 300
     min_shared_samples: int = 50    # Min samples shared by linked cameras (0 disables)
+    protected_links: int = 10       # A full buffer keeps the samples of camera pairs sharing this many or fewer
 
     # Online consensus: max disagreement between two estimates of the same pose
     max_rotation_disagreement: float = 10.0   # Degrees
