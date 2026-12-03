@@ -1,9 +1,10 @@
 import logging
-from typing import TYPE_CHECKING, Tuple, Optional
+from typing import TYPE_CHECKING, Tuple, Optional, Union
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.calibration.calib_commons import Detection
+from lucida.geometry import edges
 
 if TYPE_CHECKING:
     from lucida.calibration.boards import CharucoBoard, ChessBoard
@@ -134,19 +135,23 @@ class ChessboardDetector:
 
     def detect(self,
         frame: ArrayLike,
-        refine_points: bool = False,
+        refine_points: Union[bool, str] = False,
         **kwargs
     ) -> Detection:
         """
         Args:
             frame: image data (grayscale or RGB)
             refine_points: False: fast detection on downsampled image.
-                           True: subpixel corners with retries at higher resolution if needed.
+                           'subpix': OpenCV's cornerSubPix, with retries at higher resolution if needed.
+                           'edges' (or True): also where the edges of the squares cross (most accurate refinement)
 
         Returns:
             success (bool): Board was found
             points (np.ndarray): (N, 2) array. Unseen points are NaN.
         """
+
+        if refine_points not in (False, True, 'edges', 'subpix'):
+            raise ValueError(f"refine_points: False, 'subpix' or 'edges', not {refine_points!r}")
 
         frame = np.asarray(frame)
 
@@ -196,7 +201,10 @@ class ChessboardDetector:
                 image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
                 return Detection(image_points=image_points, valid=False)
 
-        # For standard chessboard, if found, all points are present
+            if refine_points in (True, 'edges'):
+                rows, cols = self._n_inner_size[::-1]
+                chessboard_points = edges.refine(frame, chessboard_points, lambda p: edges.grid(p, rows, cols))
+
         image_points = chessboard_points.reshape(-1, 2).astype(np.float32)
 
         return Detection(image_points=image_points, valid=True)
@@ -211,9 +219,17 @@ class CharucoDetector(ChessboardDetector):
         super().__init__(board)
         self._board = board
 
-        self._max_win = 13      # largest subpixel window (half-size, px) for the corners
-
         self._board_opencv = board.to_opencv()
+
+        # White margin between a square edge and the marker (fraction of the square)
+        self._margin = (1 - self._board_opencv.getMarkerLength() / self._board_opencv.getSquareLength()) / 2
+
+        # Corners and markers on the board (for corners with unseen neighbours)
+        self._square = self._board_opencv.getSquareLength()
+        self._corners_xy = np.asarray(self._board_opencv.getChessboardCorners(), np.float64)[:, :2]
+        self._markers_xy = {int(i): np.asarray(m, np.float64)[:, :2]
+                            for i, m in zip(np.ravel(self._board_opencv.getIds()), self._board_opencv.getObjPoints())}
+
         self._detector_parameters = cv2.aruco.DetectorParameters()
         self._detector_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 
@@ -222,14 +238,51 @@ class CharucoDetector(ChessboardDetector):
             detectorParams=self._detector_parameters
         )
 
-        # Safe ID mapping (in case of false positive Aruco marker detections):
+        # Safe ID mapping (in case of false positive Aruco marker detections) with a big safety on the largest ID
+        self._id_lookup_map = np.full((board.rows * board.cols) + 100, -1, dtype=np.int32)
+        self._id_lookup_map[:self._board.points_count] = np.arange(self._board.points_count)
 
-        # Maximum possible ID we might encounter (with a big safety)
-        max_id = (board.rows * board.cols) + 100
-        self._id_lookup_map = np.full(max_id, -1, dtype=np.int32)
+    def _subpix(self, frame: np.ndarray, points: np.ndarray, markers: np.ndarray) -> np.ndarray:
+        """
+        cornerSubPix with windows as large as the markers allow (blurred edges need it)
+        """
 
-        valid_ids = np.arange(self._board.points_count)
-        self._id_lookup_map[valid_ids] = valid_ids
+        points = points.copy()
+
+        seen = np.isfinite(points).all(-1)
+
+        pts = points[seen]
+        room = np.linalg.norm(pts[:, None] - markers.reshape(-1, 2)[None], axis=-1).min(axis=1) - 2.0
+        wins = np.minimum(room.astype(int), 13)
+
+        for win in np.unique(wins[wins > 10]):
+            pts[wins == win] = cv2.cornerSubPix(frame, pts[wins == win], (int(win), int(win)), self._zero_zone,
+                                                self._subpix_criteria)
+        points[seen] = pts
+        return points
+
+    def _axes(self, points: np.ndarray, markers: np.ndarray, ids: np.ndarray) -> np.ndarray:
+        """
+        Square along the board's rows and columns at each seen corner (px, (N, 2, 2)), from a
+        homography of the markers within 2 squares of it
+        """
+
+        known = [(self._markers_xy[i], c.reshape(4, 2).astype(np.float64))
+                 for c, i in zip(markers, np.ravel(ids)) if i in self._markers_xy]
+
+        steps = self._square * np.array([[-1, 0], [1, 0], [0, -1], [0, 1]])
+
+        axes = np.full((len(points), 2, 2), np.nan)
+        for k in np.flatnonzero(np.isfinite(points).all(-1)):
+            near = [m for m in known if np.linalg.norm(m[0].mean(0) - self._corners_xy[k]) < 2 * self._square]
+            if near:
+                H, _ = cv2.findHomography(*(np.concatenate(m) for m in zip(*near)), 0)
+
+                if H is not None:
+                    ends = cv2.perspectiveTransform((self._corners_xy[k] + steps)[:, None], H)[:, 0]
+                    axes[k] = [(ends[1] - ends[0]) / 2, (ends[3] - ends[2]) / 2]
+
+        return axes
 
     def detect(
             self,
@@ -237,102 +290,60 @@ class CharucoDetector(ChessboardDetector):
             K: Optional[ArrayLike] = None,
             D: Optional[ArrayLike] = None,
             refine_markers: bool = True,
-            refine_points: bool = False
+            refine_points: Union[bool, str] = 'edges'
     ) -> Detection:
         """
         Returns:
-            success (bool): True if enough points were found to form a board
-            points (np.ndarray): (N, 2) array. Unseen points are NaN
+            Detection with (N, 2) image points, NaN for unseen corners
         """
+        if refine_points not in (False, True, 'edges', 'subpix'):
+            raise ValueError(f"refine_points: False, 'subpix' or 'edges', not {refine_points!r}")
 
         image_points = np.full((self._board.points_count, 2), np.nan, dtype=np.float32)
-
         frame = np.asarray(frame)
-
-        K = np.asarray(K) if K is not None else None
-        D = np.asarray(D) if D is not None else None
-
-        # One more sanity check
-        if K is not None and K[0, 0] <= 1.0:  # invalid K means we should not trust K or D
-            K = None
-            D = None
-
         if frame.ndim == 3:
             frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
 
-        # Detect and refine aruco markers
-        markers_coords, marker_ids, rejected = self._cv_detector.detectMarkers(frame)
+        # Invalid K: neither K nor D can be trusted
+        K = np.asarray(K) if K is not None and np.asarray(K)[0, 0] > 1.0 else None
+        D = np.asarray(D) if K is not None and D is not None else None
 
-        if marker_ids is None or len(marker_ids) == 0:
-            return Detection(image_points=image_points, valid=False)
+        markers, marker_ids, rejected = self._cv_detector.detectMarkers(frame)
 
-        if refine_markers:
+        if marker_ids is not None and len(marker_ids) and refine_markers:
             # Camera parameters only from OpenCV 4.9 (known bug before: https://github.com/opencv/opencv/pull/24139)
-            if K is not None and (cv2.getVersionMajor(), cv2.getVersionMinor()) >= (4, 9):
-                camera = dict(cameraMatrix=K, distCoeffs=D)
-            else:
-                camera ={}
+            camera = dict(cameraMatrix=K, distCoeffs=D) if K is not None and \
+                (cv2.getVersionMajor(), cv2.getVersionMinor()) >= (4, 9) else {}
 
-            markers_coords, marker_ids, rejected, _ = self._cv_detector.refineDetectedMarkers(
-                frame,
-                self._board_opencv,
-                markers_coords,
-                marker_ids,
-                rejected,
-                **camera
-            )
+            markers, marker_ids, rejected, _ = self._cv_detector.refineDetectedMarkers(
+                frame, self._board_opencv, markers, marker_ids, rejected, **camera)
 
         if marker_ids is None or len(marker_ids) == 0:
             return Detection(image_points=image_points, valid=False)
 
-        # If any marker has been detected, interpolate the chessboard corners
-        # (OpenCV 5+ is worse when using K here, so no K)
+        # Chessboard corners interpolated from the markers (OpenCV 5+ is worse when using K here, so no K)
         params = cv2.aruco.CharucoParameters()
-        params.minMarkers = 1
 
-        points, ids, _, _ = cv2.aruco.CharucoDetector(
-            board=self._board_opencv,
-            charucoParams=params
-        ).detectBoard(
-            image=frame,
-            markerCorners=markers_coords,
-            markerIds=marker_ids
-        )
+        params.minMarkers = 1
+        points, ids, _, _ = cv2.aruco.CharucoDetector(board=self._board_opencv, charucoParams=params).detectBoard(
+            image=frame, markerCorners=markers, markerIds=marker_ids)
 
         if points is None or len(points) <= 1:
             return Detection(image_points=image_points, valid=False)
 
-        if refine_points:
-            # big blurry squares are refined in a big window
-            markers = np.concatenate(markers_coords).reshape(-1, 2)
-            room = np.linalg.norm(points.reshape(-1, 1, 2) - markers[None], axis=-1).min(axis=1) - 2.0
-            wins = np.minimum(room.astype(int), self._max_win)
+        # IDs out of the map or not on the board (-1) dropped
+        ids = ids.ravel()
+        keep = (ids >= 0) & (ids < len(self._id_lookup_map))
+        idx = self._id_lookup_map[ids[keep]]
+        image_points[idx[idx >= 0]] = points.reshape(-1, 2)[keep][idx >= 0]
 
-            try:
-                for win in np.unique(wins[wins > 10]):
-                    points[wins == win] = cv2.cornerSubPix(
-                        frame,
-                        points[wins == win],
-                        winSize=(int(win), int(win)),
-                        zeroZone=self._zero_zone,
-                        criteria=self._subpix_criteria
-                    )
-            except cv2.error as e:
-                logger.error(e)
+        if refine_points == 'subpix':
+            image_points = self._subpix(frame, image_points, np.concatenate(markers))
 
-        raw_ids = ids.flatten()
-
-        # Filter IDs that are out of bounds of the map
-        valid_range_mask = (raw_ids >= 0) & (raw_ids < len(self._id_lookup_map))
-        safe_ids = raw_ids[valid_range_mask]
-        safe_points = points.reshape(-1, 2)[valid_range_mask]
-        mapped_indices = self._id_lookup_map[safe_ids]
-
-        # Filter out IDs that map to -1 (not part of the board def)
-        valid_map_mask = mapped_indices >= 0
-        final_indices = mapped_indices[valid_map_mask]
-        final_points = safe_points[valid_map_mask]
-
-        image_points[final_indices] = final_points
+        elif refine_points:
+            axes = self._axes(image_points, markers, marker_ids)
+            image_points = edges.refine(frame, image_points, lambda p: edges.grid(p, self._board.rows - 1,
+                                                                                  self._board.cols - 1, axes),
+                                        clear=self._margin)
 
         return Detection(image_points=image_points, valid=True)

@@ -228,6 +228,7 @@ def calibrate_intrinsics(
         step: int = 1,
         stabilize: int = 500,
         profile: Optional[Profile] = None,
+        refine: Union[bool, str] = True,
         on_progress: Optional[Callable[[int, List[dict]], None]] = None,
 ) -> bool:
     """
@@ -237,10 +238,11 @@ def calibrate_intrinsics(
     Views are collected until every camera has min_samples views covering min_coverage of its image and none has
     gained coverage for 'stabilize' frames (or the videos end). Each camera is then solved once (on all its views).
 
-    min_samples: Overrides the profile's [monocular] min_samples
-
-    on_progress(frame_idx, cams), if given, is called periodically with one
-    dict per camera: {name, state ('collecting'/'covered'), coverage}.
+    Args:
+        min_samples: Overrides the profile's [monocular] min_samples
+        refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
+        on_progress(frame_idx, cams): if given, is called periodically with one
+                                        dict per camera: {name, state ('collecting'/'covered'), coverage}.
     """
     # TODO: Maybe would be good to make sure videos order is correct
 
@@ -265,7 +267,7 @@ def calibrate_intrinsics(
                 for i, tool in enumerate(tools):
 
                     K, D = (rig[i].K, rig[i].D) if rig[i].distortion_model != 'fisheye' else (None, None)
-                    detection = detector.detect(frame=frames[i], K=K, D=D, refine_markers=True, refine_points=True)
+                    detection = detector.detect(frame=frames[i], K=K, D=D, refine_markers=True, refine_points=refine)
                     if detection.valid:
                         tool.register_detection(detection)
 
@@ -335,6 +337,7 @@ def calibrate_extrinsics(
         step: int = 1,
         profile: Optional[Profile] = None,
         trust_intrinsics: Optional[bool] = None,
+        refine: Union[bool, str] = True,
         on_progress: Optional[Callable[[int, dict], None]] = None,
 ) -> Tuple[bool, np.ndarray]:
     """
@@ -344,13 +347,13 @@ def calibrate_extrinsics(
     Collection stops once there are min_samples samples, all cameras are linked by min_shared_samples samples,
     and all cameras have reached min_coverage.
 
-    min_samples: Overrides the profile's [multiview] min_samples
-
-    trust_intrinsics: Use the current intrinsics as a prior instead of re-estimating them from scratch.
-                      By default, they are trusted if all cameras have an intrinsics covariance.
-
-    on_progress(frame_idx, stats), if given, is called periodically with
-    {samples, min_samples, coverage (one value per camera), shared (weakest link), min_shared}.
+    Args:
+        min_samples: Overrides the profile's [multiview] min_samples
+        refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
+        trust_intrinsics: Use the current intrinsics as a prior instead of re-estimating them from scratch.
+                          By default, they are trusted if all cameras have an intrinsics covariance.
+        on_progress(frame_idx, stats), if given, is called periodically with
+        {samples, min_samples, coverage (one value per camera), shared (weakest link), min_shared}.
 
     Returns: (success, observed_points)
     """
@@ -377,7 +380,7 @@ def calibrate_extrinsics(
                 for cam_idx, frame in enumerate(frames):
                     cam = rig[cam_idx]
                     K, D = (cam.K, cam.D) if cam.distortion_model != 'fisheye' else (None, None)
-                    detection = detector.detect(frame=frame, K=K, D=D, refine_markers=True, refine_points=True)
+                    detection = detector.detect(frame=frame, K=K, D=D, refine_markers=True, refine_points=refine)
                     if detection.valid:
                         tool.register_detection(cam_idx, frame_idx, detection)
                 tool.flush(frame_idx)  # all cameras have been read for this frame

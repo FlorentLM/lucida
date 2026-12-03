@@ -260,6 +260,9 @@ def main():
     parser.add_argument("--mono-coverage", type=float, default=60.0,
                         help="Min frame coverage percent before a camera refines its intrinsics (intrinsics pass). ")
     parser.add_argument("--yes", action="store_true", help="Never prompt, take the best inferable default")
+    parser.add_argument("--refine", choices=["edges", "subpix", "none"], default="edges",
+                        help="Corner refinement: edges (fit of the squares' edges, most accurate but slowest), subpix "
+                             "(OpenCV cornerSubPix, less accurate but a bit faster), none (the detector's corners, fastest but least accurate).")
 
     board = parser.add_argument_group("board (no defaults -- your board is your board)")
     board.add_argument("--board", default=None, help="Path to a saved board TOML")
@@ -298,6 +301,7 @@ def main():
 
     board_obj, board_ref = _resolve_board(args, work_dir, existing_board_ref)
     profile, profile_ref = _resolve_profile(args, work_dir, existing_profile_ref)
+    refine = False if args.refine == 'none' else args.refine
 
     rig.metadata['board'] = board_ref
     rig.metadata['profile'] = profile_ref
@@ -312,7 +316,7 @@ def main():
             ok = offline.calibrate_intrinsics(
                 rig, board_obj, videos,
                 min_samples=args.samples, min_coverage=args.mono_coverage, step=args.step,
-                profile=profile, on_progress=_bar_progress(bar)
+                profile=profile, refine=refine, on_progress=_bar_progress(bar)
             )
 
         if not ok:
@@ -353,7 +357,7 @@ def main():
                 min_samples=args.samples,
                 min_coverage=args.coverage,
                 step=args.step,
-                profile=profile,
+                profile=profile, refine=refine,
                 on_progress=_bar_progress(bar)
             )
 
