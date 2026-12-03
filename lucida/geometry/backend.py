@@ -1,8 +1,19 @@
 USE_JAX = False
 
 
+def cache_kernels(jax):
+    """
+    Compiled JAX kernels kept on disk between runs
+    """
+    path = os.environ.get('LUCIDA_JAX_CACHE', os.path.join(os.path.expanduser('~'), '.cache', 'lucida', 'jax'))
+    if path:
+        jax.config.update('jax_compilation_cache_dir', path)
+        jax.config.update('jax_persistent_cache_min_compile_time_secs', 0.0)
+
+
 if USE_JAX:
     import jax
+    cache_kernels(jax)
     import jax.numpy as jnp
     from jax import lax
     from jax.typing import ArrayLike

@@ -1152,9 +1152,9 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """The central method to push calibration results into the rig."""
         # Update rig-level stats (triangulation error, global RMS, etc)
 
-        # strip out large arrays to keep stats serializable
-        clean_global = {k: v for k, v in global_metrics.items()
-                        if isinstance(v, (float, int, str, dict))}
+        # strip out arrays to keep stats serializable (scalars as Python numbers whatever the backend)
+        clean_global = {k: v if isinstance(v, (str, dict)) else np.asarray(v).item() for k, v in global_metrics.items()
+                        if isinstance(v, (str, dict)) or (v is not None and np.ndim(v) == 0)}
         self.stats.update(clean_global)
 
         if per_camera_metrics is not None:
@@ -2007,8 +2007,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
                 # Divergent/360 Rig: Puts (0, 0, 0) in the middle of the camera ring
                 center = xp.mean(self.centers, axis=0)
 
-            M = xp.eye(4, dtype=xp_float)
-            M[:3, 3] = -center
+            M = set_at(xp.eye(4, dtype=xp_float), (slice(None, 3), 3), -center)
             orig_desc = 'convergence' if self.is_convergent else 'centroid'
 
         # Case B: Specific camera (by object, name, or index)
@@ -2028,8 +2027,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         # Case C: Custom coordinate
         elif len(target) == 3:
             vec = xp.asarray(target, dtype=xp_float)
-            M = xp.eye(4, dtype=xp_float)
-            M[:3, 3] = -vec
+            M = set_at(xp.eye(4, dtype=xp_float), (slice(None, 3), 3), -vec)
             orig_desc = 'manual_offset'
 
         else:

@@ -391,7 +391,7 @@ def lookat_matrix(
         T_w2c: 4x4 Homogeneous world-to-camera transformation matrix (or N x 4 x 4)
     """
 
-    up = xp.asarray(up)
+    up, eye, target = xp.asarray(up), xp.asarray(eye), xp.asarray(target)
 
     # Forward vector (Z-axis)
     z_axis = target - eye

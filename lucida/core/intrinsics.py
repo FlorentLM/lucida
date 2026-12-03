@@ -545,7 +545,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
                 np.arange(h, dtype=np.float64)
             ), axis=-1)
 
-            src = np.asarray(self.distort(px), dtype=np.float64)
+            src = np.array(self.distort(px), dtype=np.float64)
 
             du = np.gradient(src, axis=1)
             dv = np.gradient(src, axis=0)

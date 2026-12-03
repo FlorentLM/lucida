@@ -205,6 +205,9 @@ class ParameterLayout:
 
     def pack(self, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs) -> np.ndarray:
         """Initial parameters -> x0 (NumPy, once at setup)."""
+        K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs = (
+            None if a is None else np.asarray(a) for a in (K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs,
+                                                           object_tvecs))
         parts = []
 
         if 'K' in self or 'D' in self:

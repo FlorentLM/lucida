@@ -346,7 +346,10 @@ class IOMixin(ABC):
         elif isinstance(data, list):
             return [IOMixin._sanitize_for_toml(v, precision, special_precisions) for v in data]
 
-        elif isinstance(data, (np.ndarray, np.generic)):
+        if hasattr(data, '__array__') and not isinstance(data, (np.ndarray, np.generic)):    # JAX arrays
+            data = np.asarray(data)
+
+        if isinstance(data, (np.ndarray, np.generic)):
             if np.issubdtype(data.dtype, np.floating):
 
                 # Convert to float and round

@@ -96,9 +96,10 @@ def _opencv_PnP(
     }
 
     def _in_front(points3d, rvec, tvec):
-        T = compose_transform_matrix(xp.asarray(rvec).ravel(), xp.asarray(tvec).ravel())
-        depths = transform_points(xp.asarray(points3d).reshape(-1, 3), T)[:, 2]
-        return bool(xp.median(depths) > 0)
+        # in Numpy (not worth the math backend dispatch)
+        R = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))[0]
+        depths = points3d.reshape(-1, 3) @ R[2] + float(np.ravel(tvec)[2])
+        return bool(np.median(depths) > 0)
 
     if mode.lower() == 'iterative':
         try:
@@ -231,8 +232,8 @@ def solve_pnp(
         for _ in range(PNP_OUTLIER_MAX_ROUNDS):
 
             # per-point reprojection error (px), NaN for points that do not project
-            T = compose_transform_matrix(xp.asarray(best_rvec).squeeze(), xp.asarray(best_tvec).squeeze())
-            reproj = np.asarray(project_full(xp.asarray(points3d), T, xp.asarray(K), xp.asarray(D), model))
+            T = compose_transform_matrix(best_rvec.squeeze(), best_tvec.squeeze())
+            reproj = np.asarray(project_full(points3d, T, K, D, model))
             errors = np.linalg.norm(reproj - points2d, axis=-1)
 
             reference = errors[inliers & np.isfinite(errors)]
@@ -269,11 +270,10 @@ def solve_pnp(
     inliers_all = np.zeros(len(obj_all), dtype=bool)
     inliers_all[usable] = inliers
 
-    T_final = compose_transform_matrix(xp.asarray(best_rvec).squeeze(), xp.asarray(best_tvec).squeeze())
-    final_reproj = project_full(xp.asarray(obj_all[inliers_all]), T_final, xp.asarray(K), xp.asarray(D_all),
-                                distortion_model)
+    T_final = compose_transform_matrix(best_rvec.squeeze(), best_tvec.squeeze())
+    final_reproj = project_full(obj_all[inliers_all], T_final, K, D_all, distortion_model)
 
-    metrics_dict_final = reprojection_metrics(xp.asarray(img_all[inliers_all]), final_reproj)
+    metrics_dict_final = reprojection_metrics(img_all[inliers_all], final_reproj)
     metrics_dict_final['inliers'] = inliers_all
     metrics_dict_final['nb_outliers'] = int(len(obj_all) - inliers_all.sum())
 
