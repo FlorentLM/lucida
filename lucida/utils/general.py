@@ -161,6 +161,10 @@ class MultiVideoCapture:
                 all_success = False
         return all_success, frames
 
+    def grab(self) -> bool:
+        """Advances every video by one frame without converting it (for skipped frames)"""
+        return all([cap.grab() for cap in self.caps])
+
     def release(self):
         for cap in self.caps:
             cap.release()
