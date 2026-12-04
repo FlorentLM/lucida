@@ -77,6 +77,19 @@ class CalibrateCameraResult:
     error_message: str = ""
 
 
+def _in_front(points3d, rvec, tvec) -> bool:
+    """
+    Whether the median depth of the points is positive.
+    (PnP solutions behind the camera are mirrors)
+    Fastest version I think
+    """
+    R = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))[0]
+    depths = np.sort(points3d.reshape(-1, 3) @ R[2] + float(np.ravel(tvec)[2]))
+
+    n = len(depths)
+    return bool((depths[n // 2] if n % 2 else 0.5 * (depths[n // 2 - 1] + depths[n // 2])) > 0)
+
+
 def _opencv_PnP(
         points3d: np.ndarray,
         points2d: np.ndarray,
@@ -94,19 +107,6 @@ def _opencv_PnP(
         'iterative': cv2.SOLVEPNP_ITERATIVE,
         'ippe': cv2.SOLVEPNP_IPPE
     }
-
-    def _in_front(points3d, rvec, tvec):
-        """
-        Fastest version of 'in front' test
-        """
-        # TODO: is this really the fastest?
-        # TODO: Probably should be moved elsewhere
-
-        R = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))[0]
-        depths = np.sort(points3d.reshape(-1, 3) @ R[2] + float(np.ravel(tvec)[2]))
-
-        n = len(depths)
-        return bool((depths[n // 2] if n % 2 else 0.5 * (depths[n // 2 - 1] + depths[n // 2])) > 0)
 
     if mode.lower() == 'iterative':
         try:
