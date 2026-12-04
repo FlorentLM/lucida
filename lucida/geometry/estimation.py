@@ -1,20 +1,16 @@
-from functools import partial
 from typing import Tuple, Optional, Dict
 
 import numpy as np
 from scipy.spatial import ConvexHull
-
-from .backend import jit, xp, lax, USE_JAX, vmap, _tiny, xp_float
-from .ops import homogenize, safe_det
+from .ops import homogenize, safe_det, _tiny
 from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
-@jit
 def align_rigid(
-        points3d_A: xp.ndarray,
-        points3d_B: xp.ndarray,
-        weights: Optional[xp.ndarray] = None
-) -> Tuple[xp.ndarray, xp.ndarray]:
+        points3d_A: np.ndarray,
+        points3d_B: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Estimates the rigid transformation (rotation R, translation t) between two
     sets of corresponding 3D points using the (weighted) Kabsch algorithm.
@@ -33,20 +29,20 @@ def align_rigid(
     # Handle weights / masks
     if weights is None:
         # only use points where both A and B are valid
-        valid_A = xp.all(xp.isfinite(points3d_A), axis=-1)
-        valid_B = xp.all(xp.isfinite(points3d_B), axis=-1)
+        valid_A = np.all(np.isfinite(points3d_A), axis=-1)
+        valid_B = np.all(np.isfinite(points3d_B), axis=-1)
         weights = (valid_A & valid_B).astype(points3d_A.dtype)
     else:
         weights = weights.astype(points3d_A.dtype)
 
     # Normalize weights to sum to 1
-    total_weight = xp.sum(weights, axis=-1, keepdims=True)
+    total_weight = np.sum(weights, axis=-1, keepdims=True)
     w_norm = weights / (total_weight + _tiny)
     w_norm_exp = w_norm[..., None]  # (..., N, 1)
 
     # Compute weighted centroids
-    centroid_A = xp.sum(points3d_A * w_norm_exp, axis=-2, keepdims=True)
-    centroid_B = xp.sum(points3d_B * w_norm_exp, axis=-2, keepdims=True)
+    centroid_A = np.sum(points3d_A * w_norm_exp, axis=-2, keepdims=True)
+    centroid_B = np.sum(points3d_B * w_norm_exp, axis=-2, keepdims=True)
 
     # Center the points
     A_centered = points3d_A - centroid_A
@@ -58,45 +54,44 @@ def align_rigid(
     A_weighted = A_centered * w_norm_exp
 
     # swap axes to perform the transpose of A: (..., 3, N) @ (..., N, 3) -> (..., 3, 3)
-    H = xp.matmul(xp.swapaxes(A_weighted, -1, -2), B_centered)
+    H = np.matmul(np.swapaxes(A_weighted, -1, -2), B_centered)
 
     # Find the rotation using SVD
-    U, S, Vt = xp.linalg.svd(H, full_matrices=False)
+    U, S, Vt = np.linalg.svd(H, full_matrices=False)
 
     # Compute Rotation R = Vt.T @ U.T
     # Note: V from svd is V^T (Vt), so we need Vt.T @ U.T
-    R = xp.matmul(xp.swapaxes(Vt, -1, -2), xp.swapaxes(U, -1, -2))
+    R = np.matmul(np.swapaxes(Vt, -1, -2), np.swapaxes(U, -1, -2))
 
     # Reflection Correction (if det(R) < 0)
     det_R = safe_det(R)
 
     # Need to scale the last column of U by sign(det_R) * 1.0 (since det is -1 or 1 usually)
-    ones = xp.ones_like(det_R)
-    s = xp.stack([ones, ones, xp.sign(det_R)], axis=-1)  # (..., 3)
+    ones = np.ones_like(det_R)
+    s = np.stack([ones, ones, np.sign(det_R)], axis=-1)  # (..., 3)
 
     # Apply scaling to U before recomputing R
     s_mat = s[..., None, :]
     U_corrected = U * s_mat
 
-    R_corrected = xp.matmul(xp.swapaxes(Vt, -1, -2), xp.swapaxes(U_corrected, -1, -2))
+    R_corrected = np.matmul(np.swapaxes(Vt, -1, -2), np.swapaxes(U_corrected, -1, -2))
 
     # Compute translation
     # t = centroid_B - R @ centroid_A
-    cA_t = xp.swapaxes(centroid_A, -1, -2)
-    cB_t = xp.swapaxes(centroid_B, -1, -2)
+    cA_t = np.swapaxes(centroid_A, -1, -2)
+    cB_t = np.swapaxes(centroid_B, -1, -2)
 
-    t_t = cB_t - xp.matmul(R_corrected, cA_t)
+    t_t = cB_t - np.matmul(R_corrected, cA_t)
     t = t_t.squeeze(-1)  # (..., 3)
 
     return R_corrected, t
 
 
-@jit
 def align_affine(
-        points3d_A: xp.ndarray,
-        points3d_B: xp.ndarray,
-        weights: Optional[xp.ndarray] = None
-) -> Tuple[xp.ndarray, xp.ndarray]:
+        points3d_A: np.ndarray,
+        points3d_B: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Estimates the affine transformation (A, t) between two sets of corresponding 3D points.
     Finds T such that: B ~ T(A) = A @ A.T + t. Uses Weighted Linear Least Squares.
@@ -113,8 +108,8 @@ def align_affine(
 
     # Weights
     if weights is None:
-        valid_A = xp.all(xp.isfinite(points3d_A), axis=-1)
-        valid_B = xp.all(xp.isfinite(points3d_B), axis=-1)
+        valid_A = np.all(np.isfinite(points3d_A), axis=-1)
+        valid_B = np.all(np.isfinite(points3d_B), axis=-1)
         weights = (valid_A & valid_B).astype(points3d_A.dtype)
     else:
         weights = weights.astype(points3d_A.dtype)
@@ -122,7 +117,7 @@ def align_affine(
     # Broadcast weights for element-wise multiplication with coordinates
     # Weights need to be sqrt(w) for linear least squares design matrix
     # X_weighted = sqrt(W) * X
-    w_sqrt = xp.sqrt(weights)[..., None]  # (..., M, 1)
+    w_sqrt = np.sqrt(weights)[..., None]  # (..., M, 1)
 
     # Construct Design Matrix X: [x, y, z, 1]
     X = homogenize(points3d_A)  # (..., M, 4)
@@ -132,14 +127,14 @@ def align_affine(
     B_w = points3d_B * w_sqrt
 
     # Solve T = (X^T X)^-1 X^T B
-    XT_w = xp.swapaxes(X_w, -1, -2)  # (..., 4, M)
+    XT_w = np.swapaxes(X_w, -1, -2)  # (..., 4, M)
 
-    XTX = xp.matmul(XT_w, X_w)
-    XTB = xp.matmul(XT_w, B_w)
+    XTX = np.matmul(XT_w, X_w)
+    XTB = np.matmul(XT_w, B_w)
 
     # Solve (..., 4, 4) * T = (..., 4, 3)
-    eye_reg = xp.eye(4) * 1e-6  # small regularization to diagonal for stability
-    T = xp.linalg.solve(XTX + eye_reg, XTB)  # (..., 4, 3)
+    eye_reg = np.eye(4) * 1e-6  # small regularization to diagonal for stability
+    T = np.linalg.solve(XTX + eye_reg, XTB)  # (..., 4, 3)
 
     # Extract A and t
     # T is [ A.T ]
@@ -147,16 +142,15 @@ def align_affine(
     A_mat_T = T[..., :3, :]  # (..., 3, 3)
     t_vec = T[..., 3, :]  # (..., 3)
 
-    A_mat = xp.swapaxes(A_mat_T, -1, -2)
+    A_mat = np.swapaxes(A_mat_T, -1, -2)
 
     return A_mat, t_vec
 
 
-@jit
 def weighted_median(
-        data: xp.ndarray,
-        weights: xp.ndarray
-) -> xp.ndarray:
+        data: np.ndarray,
+        weights: np.ndarray
+) -> np.ndarray:
     """
     Computes the weighted median of data.
     Works for both continuous weights and binary masks (0/1)
@@ -170,15 +164,15 @@ def weighted_median(
     """
 
     # Sort data and weights based on data
-    sort_idx = xp.argsort(data, axis=-1)
-    sorted_data = xp.take_along_axis(data, sort_idx, axis=-1)
-    sorted_weights = xp.take_along_axis(weights, sort_idx, axis=-1)
+    sort_idx = np.argsort(data, axis=-1)
+    sorted_data = np.take_along_axis(data, sort_idx, axis=-1)
+    sorted_weights = np.take_along_axis(weights, sort_idx, axis=-1)
 
     # Compute cumulative weights
-    cumsum = xp.cumsum(sorted_weights, axis=-1)
+    cumsum = np.cumsum(sorted_weights, axis=-1)
 
     # Handle total weight safely (keepdims to broadcast later)
-    total_weight = xp.take(cumsum, xp.array([-1]), axis=-1)  # take last element of cumsum
+    total_weight = np.take(cumsum, np.array([-1]), axis=-1)  # take last element of cumsum
     target = 0.5 * total_weight
 
     # Find insertion point
@@ -186,21 +180,20 @@ def weighted_median(
 
     # Find first index where cumsum >= target
     condition = cumsum >= target
-    median_idx = xp.argmax(condition, axis=-1)  # index of first True
+    median_idx = np.argmax(condition, axis=-1)  # index of first True
 
     # Expand dims and take_along_axis
     median_idx_expanded = median_idx[..., None]
-    result = xp.take_along_axis(sorted_data, median_idx_expanded, axis=-1)
+    result = np.take_along_axis(sorted_data, median_idx_expanded, axis=-1)
 
     return result.squeeze(-1)
 
 
-@jit
 def fill_missing_points(
-        points3d: xp.ndarray,
-        points3d_theoretical: xp.ndarray,
-        visibility_mask: Optional[xp.ndarray] = None
-) -> xp.ndarray:
+        points3d: np.ndarray,
+        points3d_theoretical: np.ndarray,
+        visibility_mask: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     Fills in missing points in a cloud using a theoretical template.
     Uses Weighted Least Squares (via Normal Equations) to align the template to visible points.
@@ -215,9 +208,9 @@ def fill_missing_points(
     """
 
     if visibility_mask is None:
-        visibility_mask = xp.all(xp.isfinite(points3d), axis=-1)
+        visibility_mask = np.all(np.isfinite(points3d), axis=-1)
 
-    mask = visibility_mask.astype(xp.float32)
+    mask = visibility_mask.astype(np.float32)
 
     # Design matrix [X_th | 1]
     A = homogenize(points3d_theoretical)  # (N, 4)
@@ -238,22 +231,21 @@ def fill_missing_points(
     AT_W_Y = A_weighted.T @ Y_weighted
 
     # Regularize slightly
-    eps = 1e-6 * xp.eye(4)
-    T = xp.linalg.solve(AT_W_A + eps, AT_W_Y)  # (4, 3)
+    eps = 1e-6 * np.eye(4)
+    T = np.linalg.solve(AT_W_A + eps, AT_W_Y)  # (4, 3)
 
     # Predict all
     filled_all = A @ T
 
     # Combine original and filled
-    return xp.where(mask_col.astype(bool), points3d, filled_all)
+    return np.where(mask_col.astype(bool), points3d, filled_all)
 
 
-@partial(jit, static_argnames=['iters', 'delta'])
 def translation_average(
-        tvec_stack: xp.ndarray,
+        tvec_stack: np.ndarray,
         iters: int = 3,
         delta: float = 1.0
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Computes the robust average of translation vectors using Iteratively Reweighted Least Squares (IRLS).
     Uses Huber weights to suppress outliers.
@@ -271,38 +263,27 @@ def translation_average(
 
     # Handle empty input safely
     if M == 0:
-        return xp.zeros((3,), dtype=tvec_stack.dtype)
+        return np.zeros((3,), dtype=tvec_stack.dtype)
 
     # Initial guess: Median
-    t0 = xp.median(tvec_stack, axis=0)
+    t0 = np.median(tvec_stack, axis=0)
 
-    def body_fn(t_curr):
-        res = tvec_stack - t_curr  # (M, 3)
-        norms = xp.linalg.norm(res, axis=1)  # (M,)
+    t = t0
+    for _ in range(iters):
+        norms = np.linalg.norm(tvec_stack - t, axis=1)  # (M,)
 
-        # Huber weight
-        w = xp.where(norms <= delta, 1.0, delta / (norms + 1e-12))  # (M,)
+        # Huber weight, normalised
+        w = np.where(norms <= delta, 1.0, delta / (norms + 1e-12))  # (M,)
+        w_norm = w / (np.sum(w) + 1e-12)
 
-        sum_w = xp.sum(w)
-        # Normalise weights safely
-        w_norm = w / (sum_w + 1e-12)
-
-        t_next = xp.sum(w_norm[:, None] * tvec_stack, axis=0)
-        return t_next
-
-    # Using the shim for the loop
-    def loop_body(i, t_val):
-        return body_fn(t_val)
-
-    t_final = lax.fori_loop(0, iters, loop_body, t0)
-    return t_final
+        t = np.sum(w_norm[:, None] * tvec_stack, axis=0)
+    return t
 
 
-@jit
 def quaternion_average(
-        q_stack: xp.ndarray,
-        weights: Optional[xp.ndarray] = None
-) -> xp.ndarray:
+        q_stack: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     Computes the weighted average of quaternions using Markley's Eigen-decomposition method.
     Robustly handles the antipodal ambiguity (q == -q).
@@ -317,51 +298,50 @@ def quaternion_average(
 
     if weights is None:
         # default to uniform, but mask out NaNs
-        valid = xp.all(xp.isfinite(q_stack), axis=-1)
+        valid = np.all(np.isfinite(q_stack), axis=-1)
         weights = valid.astype(q_stack.dtype)
 
     # Normalise weights
-    weights = weights / (xp.sum(weights) + 1e-8)
+    weights = weights / (np.sum(weights) + 1e-8)
 
     # Align quaternions to handle q = -q ambiguity
     # Pick the one with largest weight as reference
-    idx_ref = xp.argmax(weights)
+    idx_ref = np.argmax(weights)
     q_ref = q_stack[idx_ref]
 
     # Dot product with reference
-    dots = xp.sum(q_ref * q_stack, axis=-1)
-    flip = xp.sign(dots)
+    dots = np.sum(q_ref * q_stack, axis=-1)
+    flip = np.sign(dots)
     # if dot is 0, sign is 0, which destroys data, so default to 1
-    flip = xp.where(flip == 0, 1.0, flip)
+    flip = np.where(flip == 0, 1.0, flip)
 
     quats_aligned = q_stack * flip[:, None]
 
     # Build M = sum(w_i * q_i * q_i.T)
     # Weighted sum over N
     q_outer = quats_aligned[..., :, None] * quats_aligned[..., None, :]  # (N, 4, 4)
-    M = xp.sum(weights[:, None, None] * q_outer, axis=0)
+    M = np.sum(weights[:, None, None] * q_outer, axis=0)
 
     # Eigen decomposition
-    vals, vecs = xp.linalg.eigh(M)  # eigh returns eigenvalues in ascending order
+    vals, vecs = np.linalg.eigh(M)  # eigh returns eigenvalues in ascending order
 
     # The eigenvector with largest eigenvalue is the average
     avg_quat = vecs[:, -1]
 
     # Ensure positive w for canonical representation
-    s = xp.sign(avg_quat[0])
-    s = xp.where(s < 0, -1.0, 1.0)
+    s = np.sign(avg_quat[0])
+    s = np.where(s < 0, -1.0, 1.0)
 
     return avg_quat * s
 
 
-@partial(jit, static_argnames=['thresh_radians', 'thresh_distance', 'iters'])
 def average_qtposes(
-        qt_stack: xp.ndarray,
-        thresh_radians: float = xp.pi / 6.0,
+        qt_stack: np.ndarray,
+        thresh_radians: float = np.pi / 6.0,
         thresh_distance: float = 1.0,
-        weights: Optional[xp.ndarray] = None,
+        weights: Optional[np.ndarray] = None,
         iters: int = 3
-) -> Tuple[xp.ndarray, xp.ndarray, bool]:
+) -> Tuple[np.ndarray, np.ndarray, bool]:
     """
     Robustly averages a stack of pose hypotheses (quaternions and translations).
     Filters outliers based on angular and Euclidean distance from the current estimate.
@@ -380,11 +360,11 @@ def average_qtposes(
     """
 
     # Clean data
-    finite_mask = xp.all(xp.isfinite(qt_stack), axis=1)
-    finite_mask = finite_mask.astype(xp_float)
+    finite_mask = np.all(np.isfinite(qt_stack), axis=1)
+    finite_mask = finite_mask.astype(np.float64)
 
     if weights is not None:
-        weights = xp.array(weights, dtype=xp_float)
+        weights = np.array(weights, dtype=np.float64)
         weights_init = finite_mask * weights
     else:
         weights_init = finite_mask
@@ -393,75 +373,53 @@ def average_qtposes(
     trans = qt_stack[:, 4:]
 
     # Check if we have any valid data
-    count = xp.sum(weights_init)
+    count = np.sum(weights_init)
 
     # Initial guess
 
     # Rotation: Eigen-analysis (weighted average equivalent for quats)
     q_curr = quaternion_average(quats, weights_init)
 
-    # Translation: Masked median (dimension-wise)
-    # JAX vmap to apply the 1D median function to each column (x, y, z)
-    # axis 0 is batch (N), axis 1 is coords (3), so we move coords to front
-    trans_T = trans.T  # (3, N)
-
-    def _med(d):
-        return weighted_median(d, weights_init)
-
-    if USE_JAX:
-        # JAX vmap magic
-        t_curr = vmap(_med)(trans_T)
-    else:
-        # numpy fallback
-        t_curr = xp.array([_med(trans_T[0]), _med(trans_T[1]), _med(trans_T[2])])
+    # Translation: weighted median of each coordinate
+    t_curr = np.array([weighted_median(d, weights_init) for d in trans.T])
 
     # Fallback if median fails (e.g. all weights were 0): we use [0, 0, 0]
-    t_curr = xp.where(count > 0, t_curr, xp.zeros(3))
+    t_curr = np.where(count > 0, t_curr, np.zeros(3))
 
-    def body_fn(state):
-        q_c, t_c, _ = state
-
+    q_c, t_c, valid = q_curr, t_curr, count > 0
+    for _ in range(iters):
         # Calculate errors
-        q_c_broad = xp.broadcast_to(q_c, quats.shape)
+        q_c_broad = np.broadcast_to(q_c, quats.shape)
         ang_errs = quaternion_distance(quats, q_c_broad)
 
-        trans_errs = xp.linalg.norm(trans - t_c, axis=1)
+        trans_errs = np.linalg.norm(trans - t_c, axis=1)
 
         # Determine inliers
         is_inlier = (ang_errs <= thresh_radians) & (trans_errs <= thresh_distance)
-        new_weights = is_inlier.astype(xp.float32) * weights_init
+        new_weights = is_inlier.astype(np.float32) * weights_init
 
-        total_w = xp.sum(new_weights)
+        total_w = np.sum(new_weights)
         has_data = total_w > 1e-4
 
         # If we lost all data, keep previous estimate
 
         # Update Q
         q_new = quaternion_average(quats, new_weights)
-        q_next = xp.where(has_data, q_new, q_c)
+        q_next = np.where(has_data, q_new, q_c)
 
         # Update T
         w_norm = new_weights / (total_w + 1e-12)
-        t_new = xp.sum(w_norm[:, None] * trans, axis=0)
-        t_next = xp.where(has_data, t_new, t_c)
+        t_new = np.sum(w_norm[:, None] * trans, axis=0)
+        t_next = np.where(has_data, t_new, t_c)
 
-        return q_next, t_next, has_data
+        q_c, t_c, valid = q_next, t_next, has_data
 
-    def loop_wrapper(i, state):
-        return body_fn(state)
-
-    # Initial state
-    init_state = (q_curr, t_curr, count > 0)
-
-    q_final, t_final, valid = lax.fori_loop(0, iters, loop_wrapper, init_state)
-
-    return q_final, t_final, valid
+    return q_c, t_c, valid
 
 
-@jit
 def fit_plane(
-        points3d: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray]:
+        points3d: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Fits a plane to a set of 3D points using SVD.
     Equation: normal . (x - centroid) = 0
@@ -474,11 +432,11 @@ def fit_plane(
         normal: Unit normal vector (..., 3)
     """
 
-    centroid = xp.mean(points3d, axis=-2)
+    centroid = np.mean(points3d, axis=-2)
     centered = points3d - centroid[..., None, :]
 
     # last row of Vh is the smallest singular value
-    _, _, Vh = xp.linalg.svd(centered)
+    _, _, Vh = np.linalg.svd(centered)
 
     normal = Vh[..., -1, :]
 
@@ -486,9 +444,9 @@ def fit_plane(
 
 
 def are_collinear(
-        points: xp.ndarray,
+        points: np.ndarray,
         tolerance: float = 0.2
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Whether a set of points lies on (or close to) a line: their spread across the line (second singular value of the
     centred points) is under tolerance x their spread along it (first singular value).
@@ -502,23 +460,23 @@ def are_collinear(
     """
 
     if points.shape[-2] < 3:
-        return xp.ones(points.shape[:-2], dtype=bool)
+        return np.ones(points.shape[:-2], dtype=bool)
 
-    centered = points - xp.mean(points, axis=-2, keepdims=True)
-    spread = xp.linalg.svd(centered, compute_uv=False)
+    centered = points - np.mean(points, axis=-2, keepdims=True)
+    spread = np.linalg.svd(centered, compute_uv=False)
 
     return spread[..., 1] <= tolerance * spread[..., 0]
 
 
 def estimate_volume(
-        points3d: xp.ndarray,
-        errors: Optional[xp.ndarray] = None,
+        points3d: np.ndarray,
+        errors: Optional[np.ndarray] = None,
         error_threshold: float = 2.0,
         method: str = 'iqr',
         percentile: float = 1.0,
         iqr_factor: float = 1.5,
         padding: float = 0.0
-) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray], Dict[str, Tuple[float, float]]]:
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Dict[str, Tuple[float, float]]]:
     """
     Compute a working volume (convex hull) from calibration points.
     Performs statistical filtering (error + spatial) before computing the hull.
@@ -543,7 +501,7 @@ def estimate_volume(
         points3d = points3d.reshape(-1, 3)
 
     if errors is None:
-        errors = xp.zeros(len(points3d))
+        errors = np.zeros(len(points3d))
     elif errors.ndim > 1:
         if errors.shape == p3d_shape:
             errors = errors.reshape(-1)
@@ -552,10 +510,10 @@ def estimate_volume(
 
     # Error filtering
     # numpy here because boolean indexing with dynamic shapes
-    p3d = xp.asarray(points3d)
-    errs = xp.asarray(errors)
+    p3d = np.asarray(points3d)
+    errs = np.asarray(errors)
 
-    mask_err = (errs < error_threshold) & xp.all(xp.isfinite(p3d), axis=-1)
+    mask_err = (errs < error_threshold) & np.all(np.isfinite(p3d), axis=-1)
     valid_p3d = p3d[mask_err]
 
     if len(valid_p3d) < 4:
@@ -563,19 +521,19 @@ def estimate_volume(
 
     # Spatial filtering
     if method == 'iqr':
-        q25 = xp.nanpercentile(valid_p3d, 25, axis=0)
-        q75 = xp.nanpercentile(valid_p3d, 75, axis=0)
+        q25 = np.nanpercentile(valid_p3d, 25, axis=0)
+        q75 = np.nanpercentile(valid_p3d, 75, axis=0)
         iqr = q75 - q25
         low = q25 - iqr_factor * iqr
         high = q75 + iqr_factor * iqr
     elif method == 'percentile':
-        low = xp.nanpercentile(valid_p3d, percentile, axis=0)
-        high = xp.nanpercentile(valid_p3d, 100 - percentile, axis=0)
+        low = np.nanpercentile(valid_p3d, percentile, axis=0)
+        high = np.nanpercentile(valid_p3d, 100 - percentile, axis=0)
     else:
-        low = xp.min(valid_p3d, axis=0)
-        high = xp.max(valid_p3d, axis=0)
+        low = np.min(valid_p3d, axis=0)
+        high = np.max(valid_p3d, axis=0)
 
-    mask_spatial = xp.all((valid_p3d >= low) & (valid_p3d <= high), axis=-1)
+    mask_spatial = np.all((valid_p3d >= low) & (valid_p3d <= high), axis=-1)
     inliers = valid_p3d[mask_spatial]
 
     if len(inliers) < 4:
@@ -591,10 +549,10 @@ def estimate_volume(
 
     try:
         hull = ConvexHull(inliers_np)
-        hull_equations = xp.asarray(hull.equations)
+        hull_equations = np.asarray(hull.equations)
 
         vertices_np = inliers_np[hull.vertices]
-        vertices = xp.asarray(vertices_np)
+        vertices = np.asarray(vertices_np)
 
         min_v = np.min(vertices_np, axis=0)
         max_v = np.max(vertices_np, axis=0)
@@ -613,7 +571,7 @@ def estimate_volume(
         min_v = safe_nanmin(inliers, axis=0)
         max_v = safe_nanmax(inliers, axis=0)
 
-        if xp.all(xp.isfinite(min_v)) and xp.all(xp.isfinite(max_v)):
+        if np.all(np.isfinite(min_v)) and np.all(np.isfinite(max_v)):
             aabb = {
                 'x': (float(min_v[0]), float(max_v[0])),
                 'y': (float(min_v[1]), float(max_v[1])),
@@ -625,11 +583,10 @@ def estimate_volume(
     return vertices, hull_equations, aabb
 
 
-@jit
 def check_hull_inclusion(
-        points3d: xp.ndarray,
-        hull_equations: xp.ndarray
-) -> xp.ndarray:
+        points3d: np.ndarray,
+        hull_equations: np.ndarray
+) -> np.ndarray:
     """
     Checks if points are inside a convex hull defined by plane equations.
 
@@ -644,9 +601,9 @@ def check_hull_inclusion(
     normals = hull_equations[:, :3]
     offsets = hull_equations[:, 3]
 
-    projections = xp.matmul(points3d, normals.T)
+    projections = np.matmul(points3d, normals.T)
 
     distances = projections + offsets
 
     # Check if all distances are <= 0 (with tiny epsilon for float noise)
-    return xp.all(distances <= 1e-5, axis=-1)
+    return np.all(distances <= 1e-5, axis=-1)

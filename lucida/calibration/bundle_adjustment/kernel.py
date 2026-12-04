@@ -1,7 +1,7 @@
 """
 Pure JAX geometry kernel and cost function.
 """
-from lucida.geometry.projective import _tilt
+from lucida.geometry.projective import apply_distortion
 from .backend import jax, jnp, jit
 from .priors import PriorInfo
 from .layout import ParameterLayout
@@ -51,75 +51,7 @@ def _jax_compose_transform(rvec, tvec):
     return jnp.concatenate([top, bottom], axis=-2)
 
 
-def _jax_distort(points_norm, D, model_idx):
-    """Pure JAX application of distortion to normalised coordinates."""
-
-    if model_idx not in (4, 5, 8, 12, 14, 99):
-        raise ValueError(f"Distortion model with {model_idx} coefficients is not supported by the bundle adjustment.")
-
-    x, y = points_norm[..., 0], points_norm[..., 1]
-    r2 = x * x + y * y
-    r = jnp.sqrt(r2 + _tiny)
-
-    k1, k2 = D[..., 0], D[..., 1]
-    p1, p2 = D[..., 2], D[..., 3]
-
-    out_x, out_y = x, y
-
-    # Models
-    if model_idx == 4:  # Simple
-        radial = 1.0 + k1 * r2 + k2 * r2 * r2
-        out_x = x * radial
-        out_y = y * radial
-
-    elif model_idx == 5:  # Standard (k1, k2, p1, p2, k3)
-        k3 = D[..., 4]
-        radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
-        out_x = x * radial
-        out_y = y * radial
-
-    elif model_idx in (8, 12, 14):  # Rational, thin prism, tilted (rational radial part)
-        k3, k4, k5, k6 = D[..., 4], D[..., 5], D[..., 6], D[..., 7]
-        num = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
-        den = 1.0 + k4 * r2 + k5 * r2 * r2 + k6 * r2 * r2 * r2
-        radial = num / (den + _tiny)
-        out_x = x * radial
-        out_y = y * radial
-
-    elif model_idx == 99:  # Fisheye (mapped from string 'fisheye' in spec)
-        theta = jnp.arctan(r)
-        theta2 = theta * theta
-        k1, k2, k3, k4 = D[..., 0], D[..., 1], D[..., 2], D[..., 3]
-        scale = theta * (1.0 + k1 * theta2 + k2 * theta2 * theta2 + k3 * theta2 ** 3 + k4 * theta2 ** 4)
-        factor = jnp.where(r < _tiny, 1.0, scale / r)
-        return points_norm * factor[..., None]
-
-    # Tangential
-    if model_idx in [4, 5, 8, 12, 14]:
-        xy = x * y
-        x2 = x * x
-        y2 = y * y
-        dx = 2.0 * p1 * xy + p2 * (r2 + 2.0 * x2)
-        dy = 2.0 * p2 * xy + p1 * (r2 + 2.0 * y2)
-        out_x = out_x + dx
-        out_y = out_y + dy
-
-    # Thin prism (thin prism and tilted)
-    if model_idx in (12, 14):
-        s1, s2, s3, s4 = D[..., 8], D[..., 9], D[..., 10], D[..., 11]
-        out_x = out_x + s1 * r2 + s2 * r2 * r2
-        out_y = out_y + s3 * r2 + s4 * r2 * r2
-
-    distorted = jnp.stack([out_x, out_y], axis=-1)
-
-    # Tilted sensor: projection of distorted point through the tilt
-    if model_idx == 14:
-        distorted = _tilt(distorted, D[..., 12:13], D[..., 13:14], xp=jnp)
-
-    return distorted
-
-
-def _jax_project(points3d, T_w2c, K, D, dist_model_idx):
+def _jax_project(points3d, T_w2c, K, D, distortion_model):
     """
     Pure JAX projection.
     Returns:
@@ -140,11 +72,7 @@ def _jax_project(points3d, T_w2c, K, D, dist_model_idx):
 
     xy_norm = Xc[..., :2] / z_safe[..., None]
 
-    if dist_model_idx > 0:
-        D_b = D[..., None, :]
-        xy_dist = _jax_distort(xy_norm, D_b, dist_model_idx)
-    else:
-        xy_dist = xy_norm
+    xy_dist = apply_distortion(xy_norm, D[..., None, :], distortion_model, xp=jnp)
 
     fx, fy = K[..., 0, 0], K[..., 1, 1]
     cx, cy = K[..., 0, 2], K[..., 1, 2]
@@ -226,7 +154,7 @@ def cost_function(
 
     all_residuals = []
 
-    dist_model = layout.dist_model_idx
+    dist_model = layout.distortion_model
 
     T_c2w = _jax_compose_transform(camera_rvecs, camera_tvecs)
 

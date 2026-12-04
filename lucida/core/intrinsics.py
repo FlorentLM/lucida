@@ -6,7 +6,7 @@ import numpy as np
 
 from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
 from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
-from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
+from numpy.typing import ArrayLike
 from lucida.geometry import (
     undistort_points,
     apply_distortion,
@@ -34,8 +34,8 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         stats: Optional stats dictionary
     """
 
-    _K: xp.ndarray = field(init=False, repr=False)
-    _D: xp.ndarray = field(init=False, repr=False)
+    _K: np.ndarray = field(init=False, repr=False)
+    _D: np.ndarray = field(init=False, repr=False)
     _image_size: Tuple[int, int] = field(init=False, repr=False)
     _model: 'DistortionModel' = field(init=False, repr=False)
 
@@ -44,7 +44,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     # Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]
     # (size depends on the distortion model)
-    _covariance: Optional[xp.ndarray] = field(init=False, repr=False, default=None)
+    _covariance: Optional[np.ndarray] = field(init=False, repr=False, default=None)
 
     # Image undistortion tables
     _remap: Optional[tuple] = field(init=False, repr=False, compare=False, default=None)
@@ -88,7 +88,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         if not self.is_set:
             return f"<{self.__class__.__name__} (status=default)>"
 
-        d_str = xp.array2string(self._D, precision=4, separator=', ', suppress_small=True)
+        d_str = np.array2string(self._D, precision=4, separator=', ', suppress_small=True)
         meta_str = f", meta={list(self.metadata.keys())}" if self.metadata else ""
         rms_str = f", rms={self.rms:.3f}" if self.rms else ""
         return (
@@ -168,11 +168,11 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         else:
             final_size = original_size
 
-        K = xp.array([
+        K = np.array([
             [f_px[0], skew, c_px[0]],
             [0, f_px[1], c_px[1]],
             [0, 0, 1]
-        ], dtype=xp_float)
+        ], dtype=np.float64)
 
         if metadata is None:
             metadata = {}
@@ -212,17 +212,17 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         return w, h
 
     @staticmethod
-    def _conform_dist_coeffs(model: 'DistortionModel', D: Optional[ArrayLike] = None) -> xp.ndarray:
+    def _conform_dist_coeffs(model: 'DistortionModel', D: Optional[ArrayLike] = None) -> np.ndarray:
 
-        arr = xp.asarray(D, dtype=xp_float).flatten() if D is not None else xp.array([0.0], dtype=xp_float)
+        arr = np.asarray(D, dtype=np.float64).flatten() if D is not None else np.array([0.0], dtype=np.float64)
 
         req_len = len(dist_coeffs_names(model))
 
         if arr.size < req_len:
-            return xp.pad(arr, (0, req_len - arr.size), mode='constant')
-        return xp.asarray(arr[:req_len])
+            return np.pad(arr, (0, req_len - arr.size), mode='constant')
+        return np.asarray(arr[:req_len])
 
-    def _conform_covariance(self, cov: ArrayLike) -> xp.ndarray:
+    def _conform_covariance(self, cov: ArrayLike) -> np.ndarray:
         """
         Crops or pads the covariance to the distortion model (e.g. from an optimisation that used another model).
         Padded parameters get a placeholder variance and no correlation.
@@ -231,12 +231,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         dim = 4 + len(dist_coeffs_names(self._model))
         n = cov.shape[-1]
         if n >= dim:
-            return xp.asarray(cov[:dim, :dim])
+            return np.asarray(cov[:dim, :dim])
 
         out = np.zeros((dim, dim))
         out[:n, :n] = cov
         out[np.arange(n, dim), np.arange(n, dim)] = self.placeholder_variance
-        return xp.asarray(out)
+        return np.asarray(out)
 
     # ────────────────  Validity and state ────────────────
 
@@ -260,7 +260,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return False
 
         # Standard "not default" check: focal length is not 1.0
-        has_real_focal = bool(xp.all(self.fx > 1.001)) and bool(xp.all(self.fy > 1.001))
+        has_real_focal = bool(np.all(self.fx > 1.001)) and bool(np.all(self.fy > 1.001))
 
         # It is 'set' if it has real values or calibration artifacts
         return has_real_focal or len(self.stats) > 0 or self.covariance is not None
@@ -269,7 +269,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def K(self) -> xp.ndarray:
+    def K(self) -> np.ndarray:
         return self._K
 
     @K.setter
@@ -277,7 +277,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     def K(self, value: Optional[ArrayLike]):
         if value is None:
             value = self._default_K.copy()
-        arr = xp.asarray(value, dtype=xp_float)
+        arr = np.asarray(value, dtype=np.float64)
         if arr.shape != (3, 3):
             if arr.size == 9:
                 arr = arr.reshape(3, 3)
@@ -288,7 +288,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def D(self) -> xp.ndarray:
+    def D(self) -> np.ndarray:
         return self._D
 
     @D.setter
@@ -337,7 +337,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def covariance(self) -> Optional[xp.ndarray]:
+    def covariance(self) -> Optional[np.ndarray]:
         return self._covariance
 
     @covariance.setter
@@ -347,7 +347,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             self._covariance = None
             return
 
-        arr = xp.asarray(value, dtype=xp_float)
+        arr = np.asarray(value, dtype=np.float64)
 
         if hasattr(self, '_model'):
             arr = self._conform_covariance(arr)
@@ -359,13 +359,13 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     @mutates
     def _set_fx(self, value: float):
         """Set fx."""
-        self._K = set_at(self._K, (0, 0), float(value))
+        self._K[0, 0] = float(value)
         self._K_version += 1
 
     @mutates
     def _set_fy(self, value: float):
         """Set fy."""
-        self._K = set_at(self._K, (1, 1), float(value))
+        self._K[1, 1] = float(value)
         self._K_version += 1
 
     @mutates
@@ -389,26 +389,26 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             new_fy = float(val[1])
         else:
             raise ValueError(f"Focal length must be 1 or 2 values, got {val.size}")
-        self._K = set_at(self._K, (0, 0), new_fx)
-        self._K = set_at(self._K, (1, 1), new_fy)
+        self._K[0, 0] = new_fx
+        self._K[1, 1] = new_fy
         self._K_version += 1
 
     @mutates
     def _set_skew(self, value: float):
         """Set skew."""
-        self._K = set_at(self._K, (0, 1), float(value))
+        self._K[0, 1] = float(value)
         self._K_version += 1
 
     @mutates
     def _set_cx(self, value: float):
         """Set cx."""
-        self._K = set_at(self._K, (0, 2), float(value))
+        self._K[0, 2] = float(value)
         self._K_version += 1
 
     @mutates
     def _set_cy(self, value: float):
         """Set cy."""
-        self._K = set_at(self._K, (1, 2), float(value))
+        self._K[1, 2] = float(value)
         self._K_version += 1
 
     @mutates
@@ -433,7 +433,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def std_err(self) -> Optional[xp.ndarray]:
+    def std_err(self) -> Optional[np.ndarray]:
         """
         Standard deviation of parameters (sqrt of covariance diagonal).
 
@@ -445,7 +445,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return None
 
         # Calculate from covariance diagonal
-        errs = xp.asarray(xp.sqrt(xp.abs(xp.diag(self.covariance))))
+        errs = np.asarray(np.sqrt(np.abs(np.diag(self.covariance))))
 
         # Sync with stats dict
         self.stats['std_intr'] = errs.tolist()
@@ -460,7 +460,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             return self.copy()
 
         # Scale K elements
-        S = xp.diag(xp.array([scale_factor, scale_factor, 1.0], dtype=xp_float))
+        S = np.diag(np.array([scale_factor, scale_factor, 1.0], dtype=np.float64))
         new_K = S @ self.K
 
         # Scale resolution
@@ -469,7 +469,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
         return Intrinsics(
             K=new_K,
-            D=xp.copy(self.D),
+            D=np.copy(self.D),
             image_size=(new_w, new_h),
             distortion_model=self.distortion_model,
             metadata=self.metadata.copy()
@@ -487,34 +487,34 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         scale_y = target_h / self.height
 
         # Note: If scale_x != scale_y, pixels become non-square (or aspect ratio changes)
-        new_K = xp.copy(self.K)
-        new_K = set_at(new_K, (0, slice(None)), new_K[0, :] * scale_x)
-        new_K = set_at(new_K, (1, slice(None)), new_K[1, :] * scale_y)
+        new_K = np.copy(self.K)
+        new_K[0, :] = new_K[0, :] * scale_x
+        new_K[1, :] = new_K[1, :] * scale_y
 
         return Intrinsics(
             K=new_K,
-            D=xp.copy(self.D),
+            D=np.copy(self.D),
             image_size=(target_w, target_h),
             distortion_model=self.distortion_model,
             metadata=self.metadata.copy()
         )
 
     @synchronized
-    def undistort(self, points2d: ArrayLike) -> xp.ndarray:
+    def undistort(self, points2d: ArrayLike) -> np.ndarray:
         """Removes lens distortion from 2D points. Returns undistorted pixels."""
         # CHANGED: undistort_pixels -> undistort_points
         return undistort_points(
-            xp.asarray(points2d),
+            np.asarray(points2d),
             self._K,
             self._D,
             distortion_model=self._model
         )
 
     @synchronized
-    def distort(self, points2d: ArrayLike) -> xp.ndarray:
+    def distort(self, points2d: ArrayLike) -> np.ndarray:
         """Applies lens distortion to undistorted 2D pixel coordinates."""
 
-        points2d_norm = px_to_norm(xp.asarray(points2d), self._K)
+        points2d_norm = px_to_norm(np.asarray(points2d), self._K)
 
         points_distorted_norm = apply_distortion(
             points_norm=points2d_norm,
@@ -619,12 +619,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     @synchronized
     def copy(self) -> 'Intrinsics':
         obj = Intrinsics(
-            K=xp.copy(self._K),
-            D=xp.copy(self._D),
+            K=np.copy(self._K),
+            D=np.copy(self._D),
             distortion_model=self._model,
             image_size=self._image_size,
             stats=self.stats.copy(),
             metadata=self.metadata.copy()
         )
-        obj.covariance = xp.copy(self.covariance) if self.covariance is not None else None
+        obj.covariance = np.copy(self.covariance) if self.covariance is not None else None
         return obj

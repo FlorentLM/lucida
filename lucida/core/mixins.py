@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Tuple, Union, cast, TypeVar, Dict, Any, Type, Optional
 import numpy as np
 import rtoml
-from lucida.geometry.backend import xp, ArrayLike, xp_float
+from numpy.typing import ArrayLike
 from lucida.geometry import invert_transform, rotation_vector, transform_points
 from lucida.core.commons import CoordinateSystem, coordinate_systems, ExtrinsicsConvention, dist_coeffs_names
 
@@ -440,7 +440,7 @@ class synced_property:
 class IntrinsicsAccessorMixin(ABC):
     """Mixin for classes that hold Intrinsic parameters."""
 
-    _default_K = xp.eye(3, dtype=xp_float)
+    _default_K = np.eye(3, dtype=np.float64)
 
     def _before_read(self):
         """Override in composite classes to sync before reads."""
@@ -450,26 +450,26 @@ class IntrinsicsAccessorMixin(ABC):
 
     @property
     @abstractmethod
-    def K(self) -> xp.ndarray:
+    def K(self) -> np.ndarray:
         """Returns Camera Matrix. Shape (3, 3) or (N, 3, 3)."""
         pass
 
     @property
     @abstractmethod
-    def D(self) -> xp.ndarray:
+    def D(self) -> np.ndarray:
         """Returns Distortion Coeffs. Shape (M,) or (N, M)."""
         pass
 
     @property
     @abstractmethod
-    def image_size(self) -> Union[Tuple[int, int], xp.ndarray]:
+    def image_size(self) -> Union[Tuple[int, int], np.ndarray]:
         """Returns (width, height) or array of shape (N, 2)."""
         pass
 
     # Derived properties
 
     @synced_property
-    def fx(self) -> Union[float, xp.ndarray]:
+    def fx(self) -> Union[float, np.ndarray]:
         return self.K[..., 0, 0]
 
     @not_settable
@@ -477,7 +477,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("fx is read-only on this object")
 
     @synced_property
-    def fy(self) -> Union[float, xp.ndarray]:
+    def fy(self) -> Union[float, np.ndarray]:
         return self.K[..., 1, 1]
 
     @not_settable
@@ -485,7 +485,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("fy is read-only on this object")
 
     @synced_property
-    def f(self) -> Union[float, xp.ndarray]:
+    def f(self) -> Union[float, np.ndarray]:
         return (self.fx + self.fy) / 2.0
 
     @not_settable
@@ -493,7 +493,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("f is read-only on this object")
 
     @synced_property
-    def skew(self) -> Union[float, xp.ndarray]:
+    def skew(self) -> Union[float, np.ndarray]:
         return self.K[..., 0, 1]
 
     @not_settable
@@ -501,7 +501,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("skew is read-only on this object")
 
     @synced_property
-    def cx(self) -> Union[float, xp.ndarray]:
+    def cx(self) -> Union[float, np.ndarray]:
         return self.K[..., 0, 2]
 
     @not_settable
@@ -509,7 +509,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("cx is read-only on this object")
 
     @synced_property
-    def cy(self) -> Union[float, xp.ndarray]:
+    def cy(self) -> Union[float, np.ndarray]:
         return self.K[..., 1, 2]
 
     @not_settable
@@ -517,7 +517,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("cy is read-only on this object")
 
     @synced_property
-    def c(self) -> xp.ndarray:
+    def c(self) -> np.ndarray:
         """Principal point (cx, cy). Shape (2,) or (N, 2)."""
         return self.K[..., :2, 2]
 
@@ -526,7 +526,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("c is read-only on this object")
 
     @synced_property
-    def width(self) -> Union[int, xp.ndarray]:
+    def width(self) -> Union[int, np.ndarray]:
         if isinstance(self.image_size, tuple):
             return self.image_size[0]
         return self.image_size[..., 0]
@@ -536,7 +536,7 @@ class IntrinsicsAccessorMixin(ABC):
         raise AttributeError("width is read-only on this object")
 
     @synced_property
-    def height(self) -> Union[int, xp.ndarray]:
+    def height(self) -> Union[int, np.ndarray]:
         if isinstance(self.image_size, tuple):
             return self.image_size[1]
         return self.image_size[..., 1]
@@ -548,50 +548,50 @@ class IntrinsicsAccessorMixin(ABC):
     # Computed (read-only)
 
     @synced_property
-    def fov(self) -> Union[Tuple[float, float], xp.ndarray]:
+    def fov(self) -> Union[Tuple[float, float], np.ndarray]:
         """Returns (fov_x, fov_y) in degrees."""
         w = self.width
         h = self.height
-        fov_x = xp.degrees(2 * xp.arctan(0.5 * w / self.fx))
-        fov_y = xp.degrees(2 * xp.arctan(0.5 * h / self.fy))
-        if isinstance(w, (int, float, xp.integer, xp.floating)):
+        fov_x = np.degrees(2 * np.arctan(0.5 * w / self.fx))
+        fov_y = np.degrees(2 * np.arctan(0.5 * h / self.fy))
+        if isinstance(w, (int, float, np.integer, np.floating)):
             return float(fov_x), float(fov_y)
-        return xp.stack([fov_x, fov_y], axis=-1)
+        return np.stack([fov_x, fov_y], axis=-1)
 
     @synced_property
-    def image_aspect_ratio(self) -> Union[float, xp.ndarray]:
+    def image_aspect_ratio(self) -> Union[float, np.ndarray]:
         """Image aspect ratio (width / height)."""
         return self.width / self.height
 
     @synced_property
-    def pixel_aspect_ratio(self) -> Union[float, xp.ndarray]:
+    def pixel_aspect_ratio(self) -> Union[float, np.ndarray]:
         """Pixel aspect ratio (fx / fy). Square pixels == 1.0."""
         return self.fx / self.fy
 
     @synced_property
-    def principal_point_offset(self) -> Union[float, xp.ndarray]:
+    def principal_point_offset(self) -> Union[float, np.ndarray]:
         """Distance in pixels from the image centre to the principal point."""
         w, h = self.width, self.height
         cx_off = self.cx - w / 2.0
         cy_off = self.cy - h / 2.0
-        offset = xp.sqrt(cx_off ** 2 + cy_off ** 2)
+        offset = np.sqrt(cx_off ** 2 + cy_off ** 2)
         if offset.ndim == 0:
             return float(offset)
-        return xp.asarray(offset)
+        return np.asarray(offset)
 
     @synced_property
-    def image_corners(self) -> xp.ndarray:
+    def image_corners(self) -> np.ndarray:
         """Returns the 5 points of the image plane. Shape (5, 2) or (N, 5, 2)"""
         w = self.width
         h = self.height
 
-        z_w = xp.zeros_like(w)
-        z_h = xp.zeros_like(h)
+        z_w = np.zeros_like(w)
+        z_h = np.zeros_like(h)
 
-        xs = xp.stack([z_w, w, w, z_w, w / 2.0], axis=-1)
-        ys = xp.stack([z_h, z_h, h, h, h / 2.0], axis=-1)
+        xs = np.stack([z_w, w, w, z_w, w / 2.0], axis=-1)
+        ys = np.stack([z_h, z_h, h, h, h / 2.0], axis=-1)
 
-        return xp.stack([xs, ys], axis=-1)
+        return np.stack([xs, ys], axis=-1)
 
     # Aliases
 
@@ -633,13 +633,13 @@ class IntrinsicsAccessorMixin(ABC):
     @property
     def _is_valid_intrinsics(self) -> bool:
         """Checks for finite numbers and non-zero focal length."""
-        return bool(xp.all(xp.isfinite(self.K)) and xp.all(xp.isfinite(self.D)) and
-                    xp.all(xp.abs(self.fx) > 1e-6) and xp.all(xp.abs(self.fy) > 1e-6) and
-                    xp.all(self.width > 0) and xp.all(self.height > 0))
+        return bool(np.all(np.isfinite(self.K)) and np.all(np.isfinite(self.D)) and
+                    np.all(np.abs(self.fx) > 1e-6) and np.all(np.abs(self.fy) > 1e-6) and
+                    np.all(self.width > 0) and np.all(self.height > 0))
 
     @property
     def _is_set_intrinsics(self) -> bool:
-        return self._is_valid_intrinsics and bool(xp.all(self.fx > 1)) and bool(xp.all(self.fy > 1))
+        return self._is_valid_intrinsics and bool(np.all(self.fx > 1)) and bool(np.all(self.fy > 1))
 
 
 class ExtrinsicsAccessorMixin(ABC):
@@ -650,7 +650,7 @@ class ExtrinsicsAccessorMixin(ABC):
     to trigger lazy synchronization.
     """
 
-    _identity = xp.eye(4)
+    _identity = np.eye(4)
 
     def _before_read(self):
         """Overridden in composite classes to sync before reads."""
@@ -660,14 +660,14 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @property
     @abstractmethod
-    def T(self) -> xp.ndarray:
+    def T(self) -> np.ndarray:
         """World-to-Camera Matrix. Shape (4, 4) or (N, 4, 4)."""
         pass
 
     # Derived properties (world-to-camera)
 
     @synced_property
-    def R(self) -> xp.ndarray:
+    def R(self) -> np.ndarray:
         return self.T[..., :3, :3]
 
     @not_settable
@@ -675,7 +675,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("R is read-only on this object")
 
     @synced_property
-    def tvec(self) -> xp.ndarray:
+    def tvec(self) -> np.ndarray:
         return self.T[..., :3, 3]
 
     @not_settable
@@ -683,7 +683,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("tvec is read-only on this object")
 
     @synced_property
-    def rvec(self) -> xp.ndarray:
+    def rvec(self) -> np.ndarray:
         return rotation_vector(self.R)
 
     @not_settable
@@ -693,7 +693,7 @@ class ExtrinsicsAccessorMixin(ABC):
     # Derived properties (camera-to-world)
 
     @synced_property
-    def T_c2w(self) -> xp.ndarray:
+    def T_c2w(self) -> np.ndarray:
         """
         Returns camera-to-world transform matrix.
         Uses internal cache if available, otherwise computes inverse.
@@ -709,7 +709,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("T_c2w is read-only on this object")
 
     @synced_property
-    def R_c2w(self) -> xp.ndarray:
+    def R_c2w(self) -> np.ndarray:
         return self.T_c2w[..., :3, :3]
 
     @not_settable
@@ -717,7 +717,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("R_c2w is read-only on this object")
 
     @synced_property
-    def center(self) -> xp.ndarray:
+    def center(self) -> np.ndarray:
         """Camera center in world coordinates."""
         return self.T_c2w[..., :3, 3]
 
@@ -726,7 +726,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("center is read-only on this object")
 
     @synced_property
-    def tvec_c2w(self) -> xp.ndarray:
+    def tvec_c2w(self) -> np.ndarray:
         """Alias for center."""
         return self.center
 
@@ -735,7 +735,7 @@ class ExtrinsicsAccessorMixin(ABC):
         self._set_center(value)
 
     @synced_property
-    def rvec_c2w(self) -> xp.ndarray:
+    def rvec_c2w(self) -> np.ndarray:
         return rotation_vector(self.R_c2w)
 
     @not_settable
@@ -743,7 +743,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("rvec_c2w is read-only on this object")
 
     @synced_property
-    def x(self) -> Union[float, xp.ndarray]:
+    def x(self) -> Union[float, np.ndarray]:
         return self.T_c2w[..., 0, 3]
 
     @not_settable
@@ -751,7 +751,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("x is read-only on this object")
 
     @synced_property
-    def y(self) -> Union[float, xp.ndarray]:
+    def y(self) -> Union[float, np.ndarray]:
         return self.T_c2w[..., 1, 3]
 
     @not_settable
@@ -759,7 +759,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("y is read-only on this object")
 
     @synced_property
-    def z(self) -> Union[float, xp.ndarray]:
+    def z(self) -> Union[float, np.ndarray]:
         return self.T_c2w[..., 2, 3]
 
     @not_settable
@@ -767,7 +767,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("z is read-only on this object")
 
     @synced_property
-    def forward(self) -> xp.ndarray:
+    def forward(self) -> np.ndarray:
         """The camera's forward optical axis (+Z) in world coordinates."""
         return self.T[..., 2, :3]
 
@@ -776,7 +776,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("forward is read-only on this object")
 
     @synced_property
-    def right(self) -> xp.ndarray:
+    def right(self) -> np.ndarray:
         """The camera's right axis (+X) in world coordinates."""
         return self.T[..., 0, :3]
 
@@ -785,7 +785,7 @@ class ExtrinsicsAccessorMixin(ABC):
         raise AttributeError("right is read-only on this object")
 
     @synced_property
-    def up(self) -> xp.ndarray:
+    def up(self) -> np.ndarray:
         """The camera's up axis (negative local Y) in world coordinates."""
         return -self.T[..., 1, :3]
 
@@ -795,24 +795,24 @@ class ExtrinsicsAccessorMixin(ABC):
 
     # Methods
 
-    def world_to_cam(self, points3d: ArrayLike) -> xp.ndarray:
+    def world_to_cam(self, points3d: ArrayLike) -> np.ndarray:
         self._before_read()
-        return transform_points(xp.asarray(points3d), self.T)
+        return transform_points(np.asarray(points3d), self.T)
 
-    def cam_to_world(self, points3d: ArrayLike) -> xp.ndarray:
+    def cam_to_world(self, points3d: ArrayLike) -> np.ndarray:
         self._before_read()
-        return transform_points(xp.asarray(points3d), self.T_c2w)
+        return transform_points(np.asarray(points3d), self.T_c2w)
 
     # Static helpers for coord systems
 
     @staticmethod
-    def _matrix_to_system(T: ArrayLike, target: CoordinateSystem) -> xp.ndarray:
+    def _matrix_to_system(T: ArrayLike, target: CoordinateSystem) -> np.ndarray:
         """Converts matrix to target coordinate system."""
         T_conversion = coordinate_systems.get(cast(CoordinateSystem, target.lower()))
         if T_conversion is None:
             raise ValueError(f"Unknown coordinate system: {target}")
 
-        T_arr = xp.asarray(T, dtype=xp_float)
+        T_arr = np.asarray(T, dtype=np.float64)
 
         if T_arr.ndim == 3:
             return T_conversion[None, ...] @ T_arr
@@ -823,13 +823,13 @@ class ExtrinsicsAccessorMixin(ABC):
             T: ArrayLike,
             source: CoordinateSystem,
             convention: ExtrinsicsConvention = 'w2c'
-    ) -> xp.ndarray:
+    ) -> np.ndarray:
         """Converts matrix from source coordinate system to internal."""
         T_conversion = coordinate_systems.get(cast(CoordinateSystem, source.lower()))
         if T_conversion is None:
             raise ValueError(f"Unknown coordinate system: {source}")
 
-        T_arr = xp.asarray(T, dtype=xp_float)
+        T_arr = np.asarray(T, dtype=np.float64)
 
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
             T_w2c_source = invert_transform(T_arr)
@@ -883,11 +883,11 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @property
     def _is_valid_extrinsics(self) -> bool:
-        return bool(xp.all(xp.isfinite(self.T)))
+        return bool(np.all(np.isfinite(self.T)))
 
     @property
     def _is_set_extrinsics(self) -> bool:
-        return self._is_valid_extrinsics and not bool(xp.allclose(self.T, self._identity, atol=1e-6))
+        return self._is_valid_extrinsics and not bool(np.allclose(self.T, self._identity, atol=1e-6))
 
     # Useful methods
 
@@ -896,7 +896,7 @@ class ExtrinsicsAccessorMixin(ABC):
             target: ArrayLike,
             source_override: Optional[ArrayLike] = None,
             normalize: bool = False
-        ) -> xp.ndarray:
+        ) -> np.ndarray:
         """
         Computes the vector(s) from the camera center(s) to a target point.
 
@@ -906,21 +906,21 @@ class ExtrinsicsAccessorMixin(ABC):
         """
         self._before_read()
 
-        source = xp.asarray(source_override) if source_override is not None else self.center
-        vec = xp.asarray(target) - source
+        source = np.asarray(source_override) if source_override is not None else self.center
+        vec = np.asarray(target) - source
 
         if normalize:
-            norm = xp.linalg.norm(vec, axis=-1, keepdims=True)
+            norm = np.linalg.norm(vec, axis=-1, keepdims=True)
             return vec / (norm + 1e-9)
         return vec
 
-    def _distance_to(self, target: ArrayLike, source_override: Optional[ArrayLike] = None) -> Union[float, xp.ndarray]:
+    def _distance_to(self, target: ArrayLike, source_override: Optional[ArrayLike] = None) -> Union[float, np.ndarray]:
         """Computes Euclidean distance from the camera(s) to a target point."""
 
         self._before_read()
 
         vec = self._vector_to(target=target, source_override=source_override, normalize=False)
-        dist = xp.linalg.norm(vec, axis=-1)
+        dist = np.linalg.norm(vec, axis=-1)
 
         # Cast to float if it's a scalar
         if dist.ndim == 0:
@@ -979,6 +979,6 @@ class CameraMixin(IntrinsicsAccessorMixin, ExtrinsicsAccessorMixin, ABC):
         return None
 
     @synced_property
-    def P(self) -> xp.ndarray:
+    def P(self) -> np.ndarray:
         """Returns the 3x4 Projection Matrix P = K @ [R|t]."""
         return self.K @ self.T[..., :3, :]

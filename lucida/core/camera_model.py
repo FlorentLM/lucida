@@ -4,7 +4,7 @@ import numpy as np
 from typing import Dict, Any, Optional, Tuple, Union
 
 from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates, synced_property
-from lucida.geometry.backend import xp, ArrayLike
+from numpy.typing import ArrayLike
 from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc, DistortionModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.core.extrinsics import Extrinsics
@@ -37,7 +37,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     _intrinsics: Intrinsics = field(init=False, repr=False)
     _extrinsics: Extrinsics = field(init=False, repr=False)
-    _P: xp.ndarray = field(init=False, repr=False)
+    _P: np.ndarray = field(init=False, repr=False)
 
     # Cache tracking
     _last_K_ver: int = field(init=False, repr=False, default=-1)
@@ -102,7 +102,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def __matmul__(self, other: Union[Extrinsics, ArrayLike]) -> Union['CameraModel', xp.ndarray]:
+    def __matmul__(self, other: Union[Extrinsics, ArrayLike]) -> Union['CameraModel', np.ndarray]:
         """
         Implements the @ operator.
 
@@ -117,7 +117,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             new_cam.transform(other.T)
             return new_cam
 
-        arr = xp.asarray(other)
+        arr = np.asarray(other)
 
         # Transformation by matrix
         if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
@@ -166,11 +166,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     # ──────────────── Abstract property implementations (required by mixins) ────────────────
 
     @synced_property
-    def K(self) -> xp.ndarray:
+    def K(self) -> np.ndarray:
         return self._intrinsics.K
 
     @synced_property
-    def D(self) -> xp.ndarray:
+    def D(self) -> np.ndarray:
         return self._intrinsics.D
 
     @synced_property
@@ -182,11 +182,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         return self._intrinsics.image_size
 
     @synced_property
-    def T(self) -> xp.ndarray:
+    def T(self) -> np.ndarray:
         return self._extrinsics.T
 
     @synced_property
-    def P(self) -> xp.ndarray:
+    def P(self) -> np.ndarray:
         return self._P
 
     # ──────────────── Setter delegations for intrinsics properties ────────────────
@@ -417,7 +417,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             per_point: bool = False,
             include_residuals: bool = False,
             commit: bool = True,
-    ) -> Dict[str, Union[float, xp.ndarray]]:
+    ) -> Dict[str, Union[float, np.ndarray]]:
         """
         Computes reprojection errors for this specific camera.
 
@@ -436,8 +436,8 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
         self._check_updates()
 
-        points2d = xp.asarray(points2d)
-        points3d = xp.asarray(points3d)
+        points2d = np.asarray(points2d)
+        points3d = np.asarray(points3d)
 
         # Project 3D points
         points2d_reprojected = self.project(points3d)
@@ -445,7 +445,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         metrics = reprojection_metrics(
             points2d_observed=points2d,
             points2d_reprojected=points2d_reprojected,
-            visibility_mask=xp.asarray(visibility_mask) if visibility_mask is not None else None,
+            visibility_mask=np.asarray(visibility_mask) if visibility_mask is not None else None,
             per_view_errors=False,  # Monocular
             per_point_errors=per_point,
             return_residuals=include_residuals
@@ -457,7 +457,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             self.mre = float(metrics['mre'])
             # Store metadata about this specific verification
             self.metadata['last_verification_count'] = int(
-                xp.sum(visibility_mask)) if visibility_mask is not None else len(points2d)
+                np.sum(visibility_mask)) if visibility_mask is not None else len(points2d)
 
         return metrics
 
@@ -595,24 +595,24 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     # ──────────────── Simple aliases for the mixin internals ────────────────
 
     @synchronized
-    def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+    def vector_to(self, target: ArrayLike, normalize: bool = False) -> np.ndarray:
         """Returns the vector from the camera's center to the target (3,)."""
         return self._vector_to(target=target, normalize=normalize)
 
     @synchronized
-    def distance_to(self, target: ArrayLike) -> xp.ndarray:
+    def distance_to(self, target: ArrayLike) -> np.ndarray:
         """Returns the vector from the camera's center to the target (3,)."""
         return self._distance_to(target=target)
 
     # ──────────────── Methods ────────────────
 
     @synchronized
-    def undistort(self, points2d: ArrayLike) -> xp.ndarray:
+    def undistort(self, points2d: ArrayLike) -> np.ndarray:
         """Removes lens distortion from 2D points."""
         return self._intrinsics.undistort(points2d)
 
     @synchronized
-    def distort(self, points2d: ArrayLike) -> xp.ndarray:
+    def distort(self, points2d: ArrayLike) -> np.ndarray:
         """Applies lens distortion to a set of undistorted 2D pixel coordinates."""
         return self._intrinsics.distort(points2d)
 
@@ -627,7 +627,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
     # ──────────────── Full camera methods ────────────────
 
     @synchronized
-    def project(self, points3d: ArrayLike, apply_distortion=True) -> xp.ndarray:
+    def project(self, points3d: ArrayLike, apply_distortion=True) -> np.ndarray:
         """
         Projects world 3D points into this camera.
         Args:
@@ -639,7 +639,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         model = self.intrinsics.distortion_model if apply_distortion else 'none'
 
         return project_full(
-            points_world=xp.asarray(points3d),
+            points_world=np.asarray(points3d),
             T_w2c=self.T,
             K=self.K,
             D=self.D,
@@ -647,7 +647,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike], remove_distortion=True) -> xp.ndarray:
+    def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike], remove_distortion=True) -> np.ndarray:
         """
         Back-projects image points to 3D world space at specific depth.
         Args:
@@ -660,7 +660,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         D_eff = self.D if remove_distortion else None
 
         return unproject(
-            points_px=xp.asarray(points2d),
+            points_px=np.asarray(points2d),
             depth=depth,
             K=self.K,
             T_c2w=self.T_c2w,
@@ -669,7 +669,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def raycast(self, points2d: ArrayLike, remove_distortion: bool = True) -> Tuple[xp.ndarray, xp.ndarray]:
+    def raycast(self, points2d: ArrayLike, remove_distortion: bool = True) -> Tuple[np.ndarray, np.ndarray]:
         """
         Converts 2D pixel coordinates into 3D rays in 'world' coordinates.
 
@@ -687,7 +687,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         # origins in 'world' coordinates is just the camera centre
         ray_origins = self.extrinsics.center
 
-        points2d = xp.atleast_2d(xp.asarray(points2d))
+        points2d = np.atleast_2d(np.asarray(points2d))
         if remove_distortion:
             ray_dirs = norm_to_ray(undistort_to_norm(points2d, self.K, self.D, self.intrinsics.distortion_model))
         else:
@@ -695,7 +695,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
         ray_dirs_world = transform_vectors(ray_dirs, self.T_c2w)
 
-        origins_tiled = xp.broadcast_to(ray_origins, ray_dirs_world.shape)
+        origins_tiled = np.broadcast_to(ray_origins, ray_dirs_world.shape)
         return origins_tiled, ray_dirs_world
 
     @synchronized
@@ -707,7 +707,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             weights_self: Optional[ArrayLike] = None,
             weights_other: Optional[ArrayLike] = None,
             method: str = 'linear'
-    ) -> xp.ndarray:
+    ) -> np.ndarray:
         """
         Triangulates 3D points from corresponding observations in this camera and another camera.
 
@@ -728,34 +728,34 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         other._check_updates()  # Ensure other camera is up to date
 
         points2d_self_norm = undistort_to_norm(
-            xp.asarray(points2d_self),
+            np.asarray(points2d_self),
             self.K,
             self.D,
             distortion_model=self.intrinsics.distortion_model
         )
         points2d_other_norm = undistort_to_norm(
-            xp.asarray(points2d_other),
+            np.asarray(points2d_other),
             other.K,
             other.D,
             distortion_model=other.intrinsics.distortion_model
         )
 
-        points2d_both = xp.stack([points2d_self_norm, points2d_other_norm], axis=0)
-        T_both = xp.stack([self.T, other.T], axis=0)
+        points2d_both = np.stack([points2d_self_norm, points2d_other_norm], axis=0)
+        T_both = np.stack([self.T, other.T], axis=0)
 
         weights_both = None
         if weights_self is not None and weights_other is not None:
-            weights_both = xp.stack([xp.asarray(weights_self), xp.asarray(weights_other)], axis=0)
+            weights_both = np.stack([np.asarray(weights_self), np.asarray(weights_other)], axis=0)
 
-        focal = xp.stack([
-            xp.stack([cam.K[0, 0], cam.K[1, 1]])
+        focal = np.stack([
+            np.stack([cam.K[0, 0], cam.K[1, 1]])
                 for cam in (self, other)
         ])
 
         return triangulate_norm(points2d_both, T_both, weights=weights_both, focal=focal, method=method)
 
     @synchronized
-    def F_with(self, other: 'CameraModel') -> xp.ndarray:
+    def F_with(self, other: 'CameraModel') -> np.ndarray:
         """
         Computes the Fundamental Matrix F relating this camera to another.
         The resulting F satisfies the epipolar constraint: x_other^T @ F @ x_self = 0
@@ -776,11 +776,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
-    def frustum_points(self, depth: Union[float, ArrayLike]) -> xp.ndarray:
+    def frustum_points(self, depth: Union[float, ArrayLike]) -> np.ndarray:
         """
         Returns the 5 frustum points (top-left, top-right, bottom-left, bottom-right, apex) in world coordinates.
         """
-        depth = xp.asarray(depth)
+        depth = np.asarray(depth)
 
         return self.unproject(self.image_corners[:4], depth)
 

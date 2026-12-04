@@ -60,7 +60,6 @@ class ParameterLayout:
         self.dist_names = dist_coeffs_names(distortion_model)
         self.nb_dist = len(self.dist_names)
         self.nb_k = 3 if fix_aspect_ratio else 4
-        self.dist_model_idx = 99 if distortion_model == 'fisheye' else self.nb_dist     # JAX kernel switch
 
         sizes = {}
         if not fix_intrinsics:

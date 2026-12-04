@@ -7,7 +7,7 @@ name = "lucida"
 version = "0.9.9"
 description = "A precision multi-camera calibration and geometry toolkit."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
     { name = "Florent Le Moel", email = "25004801+FlorentLM@users.noreply.github.com" },
@@ -29,13 +29,10 @@ dependencies = [
     "alive-progress",
     "matplotlib",
     "seaborn>=0.13.2",
+    "jax",
 ]
 
 [project.optional-dependencies]
-jax = [
-    "jax",
-    "jaxlib"
-]
 dev = [
     "pytest",
     "black",

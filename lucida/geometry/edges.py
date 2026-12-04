@@ -1,19 +1,13 @@
 from functools import partial
 from typing import Callable
 import numpy as np
-from .backend import ArrayLike, cache_kernels
+from numpy.typing import ArrayLike
+import jax
+import jax.numpy as xp
+from jax import jit, lax
+from .backend import cache_kernels
 
-try:
-    import jax
-    cache_kernels(jax)
-    import jax.numpy as xp
-    from jax import jit, lax
-
-    def set_at(arr, indices, values):
-        return arr.at[indices].set(values)
-
-except ImportError:
-    from .backend import jit, xp, lax, set_at
+cache_kernels(jax)
 
 
 # TODO: integrate this better with the rest of geometry/ module
@@ -160,10 +154,10 @@ def edge_corners(
         good = xp.isfinite(A).all((-1, -2)) & xp.isfinite(g).all(-1)
         step = xp.linalg.solve(xp.where(good[:, None, None], A, eye), xp.where(good[:, None], g, 0.0)[..., None])
         theta = theta - step[..., 0]
-        theta = set_at(theta, (slice(None), 3), xp.clip(theta[:, 3], 0.05, 0.2 * width))
+        theta = theta.at[:, 3].set(xp.clip(theta[:, 3], 0.05, 0.2 * width))
         m0 = xp.clip(theta[:, 6], 0.5 * clear * width, 1.5 * clear * width)
-        return set_at(theta, (slice(None), slice(6, 9)), xp.stack([m0, xp.clip(theta[:, 7], -0.5 * m0, 0.5 * m0),
-                                                                   xp.clip(theta[:, 8], -0.5 * m0, 0.5 * m0)], -1))
+        return theta.at[:, 6:9].set(xp.stack([m0, xp.clip(theta[:, 7], -0.5 * m0, 0.5 * m0),
+                                              xp.clip(theta[:, 8], -0.5 * m0, 0.5 * m0)], -1))
 
     theta = lax.fori_loop(0, iters, gauss_newton, theta)
 
@@ -256,8 +250,11 @@ def refine(
 
         X, ok = edge_corners(image, np.where(sel[:, None], P, np.nan), u, v, su, sv,
                              clear=clear, iters=5 if last else 3, across=across)
-
         ok = np.asarray(ok) & sel
-        points = np.where(ok[:, None], np.asarray(X), np.nan if last else points).astype(np.float32)
+
+        # Second pass loses the corner? keep first pass position
+        points = np.where(ok[:, None], np.asarray(X), np.where(first[:, None], points, np.nan) if last else points)
+        points = points.astype(np.float32)
+        first = ok
 
     return points

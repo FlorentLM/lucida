@@ -3,7 +3,7 @@ from collections import deque
 from typing import Union, Optional
 import cv2
 import numpy as np
-from lucida.geometry.backend import xp
+
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile
@@ -59,7 +59,7 @@ class MonocularCalibrationTool:
         self._initial_intrinsics = self.camera.intrinsics.copy()
 
         # Object points kept here to reproject quickly
-        self._points3d = xp.asarray(self.calibration_board.object_points)
+        self._points3d = np.asarray(self.calibration_board.object_points)
 
         # Current frame state
         self._current_detection: Optional[Detection] = None
@@ -368,7 +368,7 @@ class MonocularCalibrationTool:
         """Resets intrinsics to the initial state."""
         self.camera.intrinsics = self._initial_intrinsics.copy()
 
-    def reproject(self, *args, **kwargs) -> Optional[xp.ndarray]:
+    def reproject(self, *args, **kwargs) -> Optional[np.ndarray]:
         """
         Reprojects the calibration board points onto the current frame.
         """

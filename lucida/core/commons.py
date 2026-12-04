@@ -3,7 +3,7 @@ import math
 from typing import Literal, Dict, Tuple, Union
 import numpy as np
 
-from lucida.geometry.backend import xp, xp_float
+
 
 
 DistortionModel = Literal['none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye']
@@ -211,62 +211,62 @@ class SensorConverter:
 
 
 # Matrices that convert from lucida to CoordinateSystems target
-coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
+coordinate_systems: Dict['CoordinateSystem', np.ndarray] = {
 
     # Group 1: Computer vision standard
     # Target: X-Right, Y-Down, Z-Forward
     **dict.fromkeys(['lucida', 'opencv', 'colmap'],
-                    xp.array([
+                    np.array([
                         [1, 0, 0, 0],   # identity matrix, no change
                         [0, 1, 0, 0],
                         [0, 0, 1, 0],
                         [0, 0, 0, 1]
-                    ], dtype=xp_float)),
+                    ], dtype=np.float64)),
 
     # Group 2: Computer graphics standard
     # Target: X-Right, Y-Up, Z-Back
     # Transformation: Rotate 180 deg around X-axis
     **dict.fromkeys(['opengl', 'blender', 'godot', 'maya', 'mitsuba', 'nerf'],
-                    xp.array([
+                    np.array([
                         [1,  0,  0,  0],
                         [0, -1,  0,  0],
                         [0,  0, -1,  0],
                         [0,  0,  0,  1]
-                    ], dtype=xp_float)),
+                    ], dtype=np.float64)),
 
     # Group 3: PyTorch3D
     # Target: X-Left, Y-Up, Z-Forward
     # Transformation: Rotate 180 deg around Z-axis (relative to OpenGL), 
     # or reflect X and Y relative to Lucida
-    'pytorch3d': xp.array([
+    'pytorch3d': np.array([
         [-1,  0,  0,  0],
         [ 0, -1,  0,  0],
         [ 0,  0,  1,  0],
         [ 0,  0,  0,  1]
-    ], dtype=xp_float),
+    ], dtype=np.float64),
 
     # Group 4: Engineering / CAD / Plotting
     # Target: X-Right, Y-Forward, Z-Up
     # Transformation: Rotate -90 deg around X-axis
     **dict.fromkeys(['3dsmax', 'autocad', 'sketchup', 'cryengine', 'matplotlib'],
-                    xp.array([
+                    np.array([
                         [1,  0,  0,  0],
                         [0,  0,  1,  0],
                         [0, -1,  0,  0],
                         [0,  0,  0,  1]
-                    ], dtype=xp_float)),
+                    ], dtype=np.float64)),
 
     # Group 5: Left-Handed Y-Up
     # Target: X-Right, Y-Up, Z-Forward
     # Transformation: Flip Y-axis
     # Note: Determinant is -1 (Reflection)
     **dict.fromkeys(['unity', 'lightwave', 'cinema4d', 'directx'],
-                    xp.array([
+                    np.array([
                         [1,  0,  0,  0],
                         [0, -1,  0,  0],
                         [0,  0,  1,  0],
                         [0,  0,  0,  1]
-                    ], dtype=xp_float)
+                    ], dtype=np.float64)
                     ),
 
     # Group 6: Left-handed Z-Up
@@ -275,12 +275,12 @@ coordinate_systems: Dict['CoordinateSystem', xp.ndarray] = {
     #   Source X (Right)   -> Target Y (Right)
     #   Source Y (Down)    -> Target -Z (Down)
     #   Source Z (Forward) -> Target X (Forward)
-    'unreal': xp.array([
+    'unreal': np.array([
         [0,  0,  1,  0],
         [1,  0,  0,  0],
         [0, -1,  0,  0],
         [0,  0,  0,  1]
-    ], dtype=xp_float),
+    ], dtype=np.float64),
 }
 
 # Mapping for metadata descriptions

@@ -1,14 +1,14 @@
 from typing import Tuple, Union
+import numpy as np
+from numpy.typing import ArrayLike
 from .rotations import rotation_matrix, matrix_from_axis_angle, flip_rotation_180, rotation_vector
-from .backend import xp, jit, ArrayLike, set_at
 from .ops import homogenize
 
 
-@jit
 def compose_transform_matrix(
-        rvec: xp.ndarray,
-        tvec: xp.ndarray
-) -> xp.ndarray:
+        rvec: np.ndarray,
+        tvec: np.ndarray
+) -> np.ndarray:
     """
     Combines rotation and translation vectors into 4x4 Homogeneous Transform matrices (T).
 
@@ -28,23 +28,18 @@ def compose_transform_matrix(
     """
 
     R = rotation_matrix(rvec)  # (..., 3, 3)
-    t = tvec[..., None]  # (..., 3, 1)
+    tvec = np.asarray(tvec)
 
-    # Concatenate R and t into the extrinsics matrix (..., 3, 4)
-    extmat = xp.concatenate([R, t], axis=-1)
-
-    # Append the homogeneous coordinates row to make it a T mat
-    batch_shape = extmat.shape[:-2]
-    bottom_row = xp.array([0.0, 0.0, 0.0, 1.0], dtype=extmat.dtype)
-    bottom_row = xp.broadcast_to(bottom_row, batch_shape + (1, 4))
-
-    return xp.concatenate([extmat, bottom_row], axis=-2)
+    T = np.zeros(np.broadcast_shapes(R.shape[:-2], tvec.shape[:-1]) + (4, 4), dtype=np.result_type(R, tvec))
+    T[..., :3, :3] = R
+    T[..., :3, 3] = tvec
+    T[..., 3, 3] = 1.0
+    return T
 
 
-@jit
 def decompose_transform_matrix(
-        T: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray]:
+        T: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Decomposes a Transform matrix (T) into rotation and translation vectors.
 
@@ -61,11 +56,10 @@ def decompose_transform_matrix(
     return rvec, tvec
 
 
-@jit
 def transform_points(
-        points3d: xp.ndarray,
-        transform: xp.ndarray
-) -> xp.ndarray:
+        points3d: np.ndarray,
+        transform: np.ndarray
+) -> np.ndarray:
     """
     Applies a 4x4 rigid transform to 3D points.
     Handles the homogeneous coordinate conversion internally.
@@ -84,16 +78,15 @@ def transform_points(
 
     # '...ij,...nj->...ni' expects points to have dimension N (n)
     # With is_1d fix above, points_h is guaranteed to have at least 2 dims here
-    transformed_h = xp.einsum('...ij,...nj->...ni', transform, points_h)
+    transformed_h = np.einsum('...ij,...nj->...ni', transform, points_h)
 
     return transformed_h[..., :3].squeeze(0) if is_1d else transformed_h[..., :3]
 
 
-@jit
 def transform_vectors(
-        vectors: xp.ndarray,
-        transform: xp.ndarray
-) -> xp.ndarray:
+        vectors: np.ndarray,
+        transform: np.ndarray
+) -> np.ndarray:
     """
     Applies a 4x4 Homogeneous Transform to 3D vectors.
     This ignores the translation component of the transform because, well, vectors.
@@ -113,15 +106,14 @@ def transform_vectors(
     R = transform[..., :3, :3]
 
     # We do *not* add the translation vector
-    rotated = xp.einsum('...ij,...nj->...ni', R, vectors)
+    rotated = np.einsum('...ij,...nj->...ni', R, vectors)
     return rotated.squeeze(0) if is_1d else rotated
 
 
-@jit
 def projection_matrix(
-        K: xp.ndarray,
-        T: xp.ndarray
-) -> xp.ndarray:
+        K: np.ndarray,
+        T: np.ndarray
+) -> np.ndarray:
     """
     Computes projection matrices P = K @ [R|t].
     The projection matrix maps 3D points in homogeneous world coordinates (X, Y, Z, 1)
@@ -143,13 +135,12 @@ def projection_matrix(
     """
 
     extmat = T[..., :3, :]
-    return xp.einsum('...ij,...jk->...ik', K, extmat)
+    return np.einsum('...ij,...jk->...ik', K, extmat)
 
 
-@jit
 def invert_intrinsics(
-        K: xp.ndarray
-) -> xp.ndarray:
+        K: np.ndarray
+) -> np.ndarray:
     """
     Computes the analytical inverse of camera matrix K.
 
@@ -168,21 +159,20 @@ def invert_intrinsics(
     cx = K[..., 0, 2]
     cy = K[..., 1, 2]
 
-    zeros = xp.zeros_like(fx)
-    ones = xp.ones_like(fx)
+    zeros = np.zeros_like(fx)
+    ones = np.ones_like(fx)
 
-    invK = xp.stack([
-        xp.stack([ones / fx, zeros, -cx / fx], axis=-1),
-        xp.stack([zeros, ones / fy, -cy / fy], axis=-1),
-        xp.stack([zeros, zeros, ones], axis=-1)
+    invK = np.stack([
+        np.stack([ones / fx, zeros, -cx / fx], axis=-1),
+        np.stack([zeros, ones / fy, -cy / fy], axis=-1),
+        np.stack([zeros, zeros, ones], axis=-1)
     ], axis=-2)
     return invK
 
 
-@jit
 def invert_transform(
-        T: xp.ndarray
-) -> xp.ndarray:
+        T: np.ndarray
+) -> np.ndarray:
     """
     Inverts a 4x4 Homogeneous Transform Matrix (T).
     Exploits the structure of [R|t] to invert efficiently without general matrix inversion.
@@ -196,24 +186,23 @@ def invert_transform(
     R = T[..., :3, :3]
     t = T[..., :3, 3]
 
-    R_inv = xp.swapaxes(R, -1, -2)
-    t_inv = -xp.einsum('...ij,...j->...i', R_inv, t)
+    R_inv = np.swapaxes(R, -1, -2)
+    t_inv = -np.einsum('...ij,...j->...i', R_inv, t)
 
-    extmat = xp.concatenate([R_inv, t_inv[..., None]], axis=-1)
+    extmat = np.concatenate([R_inv, t_inv[..., None]], axis=-1)
 
     batch_shape = T.shape[:-2]
-    bottom_row = xp.broadcast_to(
-        xp.array([0., 0., 0., 1.], dtype=T.dtype),
+    bottom_row = np.broadcast_to(
+        np.array([0., 0., 0., 1.], dtype=T.dtype),
         batch_shape + (1, 4)
     )
-    return xp.concatenate([extmat, bottom_row], axis=-2)
+    return np.concatenate([extmat, bottom_row], axis=-2)
 
 
-@jit
 def invert_vectors(
-        rvec: xp.ndarray,
-        tvec: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray]:
+        rvec: np.ndarray,
+        tvec: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Inverts a pose defined by a rotation vector and translation vector.
     Computes (R^T, -R^T @ t).
@@ -231,12 +220,11 @@ def invert_vectors(
     return decompose_transform_matrix(T_inv)
 
 
-@jit
 def rotate_points(
-        points3d: xp.ndarray,
-        angle_degrees: Union[float, xp.ndarray],
+        points3d: np.ndarray,
+        angle_degrees: Union[float, np.ndarray],
         axis: ArrayLike,
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Rotates 3D points around a specific axis.
 
@@ -250,15 +238,14 @@ def rotate_points(
     """
 
     R = matrix_from_axis_angle(angle_degrees, axis)
-    return xp.einsum('...ij,...j->...i', R, points3d)
+    return np.einsum('...ij,...j->...i', R, points3d)
 
 
-@jit
 def rotate_pose(
-        T: xp.ndarray,
-        angle_degrees: Union[float, xp.ndarray],
+        T: np.ndarray,
+        angle_degrees: Union[float, np.ndarray],
         axis: ArrayLike,
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Rotates a pose matrix T by a global rotation defined by an axis and angle.
 
@@ -276,23 +263,22 @@ def rotate_pose(
     t = T[..., :3, 3]
 
     R_new = Rg @ R
-    t_new = xp.einsum('...ij,...j->...i', Rg, t)
+    t_new = np.einsum('...ij,...j->...i', Rg, t)
 
-    extmat_new = xp.concatenate([R_new, t_new[..., None]], axis=-1)
+    extmat_new = np.concatenate([R_new, t_new[..., None]], axis=-1)
 
     batch_shape = T.shape[:-2]
-    bottom_row = xp.broadcast_to(
-        xp.array([0., 0., 0., 1.], dtype=T.dtype),
+    bottom_row = np.broadcast_to(
+        np.array([0., 0., 0., 1.], dtype=T.dtype),
         batch_shape + (1, 4)
     )
-    return xp.concatenate([extmat_new, bottom_row], axis=-2)
+    return np.concatenate([extmat_new, bottom_row], axis=-2)
 
 
-@jit
 def translate_pose(
-        T: xp.ndarray,
-        translation: xp.ndarray
-) -> xp.ndarray:
+        T: np.ndarray,
+        translation: np.ndarray
+) -> np.ndarray:
     """
     Applies a translation to an existing pose matrix T in its local frame.
     Equivalent to T_new = T + translation (applied to position column).
@@ -310,21 +296,20 @@ def translate_pose(
 
     t_new = t + translation
 
-    extmat_new = xp.concatenate([R, t_new[..., None]], axis=-1)
+    extmat_new = np.concatenate([R, t_new[..., None]], axis=-1)
 
     batch_shape = T.shape[:-2]
-    bottom_row = xp.broadcast_to(
-        xp.array([0., 0., 0., 1.], dtype=T.dtype),
+    bottom_row = np.broadcast_to(
+        np.array([0., 0., 0., 1.], dtype=T.dtype),
         batch_shape + (1, 4)
     )
-    return xp.concatenate([extmat_new, bottom_row], axis=-2)
+    return np.concatenate([extmat_new, bottom_row], axis=-2)
 
 
-@jit
 def compose_transforms(
-        pose: xp.ndarray,
-        modifier: xp.ndarray
-) -> xp.ndarray:
+        pose: np.ndarray,
+        modifier: np.ndarray
+) -> np.ndarray:
     """
     Just a mini wrapper for clarity.
     Applies a rigid transformation (modifier) to an existing pose.
@@ -339,10 +324,9 @@ def compose_transforms(
     return modifier @ pose
 
 
-@jit
 def flip_transform_180(
-        T_o2c: xp.ndarray
-) -> xp.ndarray:
+        T_o2c: np.ndarray
+) -> np.ndarray:
     """
     Generates the ambiguous "flipped" transform solution often found in planar PnP problems.
     This corresponds to a 180-degree rotation of the object around its own X-axis.
@@ -360,20 +344,19 @@ def flip_transform_180(
 
     # Build output matrix
     batch_shape = T_o2c.shape[:-2]
-    extmat = xp.concatenate([R_alt, t[..., None]], axis=-1)
-    bottom_row = xp.broadcast_to(
-        xp.array([0., 0., 0., 1.], dtype=T_o2c.dtype),
+    extmat = np.concatenate([R_alt, t[..., None]], axis=-1)
+    bottom_row = np.broadcast_to(
+        np.array([0., 0., 0., 1.], dtype=T_o2c.dtype),
         batch_shape + (1, 4)
     )
-    return xp.concatenate([extmat, bottom_row], axis=-2)
+    return np.concatenate([extmat, bottom_row], axis=-2)
 
 
-@jit
 def lookat_matrix(
-        eye: xp.ndarray,
-        target: xp.ndarray,
-        up: ArrayLike = xp.array([0.0, -1.0, 0.0])
-) -> xp.ndarray:
+        eye: np.ndarray,
+        target: np.ndarray,
+        up: ArrayLike = np.array([0.0, -1.0, 0.0])
+) -> np.ndarray:
     """
     Computes world-to-camera (w2c) matrices that orient a camera to face a target.
 
@@ -391,26 +374,23 @@ def lookat_matrix(
         T_w2c: 4x4 Homogeneous world-to-camera transformation matrix (or N x 4 x 4)
     """
 
-    up, eye, target = xp.asarray(up), xp.asarray(eye), xp.asarray(target)
+    up, eye, target = np.asarray(up), np.asarray(eye), np.asarray(target)
 
     # Forward vector (Z-axis)
     z_axis = target - eye
-    z_axis /= (xp.linalg.norm(z_axis, axis=-1, keepdims=True) + 1e-9)
+    z_axis /= (np.linalg.norm(z_axis, axis=-1, keepdims=True) + 1e-9)
 
     # Right vector (X-axis)
-    x_axis = xp.cross(z_axis, up, axis=-1)
-    x_axis /= (xp.linalg.norm(x_axis, axis=-1, keepdims=True) + 1e-9)
+    x_axis = np.cross(z_axis, up, axis=-1)
+    x_axis /= (np.linalg.norm(x_axis, axis=-1, keepdims=True) + 1e-9)
 
     # Down vector (Y-axis)
-    y_axis = xp.cross(z_axis, x_axis, axis=-1)
+    y_axis = np.cross(z_axis, x_axis, axis=-1)
 
-    R_c2w = xp.stack([x_axis, y_axis, z_axis], axis=-1)
-    batch_dims = eye.shape[:-1]
-    T_c2w = xp.eye(4)
-    if batch_dims:
-        T_c2w = xp.broadcast_to(T_c2w, batch_dims + (4, 4))
-
-    T_c2w = set_at(T_c2w, (..., slice(3), slice(3)), R_c2w)
-    T_c2w = set_at(T_c2w, (..., slice(3), 3), eye)
+    R_c2w = np.stack([x_axis, y_axis, z_axis], axis=-1)
+    T_c2w = np.zeros(R_c2w.shape[:-2] + (4, 4), dtype=R_c2w.dtype)
+    T_c2w[..., :3, :3] = R_c2w
+    T_c2w[..., :3, 3] = eye
+    T_c2w[..., 3, 3] = 1.0
 
     return invert_transform(T_c2w)

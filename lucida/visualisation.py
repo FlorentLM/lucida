@@ -14,7 +14,7 @@ from scipy.sparse import coo_matrix
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
 from lucida.core.commons import coordinate_systems, dist_coeffs_names, EXTRINSICS_NAMES
-from lucida.geometry.backend import xp, ArrayLike, xp_float
+from numpy.typing import ArrayLike
 from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax, lookat_matrix
 
 if TYPE_CHECKING:
@@ -81,7 +81,7 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     return ax
 
 
-def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> xp.ndarray:
+def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> np.ndarray:
     """
     Computes a 4x4 rotation matrix to align the rig's primary axis with a specific plot orientation.
     """
@@ -89,7 +89,7 @@ def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> xp.ndarray:
     anchor = rig.anchor_camera
     rig_dir = anchor.T[2, :3] if anchor else rig.directionality[0]
 
-    T_align_z = lookat_matrix(eye=xp.zeros(3), target=rig_dir, up=xp.array([0., -1., 0.]))
+    T_align_z = lookat_matrix(eye=np.zeros(3), target=rig_dir, up=np.array([0., -1., 0.]))
 
     if mode == 'forward':
         # Align rig direction with plot forward (inside the screen)
@@ -97,45 +97,45 @@ def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> xp.ndarray:
 
     elif mode == 'down':
         # Align rig direction with downwards (facing the floor)
-        R_z_to_y = xp.array([
+        R_z_to_y = np.array([
             [1, 0, 0, 0],
             [0, 0, 1, 0],
             [0, -1, 0, 0],
             [0, 0, 0, 1]
-        ], dtype=xp_float)
+        ], dtype=np.float64)
         return R_z_to_y @ T_align_z
 
     elif mode == 'left':
         # Align rig direction with plot left
-        R_z_to_x = xp.array([
+        R_z_to_x = np.array([
             [0, 0, -1, 0],
             [0, 1, 0, 0],
             [1, 0, 0, 0],
             [0, 0, 0, 1]
-        ], dtype=xp_float)
+        ], dtype=np.float64)
         return R_z_to_x @ T_align_z
 
     elif mode == 'right':
         # Align rig direction with plot right
-        R_z_to_pos_x = xp.array([
+        R_z_to_pos_x = np.array([
             [0, 0, 1, 0],
             [0, 1, 0, 0],
             [-1, 0, 0, 0],
             [0, 0, 0, 1]
-        ], dtype=xp_float)
+        ], dtype=np.float64)
         return R_z_to_pos_x @ T_align_z
 
     elif mode == 'up':
         # Align rig direction with up (facing ceiling)
-        R_z_to_neg_y = xp.array([
+        R_z_to_neg_y = np.array([
             [-1, 0, 0, 0],
             [0, 0, -1, 0],
             [0, -1, 0, 0],
             [0, 0, 0, 1]
-        ], dtype=xp_float)
+        ], dtype=np.float64)
         return R_z_to_neg_y @ T_align_z
 
-    return xp.eye(4, dtype=xp_float)
+    return np.eye(4, dtype=np.float64)
 
 
 def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float = 1.0):
@@ -192,7 +192,7 @@ def draw_covariance(
 
     ax = _init_plot(ax)
 
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
     total_scale = sigma * scale
 
     for cam in rig:
@@ -246,7 +246,7 @@ def draw_convex_hull(
     if len(verts_world) < 4:
         return ax
 
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     # Transform vertices to visualisation frame
     verts_viz = np.asarray(transform_points(verts_world, view_transform))
@@ -288,11 +288,11 @@ def draw_aabb(
     if not aabb:
         return ax
 
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     if np.isscalar(list(aabb.values())[0]):
         # Relative extents: Center around the focal point
-        cx, cy, cz = xp.asarray(center_point) if center_point is not None else xp.array([0, 0, 0])
+        cx, cy, cz = np.asarray(center_point) if center_point is not None else np.array([0, 0, 0])
         sx, sy, sz = aabb['x'], aabb['y'], aabb['z']
         min_x, max_x = cx - sx / 2, cx + sx / 2
         min_y, max_y = cy - sy / 2, cy + sy / 2
@@ -337,7 +337,7 @@ def draw_cameras(
     """Draws cameras in 3D."""
 
     ax = _init_plot(ax)
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     if depth is None:
         depth = rig.depths * frustum_scale
@@ -404,8 +404,8 @@ def draw_observations(
 
     ax = _init_plot(ax)
 
-    points2d = xp.asarray(points2d)
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    points2d = np.asarray(points2d)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     if depth is None:
         depth = rig.depths
@@ -421,11 +421,11 @@ def draw_observations(
         col = colors[c % len(colors)]
 
         # Filter valid points
-        mask = xp.isfinite(points2d[c, :, 0])
+        mask = np.isfinite(points2d[c, :, 0])
         if visibility_mask is not None:
             mask = mask & visibility_mask.astype(bool)[c]
 
-        if not xp.any(mask):
+        if not np.any(mask):
             continue
 
         valid_2d = points2d[c][mask]
@@ -458,8 +458,8 @@ def draw_points(
 
     ax = _init_plot(ax)
 
-    points3d = xp.asarray(points3d)
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    points3d = np.asarray(points3d)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     # Transform world -> mpl viz
     pts_viz = transform_points(points3d, view_transform)
@@ -504,9 +504,9 @@ def draw_rays(
 
     ax = _init_plot(ax)
 
-    points2d = xp.asarray(points2d)
-    points3d = xp.asarray(points3d)
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    points2d = np.asarray(points2d)
+    points3d = np.asarray(points3d)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     C, N = points2d.shape[:2]
 
@@ -593,9 +593,9 @@ def draw_object(
 
     ax = _init_plot(ax)
 
-    pts_local = xp.asarray(object_points)
-    T_o2w = xp.asarray(object_pose)
-    view_transform = xp.asarray(view_transform) if view_transform is not None else xp.eye(4)
+    pts_local = np.asarray(object_points)
+    T_o2w = np.asarray(object_pose)
+    view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
 
     # Transform points: object local -> world
     pts_local_h = homogenize(pts_local)
@@ -608,12 +608,12 @@ def draw_object(
                c=color, s=20, marker='+', label=label, alpha=0.8)
 
     # Draw object gizmo (RGB)
-    axis_len = xp.max(xp.ptp(pts_local, axis=0)) * 0.2  # 20% of object size
+    axis_len = np.max(np.ptp(pts_local, axis=0)) * 0.2  # 20% of object size
     if axis_len < 1e-3:
         axis_len = 0.1
 
     # Origin X, Y, Z in *object local* frame
-    axes_local = xp.array([
+    axes_local = np.array([
         [0, 0, 0],
         [axis_len, 0, 0],
         [0, axis_len, 0],
@@ -672,13 +672,13 @@ def draw_calibration_scene(
 
     ax = _init_plot(ax)
 
-    T_mpl = coordinate_systems.get('matplotlib', xp.eye(4))
+    T_mpl = coordinate_systems.get('matplotlib', np.eye(4))
 
     if rig_orientation is not None:
         leveling = _rig_alignment_matrix(rig, mode=rig_orientation)
         T_view = T_mpl @ leveling
     elif view_transform is not None:
-        T_view = xp.asarray(view_transform)
+        T_view = np.asarray(view_transform)
     else:
         T_view = T_mpl
 
@@ -998,7 +998,7 @@ def plot_metric_correlations(metrics_dict: Dict[str, Any]):
         'Parallax score': 'parallax_score',
         'Observations': 'observation_count'
     }
-    data = {name: np.asarray(xp.asarray(metrics_dict[key]), dtype=np.float64).ravel()
+    data = {name: np.asarray(np.asarray(metrics_dict[key]), dtype=np.float64).ravel()
             for name, key in columns.items() if metrics_dict.get(key) is not None}
 
     if 'MRE (px)' not in data:

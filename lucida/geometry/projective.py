@@ -7,18 +7,16 @@ Coordinate spaces:
     - World 3D (world): 3D points in world frame
 """
 
-from functools import partial
 from typing import Tuple, Union, Optional
-from .backend import xp, jit, lax, _tiny, align_batch_dims
-from .ops import homogenize, dehomogenize, skew_symmetric, safe_det
+import numpy as np
+from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, _tiny
 from .transforms import invert_intrinsics
 
 
-@jit
 def px_to_norm(
-        points_px: xp.ndarray,
-        K: xp.ndarray
-) -> xp.ndarray:
+        points_px: np.ndarray,
+        K: np.ndarray
+) -> np.ndarray:
     """
     Convert undistorted pixel coordinates to normalised camera coordinates.
     Normalised coordinates lie on the z=1 plane: (x_norm, y_norm) = ((u - cx)/fx, (v - cy)/fy)
@@ -33,17 +31,16 @@ def px_to_norm(
     target_ndim = points_px.ndim - 1
     K = align_batch_dims(target_ndim, K, data_dims=2)
 
-    f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
+    f = np.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
     c = K[..., :2, 2]
 
     return (points_px - c) / (f + _tiny)
 
 
-@jit
 def norm_to_px(
-        points_norm: xp.ndarray,
-        K: xp.ndarray
-) -> xp.ndarray:
+        points_norm: np.ndarray,
+        K: np.ndarray
+) -> np.ndarray:
     """
     Convert normalised camera coordinates to undistorted pixel coordinates.
 
@@ -57,16 +54,15 @@ def norm_to_px(
     target_ndim = points_norm.ndim - 1
     K = align_batch_dims(target_ndim, K, data_dims=2)
 
-    f = xp.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
+    f = np.stack([K[..., 0, 0], K[..., 1, 1]], axis=-1)
     c = K[..., :2, 2]
 
     return points_norm * f + c
 
 
-@jit
 def cam_to_norm(
-        points_cam: xp.ndarray
-) -> xp.ndarray:
+        points_cam: np.ndarray
+) -> np.ndarray:
     """
     Project 3D camera-frame points to normalised 2D coordinates via perspective division.
     Points behind the camera (z <= 0) are set to NaN.
@@ -80,17 +76,16 @@ def cam_to_norm(
     z = points_cam[..., 2]
     is_valid = z > 1e-4
 
-    z_safe = xp.where(is_valid, z, 1.0)
+    z_safe = np.where(is_valid, z, 1.0)
     xy_norm = points_cam[..., :2] / z_safe[..., None]
 
-    return xp.where(is_valid[..., None], xy_norm, xp.nan)
+    return np.where(is_valid[..., None], xy_norm, np.nan)
 
 
-@jit
 def world_to_cam(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray
-) -> xp.ndarray:
+        points_world: np.ndarray,
+        T_w2c: np.ndarray
+) -> np.ndarray:
     """
     Transform 3D points from world frame to camera frame.
 
@@ -107,14 +102,13 @@ def world_to_cam(
     R = T_w2c[..., :3, :3]
     t = T_w2c[..., :3, 3]
 
-    return xp.einsum('...ij,...j->...i', R, points_world) + t
+    return np.einsum('...ij,...j->...i', R, points_world) + t
 
 
-@jit
 def world_to_norm(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray
-) -> xp.ndarray:
+        points_world: np.ndarray,
+        T_w2c: np.ndarray
+) -> np.ndarray:
     """
     Transform and project world points to normalised 2D coordinates.
     Points behind the camera are NaN.
@@ -130,11 +124,10 @@ def world_to_norm(
     return cam_to_norm(points_cam)
 
 
-@jit
 def px_to_ray(
-        points_px: xp.ndarray,
-        K: xp.ndarray
-) -> xp.ndarray:
+        points_px: np.ndarray,
+        K: np.ndarray
+) -> np.ndarray:
     """
     Convert undistorted pixel coordinates to unit ray directions in camera frame.
 
@@ -147,14 +140,13 @@ def px_to_ray(
     """
     xy_norm = px_to_norm(points_px, K)
     dirs_unscaled = homogenize(xy_norm)  # (x, y, 1)
-    norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
+    norm = np.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
     return dirs_unscaled / (norm + _tiny)
 
 
-@jit
 def norm_to_ray(
-        points_norm: xp.ndarray
-) -> xp.ndarray:
+        points_norm: np.ndarray
+) -> np.ndarray:
     """
     Convert normalised coordinates to unit ray directions in camera frame.
 
@@ -165,16 +157,16 @@ def norm_to_ray(
         Unit direction vectors in camera frame (..., 3)
     """
     dirs_unscaled = homogenize(points_norm)  # (x, y, 1)
-    norm = xp.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
+    norm = np.linalg.norm(dirs_unscaled, axis=-1, keepdims=True)
     return dirs_unscaled / (norm + _tiny)
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def apply_distortion(
-        points_norm: xp.ndarray,
-        D: xp.ndarray,
-        distortion_model: str = 'standard'
-) -> xp.ndarray:
+        points_norm: np.ndarray,
+        D: np.ndarray,
+        distortion_model: str = 'standard',
+        xp=np
+) -> np.ndarray:
     """
     Apply lens distortion to normalised coordinates.
 
@@ -184,6 +176,7 @@ def apply_distortion(
         points_norm: Undistorted normalised coordinates (..., 2)
         D: Distortion coefficients (..., N)
         distortion_model: 'none', 'simple', 'standard', 'rational', 'thinprism', 'tilted', 'fisheye'
+        xp: Array module (NumPy, or jax.numpy in the bundle adjustment's kernel)
 
     Returns:
         Distorted normalised coordinates (..., 2)
@@ -203,7 +196,7 @@ def apply_distortion(
     if D.shape[-1] < req_len:
         D = xp.pad(D, [(0, 0)] * (D.ndim - 1) + [(0, req_len - D.shape[-1])])
 
-    D = align_batch_dims(points_norm.ndim - 1, D, data_dims=1)
+    D = align_batch_dims(points_norm.ndim - 1, D, data_dims=1, xp=xp)
 
     # Fisheye (Kannala-Brandt) uses theta-based model
     if distortion_model == 'fisheye':
@@ -271,12 +264,12 @@ def apply_distortion(
 
     # Tilted sensor (Scheimpflug): project the distorted point through the tilt (same as OpenCV)
     if distortion_model == 'tilted':
-        distorted = _tilt(distorted, D[..., 12:13], D[..., 13:14])
+        distorted = _tilt(distorted, D[..., 12:13], D[..., 13:14], xp=xp)
 
     return distorted
 
 
-def _tilt(points, tau_x, tau_y, xp=xp):
+def _tilt(points, tau_x, tau_y, xp=np):
     """
     Equivalent to OpenCV's tilt projection (computeTiltProjectionMatrix):
         R = Ry(tau_y) @ Rx(tau_x)
@@ -299,11 +292,11 @@ def _tilt(points, tau_x, tau_y, xp=xp):
 
 
 def _distortion_jacobian(
-        points_norm: xp.ndarray,
-        D: xp.ndarray,
+        points_norm: np.ndarray,
+        D: np.ndarray,
         distortion_model: str,
-        distorted: Optional[xp.ndarray] = None
-) -> xp.ndarray:
+        distorted: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     Jacobian of apply_distortion at points_norm (forward differences, for every model).
 
@@ -313,23 +306,22 @@ def _distortion_jacobian(
     if distorted is None:
         distorted = apply_distortion(points_norm, D, distortion_model)
 
-    h = float(xp.finfo(points_norm.dtype).eps) ** 0.5 * xp.maximum(1.0, xp.linalg.norm(points_norm, axis=-1, keepdims=True))
+    h = float(np.finfo(points_norm.dtype).eps) ** 0.5 * np.maximum(1.0, np.linalg.norm(points_norm, axis=-1, keepdims=True))
     columns = [
         (apply_distortion(points_norm + h * e, D, distortion_model) - distorted) / h
-            for e in xp.eye(2, dtype=points_norm.dtype)
+            for e in np.eye(2, dtype=points_norm.dtype)
     ]
 
-    return xp.stack(columns, axis=-1)
+    return np.stack(columns, axis=-1)
 
 
-@partial(jit, static_argnames=['distortion_model', 'max_iters', 'tol'])
 def remove_distortion(
-        points_norm_dist: xp.ndarray,
-        D: xp.ndarray,
+        points_norm_dist: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard',
         max_iters: int = 20,
         tol: float = 1e-6
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Remove lens distortion from normalised coordinates (damped Newton iteration, per point).
     This operates in normalised space.
@@ -357,53 +349,52 @@ def remove_distortion(
 
     dtype = points_norm_dist.dtype
 
-    eps = float(xp.finfo(dtype).eps)
+    eps = float(np.finfo(dtype).eps)
     tol = max(float(tol), 50.0 * eps)
 
     # Iterate further than tol: model is flat near the fold
     # (so a residual of tol can still mean a much larger error on the undistorted point)
     target = max(1e-3 * tol, 50.0 * eps)
 
-    identity = xp.eye(2, dtype=dtype)
+    identity = np.eye(2, dtype=dtype)
 
     # First guess: radial part of the model, inverted in 1D by tables (per lens)
     radial = D
     if distortion_model != 'fisheye':
-        radial = D * xp.asarray([i not in (2, 3, 8, 9, 10, 11, 12, 13) for i in range(D.shape[-1])], dtype=D.dtype)
+        radial = D * np.asarray([i not in (2, 3, 8, 9, 10, 11, 12, 13) for i in range(D.shape[-1])], dtype=D.dtype)
     radial = align_batch_dims(points_norm_dist.ndim - 1, radial, data_dims=1)[..., None, :]     # (..., 1, N)
 
     S, M = 2048, 512
-    r = xp.tan(xp.linspace(0.0, 0.499 * xp.pi, S, dtype=dtype))
-    rho_s = apply_distortion(xp.stack([r, xp.zeros_like(r)], axis=-1), radial, distortion_model)[..., 0]  # (..., S)
+    r = np.tan(np.linspace(0.0, 0.499 * np.pi, S, dtype=dtype))
+    rho_s = apply_distortion(np.stack([r, np.zeros_like(r)], axis=-1), radial, distortion_model)[..., 0]  # (..., S)
 
     # Main branch: up to first sample where the (distorted) radius stops growing
-    rising = xp.diff(rho_s, axis=-1) > 0
-    last = xp.where(xp.all(rising, axis=-1), S - 1, xp.argmin(rising, axis=-1))[..., None]
-    rho_max = xp.take_along_axis(rho_s, last, axis=-1)                                   # (..., 1)
-    rho_s = xp.where(xp.arange(S) <= last, rho_s, rho_max)
+    rising = np.diff(rho_s, axis=-1) > 0
+    last = np.where(np.all(rising, axis=-1), S - 1, np.argmin(rising, axis=-1))[..., None]
+    rho_max = np.take_along_axis(rho_s, last, axis=-1)                                   # (..., 1)
+    rho_s = np.where(np.arange(S) <= last, rho_s, rho_max)
 
     # Inverse over the radii the points need
-    rho = xp.linalg.norm(points_norm_dist, axis=-1, keepdims=True)
-    top = xp.minimum(rho_max, xp.nanmax(rho))
-    rho_j = top * xp.linspace(0.0, 1.0, M, dtype=dtype)                                  # (..., M)
+    rho = np.linalg.norm(points_norm_dist, axis=-1, keepdims=True)
+    top = np.minimum(rho_max, np.nanmax(rho))
+    rho_j = top * np.linspace(0.0, 1.0, M, dtype=dtype)                                  # (..., M)
 
-    k = xp.clip(xp.sum(rho_s[..., None, :] < rho_j[..., :, None], axis=-1), 1, S - 1)
-    lo, hi = xp.take_along_axis(rho_s, k - 1, axis=-1), xp.take_along_axis(rho_s, k, axis=-1)
-    r_j = r[k - 1] + (rho_j - lo) / xp.maximum(hi - lo, _tiny) * (r[k] - r[k - 1])
+    k = np.clip(np.sum(rho_s[..., None, :] < rho_j[..., :, None], axis=-1), 1, S - 1)
+    lo, hi = np.take_along_axis(rho_s, k - 1, axis=-1), np.take_along_axis(rho_s, k, axis=-1)
+    r_j = r[k - 1] + (rho_j - lo) / np.maximum(hi - lo, _tiny) * (r[k] - r[k - 1])
 
-    u = rho / xp.maximum(top, _tiny) * (M - 1)
-    j = xp.clip(xp.floor(xp.nan_to_num(u)), 0, M - 2).astype(xp.int32)
-    table = xp.broadcast_to(r_j, xp.broadcast_shapes(u.shape[:-1], r_j.shape[:-1]) + (M,))
-    r0, r1 = xp.take_along_axis(table, j, axis=-1), xp.take_along_axis(table, j + 1, axis=-1)
-    r_start = xp.where(rho > rho_max, r[xp.maximum(last - 1, 0)], r0 + (u - j) * (r1 - r0))
-    ratio = xp.where(rho > _tiny, r_start / xp.maximum(rho, _tiny), 1.0)
+    u = rho / np.maximum(top, _tiny) * (M - 1)
+    j = np.clip(np.floor(np.nan_to_num(u)), 0, M - 2).astype(np.int32)
+    table = np.broadcast_to(r_j, np.broadcast_shapes(u.shape[:-1], r_j.shape[:-1]) + (M,))
+    r0, r1 = np.take_along_axis(table, j, axis=-1), np.take_along_axis(table, j + 1, axis=-1)
+    r_start = np.where(rho > rho_max, r[np.maximum(last - 1, 0)], r0 + (u - j) * (r1 - r0))
+    ratio = np.where(rho > _tiny, r_start / np.maximum(rho, _tiny), 1.0)
 
-    def cond_fun(state):
-        i, _, max_err = state
-        return (i < max_iters) & (max_err > target)
-
-    def body_fun(state):
-        i, guess, _ = state
+    # Damped Newton until worst residual (before the step) is within target
+    guess, max_err = points_norm_dist * ratio, np.inf
+    for _ in range(max_iters):
+        if not max_err > target:
+            break
         distorted = apply_distortion(guess, D, distortion_model)
         error = distorted - points_norm_dist
         J = _distortion_jacobian(guess, D, distortion_model, distorted)
@@ -412,36 +403,34 @@ def remove_distortion(
         # so solve against identity instead
         d = safe_det(J)
         folded = ~(d > _tiny)[..., None, None]
-        step = xp.linalg.solve(xp.where(folded, identity, J), error[..., None])[..., 0]
+        step = np.linalg.solve(np.where(folded, identity, J), error[..., None])[..., 0]
 
         # Damping: a step is at most a fraction of current radius (+ a floor near the centre)
-        max_len = 0.5 * xp.linalg.norm(guess, axis=-1, keepdims=True) + 0.05
-        step = step * xp.minimum(1.0, max_len / xp.maximum(xp.linalg.norm(step, axis=-1, keepdims=True), _tiny))
+        max_len = 0.5 * np.linalg.norm(guess, axis=-1, keepdims=True) + 0.05
+        step = step * np.minimum(1.0, max_len / np.maximum(np.linalg.norm(step, axis=-1, keepdims=True), _tiny))
 
-        max_err = xp.max(xp.where(xp.isfinite(error), xp.abs(error), 0.0))
+        max_err = np.max(np.where(np.isfinite(error), np.abs(error), 0.0))
 
         # Started on main branch but clearly past the fold: point has left main branch
-        return i + 1, xp.where((d < 0.0)[..., None], xp.nan, guess - step), max_err
-
-    _, result, _ = lax.while_loop(cond_fun, body_fun, (0, points_norm_dist * ratio, xp.array(1e9, dtype=dtype)))
+        guess = np.where((d < 0.0)[..., None], np.nan, guess - step)
+    result = guess
 
     # Keep converged and invertible only
     distorted = apply_distortion(result, D, distortion_model)
-    converged = xp.linalg.norm(distorted - points_norm_dist, axis=-1) <= tol
+    converged = np.linalg.norm(distorted - points_norm_dist, axis=-1) <= tol
     unfolded = safe_det(_distortion_jacobian(result, D, distortion_model, distorted)) > 0.0
-    valid = converged & unfolded & xp.all(xp.isfinite(result), axis=-1)
+    valid = converged & unfolded & np.all(np.isfinite(result), axis=-1)
 
-    return xp.where(valid[..., None], result, xp.nan)
+    return np.where(valid[..., None], result, np.nan)
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def undistort_points(
-        points_dist: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        points_dist: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard',
-        K_new: Optional[xp.ndarray] = None
-) -> xp.ndarray:
+        K_new: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     Convert distorted pixel coordinates to undistorted pixel coordinates.
 
@@ -466,13 +455,12 @@ def undistort_points(
     return norm_to_px(norm_undist, K_out)
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def undistort_to_norm(
-        points_dist: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        points_dist: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Convert distorted pixel coordinates to undistorted normalised coordinates.
 
@@ -490,12 +478,12 @@ def undistort_to_norm(
 
 
 def uninvertible_image_fraction(
-        K: xp.ndarray,
-        D: xp.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         image_size_wh,
         distortion_model: str = 'standard',
         samples_per_side: int = 32
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Fraction of the image border that can't be undistorted: non-zero
     when the distortion model folds over inside the image.
@@ -513,31 +501,30 @@ def uninvertible_image_fraction(
         Fraction in [0, 1], () or (C,)
     """
 
-    K = xp.asarray(K)
+    K = np.asarray(K)
     single = K.ndim == 2
-    K = xp.atleast_3d(K) if not single else K[None]
-    D = xp.asarray(D).reshape(K.shape[0], -1)
-    sizes = xp.broadcast_to(xp.asarray(image_size_wh, dtype=K.dtype).reshape(-1, 2), (K.shape[0], 2))
+    K = np.atleast_3d(K) if not single else K[None]
+    D = np.asarray(D).reshape(K.shape[0], -1)
+    sizes = np.broadcast_to(np.asarray(image_size_wh, dtype=K.dtype).reshape(-1, 2), (K.shape[0], 2))
 
-    t = xp.linspace(0.0, 1.0, samples_per_side)
-    unit = xp.concatenate([xp.stack([t, xp.zeros_like(t)], -1), xp.stack([t, xp.ones_like(t)], -1),
-                           xp.stack([xp.zeros_like(t), t], -1), xp.stack([xp.ones_like(t), t], -1)])   # (4S, 2)
+    t = np.linspace(0.0, 1.0, samples_per_side)
+    unit = np.concatenate([np.stack([t, np.zeros_like(t)], -1), np.stack([t, np.ones_like(t)], -1),
+                           np.stack([np.zeros_like(t), t], -1), np.stack([np.ones_like(t), t], -1)])   # (4S, 2)
     pixels = unit[None] * (sizes[:, None, :] - 1.0)                                                       # (C, 4S, 2)
 
     norm = undistort_to_norm(pixels, K[:, None], D[:, None], distortion_model)
-    frac = xp.mean(xp.any(~xp.isfinite(norm), axis=-1).astype(K.dtype), axis=-1)
+    frac = np.mean(np.any(~np.isfinite(norm), axis=-1).astype(K.dtype), axis=-1)
 
     return frac[0] if single else frac
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def project_full(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        points_world: np.ndarray,
+        T_w2c: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Full projection from world coordinates to distorted pixel coordinates.
 
@@ -561,11 +548,10 @@ def project_full(
     return norm_to_px(points_norm_dist, K)
 
 
-@jit
 def homography_jacobian(
-        H: xp.ndarray,
-        points: xp.ndarray
-) -> xp.ndarray:
+        H: np.ndarray,
+        points: np.ndarray
+) -> np.ndarray:
     """
     Jacobian of a homography at points (its local affine part).
 
@@ -581,12 +567,11 @@ def homography_jacobian(
     return (H[..., :2, :2] - u[..., :, None] * H[..., 2:3, :2]) / p[..., 2:3, None]
 
 
-@jit
 def project_linear(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray
-) -> xp.ndarray:
+        points_world: np.ndarray,
+        T_w2c: np.ndarray,
+        K: np.ndarray
+) -> np.ndarray:
     """
     Linear projection from world coordinates to undistorted pixel coordinates.
 
@@ -602,15 +587,14 @@ def project_linear(
     return norm_to_px(points_norm, K)
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def unproject(
-        points_px: xp.ndarray,
-        depth: Union[float, xp.ndarray],
-        K: xp.ndarray,
-        T_c2w: xp.ndarray,
-        D: Optional[xp.ndarray] = None,
+        points_px: np.ndarray,
+        depth: Union[float, np.ndarray],
+        K: np.ndarray,
+        T_c2w: np.ndarray,
+        D: Optional[np.ndarray] = None,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Back-project 2D points to 3D world coordinates at given depth.
 
@@ -633,7 +617,7 @@ def unproject(
     K = align_batch_dims(target_ndim, K, data_dims=2)
     T_c2w = align_batch_dims(target_ndim, T_c2w, data_dims=2)
 
-    depth_arr = xp.asarray(depth)
+    depth_arr = np.asarray(depth)
     if depth_arr.ndim > 0:
         depth_arr = align_batch_dims(target_ndim, depth_arr, data_dims=0)
 
@@ -652,18 +636,18 @@ def unproject(
 
     # Transform to world frame
     points_cam_h = homogenize(points_cam)
-    points_world = xp.einsum('...ij,...j->...i', T_c2w[..., :3, :], points_cam_h)
+    points_world = np.einsum('...ij,...j->...i', T_c2w[..., :3, :], points_cam_h)
 
     return points_world
 
 
 def project_to_views(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        points_world: np.ndarray,
+        T_w2c: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Project world points (N, 3) to C different camera views.
 
@@ -683,12 +667,12 @@ def project_to_views(
 
 
 def project_to_views_multi(
-        points_world: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        points_world: np.ndarray,
+        T_w2c: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Project P temporal snapshots of N points into C camera views.
 
@@ -714,15 +698,14 @@ def project_to_views_multi(
     return project_full(pts_exp, T_exp, K_exp, D_exp, distortion_model)
 
 
-@partial(jit, static_argnames=['distortion_model'])
 def project_object(
-        object_points: xp.ndarray,
-        T_w2c: xp.ndarray,
-        T_o2w: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        object_points: np.ndarray,
+        T_w2c: np.ndarray,
+        T_o2w: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Project object-frame points through object pose to camera view.
     Composes T_o2c = T_w2c @ T_o2w then projects.
@@ -747,13 +730,13 @@ def project_object(
 
 
 def project_object_to_views(
-        object_points: xp.ndarray,
-        T_w2c: xp.ndarray,
-        T_o2w: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
+        object_points: np.ndarray,
+        T_w2c: np.ndarray,
+        T_o2w: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
         distortion_model: str = 'standard'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Project N object points through P poses into C cameras.
 
@@ -783,13 +766,12 @@ def project_object_to_views(
     return project_full(pts_exp, T_exp, K_exp, D_exp, distortion_model)
 
 
-@partial(jit, static_argnames=['lambda_reg'])
 def triangulate_linear(
-        points_norm: xp.ndarray,
-        T_w2c: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
+        points_norm: np.ndarray,
+        T_w2c: np.ndarray,
+        weights: Optional[np.ndarray] = None,
         lambda_reg: float = 0.0
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Triangulate 3D points from normalised 2D observations using linear SVD.
 
@@ -810,13 +792,12 @@ def triangulate_linear(
     return _triangulate_core(points_norm, P_norm, weights, lambda_reg)
 
 
-@partial(jit, static_argnames=['lambda_reg'])
 def triangulate_from_pixels(
-        points_px: xp.ndarray,
-        P: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
+        points_px: np.ndarray,
+        P: np.ndarray,
+        weights: Optional[np.ndarray] = None,
         lambda_reg: float = 0.0
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Triangulate 3D points from undistorted pixel observations using linear SVD.
     To be used with pixel coordinates and full projection matrices P = K @ [R|t].
@@ -833,13 +814,12 @@ def triangulate_from_pixels(
     return _triangulate_core(points_px, P, weights, lambda_reg)
 
 
-@partial(jit, static_argnames=['lambda_reg'])
 def _triangulate_core(
-        points2d: xp.ndarray,
-        P: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
+        points2d: np.ndarray,
+        P: np.ndarray,
+        weights: Optional[np.ndarray] = None,
         lambda_reg: float = 0.0
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Core triangulation using Direct Linear Transform. DLT minimises an algebraic error,
     which weighs the cameras by their distance to the points. This matters if the cameras
@@ -862,19 +842,19 @@ def _triangulate_core(
     original_shape = points2d.shape[1:-1]
 
     pts_flat = points2d.reshape(C, -1, 2)
-    valid_observations = xp.isfinite(pts_flat[..., 0])
+    valid_observations = np.isfinite(pts_flat[..., 0])
 
-    u = xp.where(valid_observations, pts_flat[..., 0], 0.0)
-    v = xp.where(valid_observations, pts_flat[..., 1], 0.0)
+    u = np.where(valid_observations, pts_flat[..., 0], 0.0)
+    v = np.where(valid_observations, pts_flat[..., 1], 0.0)
 
     if weights is None:
         w = valid_observations.astype(pts_flat.dtype)
     else:
-        w_flat = xp.asarray(weights).reshape(C, -1)
-        w = xp.where(valid_observations, w_flat, 0.0)
+        w_flat = np.asarray(weights).reshape(C, -1)
+        w = np.where(valid_observations, w_flat, 0.0)
 
     # view count: if a weight is 0.0, it is treated it as not observed
-    n_obs = xp.sum((w > _tiny).astype(xp.float32), axis=0)
+    n_obs = np.sum((w > _tiny).astype(np.float32), axis=0)
 
     P0 = P[:, None, 0, :]
     P1 = P[:, None, 1, :]
@@ -887,15 +867,15 @@ def _triangulate_core(
     r1 = (u_exp * P2 - P0) * w_exp
     r2 = (v_exp * P2 - P1) * w_exp
 
-    A_stacked = xp.stack([r1, r2], axis=1)
+    A_stacked = np.stack([r1, r2], axis=1)
     A_transposed = A_stacked.transpose(2, 0, 1, 3)
     A = A_transposed.reshape((-1, 2 * C, 4))
 
     if lambda_reg != 0.0:
-        ATA = xp.einsum('pni,pnj->pij', A, A) + lambda_reg * xp.eye(4)
-        _, _, Vh = xp.linalg.svd(ATA, full_matrices=False)
+        ATA = np.einsum('pni,pnj->pij', A, A) + lambda_reg * np.eye(4)
+        _, _, Vh = np.linalg.svd(ATA, full_matrices=False)
     else:
-        _, _, Vh = xp.linalg.svd(A, full_matrices=False)
+        _, _, Vh = np.linalg.svd(A, full_matrices=False)
 
     Xh = Vh[:, -1, :]
     points3d_flat = dehomogenize(Xh)
@@ -903,15 +883,14 @@ def _triangulate_core(
     points3d = points3d_flat.reshape(original_shape + (3,))
     reliable = (n_obs >= 2).reshape(original_shape)
 
-    return xp.where(reliable[..., None], points3d, xp.nan)
+    return np.where(reliable[..., None], points3d, np.nan)
 
 
-@jit
 def triangulate_rays(
-        points_norm: xp.ndarray,
-        T_w2c: xp.ndarray,
-        weights: Optional[xp.ndarray] = None
-) -> xp.ndarray:
+        points_norm: np.ndarray,
+        T_w2c: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     Triangulate 3D points as the points closest to the observation rays (least sum of squared distances).
 
@@ -930,38 +909,37 @@ def triangulate_rays(
     original_shape = points_norm.shape[1:-1]
     x = points_norm.reshape(C, -1, 2)
 
-    seen = xp.isfinite(x[..., 0]) & xp.isfinite(x[..., 1])
-    w = seen.astype(x.dtype) if weights is None else xp.where(seen, xp.asarray(weights).reshape(C, -1), 0.0)
-    x = xp.where(seen[..., None], x, 0.0)
-    n_obs = xp.sum((w > _tiny).astype(xp.float32), axis=0)
+    seen = np.isfinite(x[..., 0]) & np.isfinite(x[..., 1])
+    w = seen.astype(x.dtype) if weights is None else np.where(seen, np.asarray(weights).reshape(C, -1), 0.0)
+    x = np.where(seen[..., None], x, 0.0)
+    n_obs = np.sum((w > _tiny).astype(np.float32), axis=0)
 
     R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
-    centres = -xp.einsum('cji,cj->ci', R, t)
+    centres = -np.einsum('cji,cj->ci', R, t)
 
-    d = xp.einsum('cji,cnj->cni', R, homogenize(x))     # Ray directions in world frame
-    d = d / xp.linalg.norm(d, axis=-1, keepdims=True)
+    d = np.einsum('cji,cnj->cni', R, homogenize(x))     # Ray directions in world frame
+    d = d / np.linalg.norm(d, axis=-1, keepdims=True)
 
-    Q = (xp.eye(3, dtype=d.dtype) - d[..., :, None] * d[..., None, :]) * (w ** 2)[..., None, None]
+    Q = (np.eye(3, dtype=d.dtype) - d[..., :, None] * d[..., None, :]) * (w ** 2)[..., None, None]
     M = Q.sum(axis=0)
-    b = xp.einsum('cnij,cj->ni', Q, centres)
+    b = np.einsum('cnij,cj->ni', Q, centres)
 
-    damping = 1e-9 * xp.trace(M, axis1=-2, axis2=-1) + _tiny
-    points3d = xp.linalg.solve(M + damping[:, None, None] * xp.eye(3, dtype=M.dtype), b[..., None])[..., 0]
+    damping = 1e-9 * np.trace(M, axis1=-2, axis2=-1) + _tiny
+    points3d = np.linalg.solve(M + damping[:, None, None] * np.eye(3, dtype=M.dtype), b[..., None])[..., 0]
 
-    points3d = xp.where((n_obs >= 2)[:, None], points3d, xp.nan)
+    points3d = np.where((n_obs >= 2)[:, None], points3d, np.nan)
 
     return points3d.reshape(original_shape + (3,))
 
 
-@partial(jit, static_argnames=['iterations'])
 def refine_triangulation(
-        points3d: xp.ndarray,
-        points_norm: xp.ndarray,
-        T_w2c: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
-        focal: Optional[xp.ndarray] = None,
+        points3d: np.ndarray,
+        points_norm: np.ndarray,
+        T_w2c: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        focal: Optional[np.ndarray] = None,
         iterations: int = 3
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Refine triangulated points by minimising their reprojection error (a few Gauss-Newton steps per point,
     cameras fixed).
@@ -984,49 +962,49 @@ def refine_triangulation(
     x = points_norm.reshape(C, -1, 2)
     X0 = points3d.reshape(-1, 3)
 
-    seen = xp.isfinite(x[..., 0]) & xp.isfinite(x[..., 1])
-    w = seen.astype(x.dtype) if weights is None else xp.where(seen, xp.asarray(weights).reshape(C, -1), 0.0)
-    x = xp.where(seen[..., None], x, 0.0)
-    scale = w[..., None] * (1.0 if focal is None else xp.asarray(focal)[:, None, :])    # (C, N, 2) or (C, N, 1)
+    seen = np.isfinite(x[..., 0]) & np.isfinite(x[..., 1])
+    w = seen.astype(x.dtype) if weights is None else np.where(seen, np.asarray(weights).reshape(C, -1), 0.0)
+    x = np.where(seen[..., None], x, 0.0)
+    scale = w[..., None] * (1.0 if focal is None else np.asarray(focal)[:, None, :])    # (C, N, 2) or (C, N, 1)
 
-    finite = xp.isfinite(X0).all(axis=-1)
-    X_init = xp.where(finite[:, None], X0, 0.0)
+    finite = np.isfinite(X0).all(axis=-1)
+    X_init = np.where(finite[:, None], X0, 0.0)
     R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
 
     def project(X):
-        Xc = xp.einsum('cij,nj->cni', R, X) + t[:, None, :]
+        Xc = np.einsum('cij,nj->cni', R, X) + t[:, None, :]
         z = Xc[..., 2]
-        z = xp.where(xp.abs(z) < _tiny, _tiny, z)
+        z = np.where(np.abs(z) < _tiny, _tiny, z)
         return Xc, z, (Xc[..., :2] / z[..., None] - x) * scale
 
     X = X_init
     for _ in range(iterations):
         Xc, z, r = project(X)
-        zero = xp.zeros_like(z)
-        J = xp.stack([xp.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
-                      xp.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)], axis=-2)     # (C, N, 2, 3), camera frame
-        J = xp.einsum('cnij,cjk->cnik', J, R) * scale[..., None]
-        H = xp.einsum('cnij,cnik->njk', J, J)
-        g = xp.einsum('cnij,cni->nj', J, r)
-        damping = 1e-9 * xp.trace(H, axis1=-2, axis2=-1) + _tiny
-        H = H + damping[:, None, None] * xp.eye(3, dtype=H.dtype)
-        X = X - xp.linalg.solve(H, g[..., None])[..., 0]
+        zero = np.zeros_like(z)
+        J = np.stack([np.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
+                      np.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)], axis=-2)     # (C, N, 2, 3), camera frame
+        J = np.einsum('cnij,cjk->cnik', J, R) * scale[..., None]
+        H = np.einsum('cnij,cnik->njk', J, J)
+        g = np.einsum('cnij,cni->nj', J, r)
+        damping = 1e-9 * np.trace(H, axis1=-2, axis2=-1) + _tiny
+        H = H + damping[:, None, None] * np.eye(3, dtype=H.dtype)
+        X = X - np.linalg.solve(H, g[..., None])[..., 0]
 
     improved = (project(X)[2] ** 2).sum(axis=(0, 2)) <= (project(X_init)[2] ** 2).sum(axis=(0, 2))
-    X = xp.where((improved & finite)[:, None], X, X0)
+    X = np.where((improved & finite)[:, None], X, X0)
     return X.reshape(points3d.shape)
 
 
 def triangulate(
-        points_dist: xp.ndarray,
-        T_w2c: xp.ndarray,
-        K: xp.ndarray,
-        D: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
+        points_dist: np.ndarray,
+        T_w2c: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
+        weights: Optional[np.ndarray] = None,
         distortion_model: str = 'standard',
         skip_undistortion: bool = False,
         method: str = 'linear'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     High-level triangulation from multi-view observations.
     Converts observations to normalised coordinates and triangulates.
@@ -1055,19 +1033,19 @@ def triangulate(
         points_norm = undistort_to_norm(points_dist, K_exp, D_exp, distortion_model)
 
     if weights is None:
-        weights = xp.isfinite(points_dist[..., 0]).astype(points_dist.dtype)
-    weights = weights.astype(xp.float32)
+        weights = np.isfinite(points_dist[..., 0]).astype(points_dist.dtype)
+    weights = weights.astype(np.float32)
 
-    return triangulate_norm(points_norm, T_w2c, weights, xp.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1), method)
+    return triangulate_norm(points_norm, T_w2c, weights, np.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1), method)
 
 
 def triangulate_norm(
-        points_norm: xp.ndarray,
-        T_w2c: xp.ndarray,
-        weights: Optional[xp.ndarray] = None,
-        focal: Optional[xp.ndarray] = None,
+        points_norm: np.ndarray,
+        T_w2c: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        focal: Optional[np.ndarray] = None,
         method: str = 'linear'
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Triangulate from normalised observations (C, ..., 2) with the chosen method:
 
@@ -1091,11 +1069,10 @@ def triangulate_norm(
     return points3d
 
 
-@jit
 def fundamental_matrix(
-        K_pair: Tuple[xp.ndarray, xp.ndarray],
-        T_w2c_pair: Tuple[xp.ndarray, xp.ndarray],
-) -> xp.ndarray:
+        K_pair: Tuple[np.ndarray, np.ndarray],
+        T_w2c_pair: Tuple[np.ndarray, np.ndarray],
+) -> np.ndarray:
     """
     Compute the Fundamental Matrix (F) between two cameras.
     The fundamental matrix relates pixel coordinates: x2.T @ F @ x1 = 0
@@ -1114,33 +1091,32 @@ def fundamental_matrix(
     t1, t2 = T1[..., :3, 3], T2[..., :3, 3]
 
     # Relative transformation
-    R_rel = R2 @ xp.swapaxes(R1, -1, -2)
-    t_rel = t2 - xp.einsum('...ij,...j->...i', R_rel, t1)
+    R_rel = R2 @ np.swapaxes(R1, -1, -2)
+    t_rel = t2 - np.einsum('...ij,...j->...i', R_rel, t1)
 
     t_skew = skew_symmetric(t_rel)
     E_mat = t_skew @ R_rel
 
-    invK2_T = xp.swapaxes(invert_intrinsics(K2), -1, -2)
+    invK2_T = np.swapaxes(invert_intrinsics(K2), -1, -2)
     invK1 = invert_intrinsics(K1)
     F = invK2_T @ E_mat @ invK1
 
     # Enforce rank-2
-    U, S, Vt = xp.linalg.svd(F, full_matrices=False)
-    S_new = S * xp.array([1.0, 1.0, 0.0], dtype=S.dtype)
+    U, S, Vt = np.linalg.svd(F, full_matrices=False)
+    S_new = S * np.array([1.0, 1.0, 0.0], dtype=S.dtype)
     F_corrected = (U * S_new[..., None, :]) @ Vt
 
-    norm = xp.linalg.norm(F_corrected, axis=(-1, -2), keepdims=True)
-    safe_norm = xp.where(norm < _tiny, 1.0, norm)  # safety if F is degenerate
+    norm = np.linalg.norm(F_corrected, axis=(-1, -2), keepdims=True)
+    safe_norm = np.where(norm < _tiny, 1.0, norm)  # safety if F is degenerate
 
     return F_corrected / safe_norm
 
 
-@jit
 def essential_from_fundamental(
-        F: xp.ndarray,
-        K1: xp.ndarray,
-        K2: xp.ndarray
-) -> xp.ndarray:
+        F: np.ndarray,
+        K1: np.ndarray,
+        K2: np.ndarray
+) -> np.ndarray:
     """
     Compute Essential Matrix from Fundamental Matrix.
 
@@ -1154,12 +1130,12 @@ def essential_from_fundamental(
     Returns:
         Essential matrix (..., 3, 3)
     """
-    K2_T = xp.swapaxes(K2, -1, -2)
-    E_temp = xp.matmul(K2_T, xp.matmul(F, K1))
+    K2_T = np.swapaxes(K2, -1, -2)
+    E_temp = np.matmul(K2_T, np.matmul(F, K1))
 
     # Enforce singular values [1, 1, 0]
-    U, _, Vt = xp.linalg.svd(E_temp)
-    E = xp.matmul(U[..., :, 0:1], Vt[..., 0:1, :]) + xp.matmul(U[..., :, 1:2], Vt[..., 1:2, :])
+    U, _, Vt = np.linalg.svd(E_temp)
+    E = np.matmul(U[..., :, 0:1], Vt[..., 0:1, :]) + np.matmul(U[..., :, 1:2], Vt[..., 1:2, :])
 
     return E
 

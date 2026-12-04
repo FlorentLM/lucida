@@ -4,7 +4,7 @@ import numpy as np
 
 from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.core.mixins import ExtrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
-from lucida.geometry.backend import xp, xp_float, set_at, ArrayLike
+from numpy.typing import ArrayLike
 from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, lookat_matrix
 
 
@@ -28,11 +28,11 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         metadata: Optional dictionary for extra info. Exemple: world origin, units, etc.
     """
 
-    _T: xp.ndarray = field(init=False, repr=False)
-    _T_c2w: xp.ndarray = field(init=False, repr=False)
+    _T: np.ndarray = field(init=False, repr=False)
+    _T_c2w: np.ndarray = field(init=False, repr=False)
 
     # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz]
-    covariance: Optional[xp.ndarray] = None
+    covariance: Optional[np.ndarray] = None
 
     # Stats on how this pose was computed (e.g. PnP reprojection error)
     stats: Dict[str, Any] = field(default_factory=dict)
@@ -54,13 +54,13 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
         self.metadata = metadata if metadata is not None else {}
         self.stats = stats if stats is not None else {}
-        self.covariance = xp.asarray(covariance) if covariance is not None else None
+        self.covariance = np.asarray(covariance) if covariance is not None else None
 
         r_input = r if r is not None else rvec
         t_input = t if t is not None else tvec
 
         if T is not None:
-            T_arr = xp.asarray(T, dtype=xp_float)
+            T_arr = np.asarray(T, dtype=np.float64)
             if T_arr.shape != (4, 4):
                 raise ValueError(f"Transform matrix T must be 4x4, got {T_arr.shape}")
             T_mat = T_arr
@@ -71,19 +71,19 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
             # Resolve Rotation
             if R is not None:
                 # R was passed directly
-                R_arr = xp.asarray(R, dtype=xp_float)
-                T_mat = set_at(T_mat, (slice(3), slice(3)), R_arr)
+                R_arr = np.asarray(R, dtype=np.float64)
+                T_mat[:3, :3] = R_arr
 
             elif r_input is not None:
                 # rvec was passed
-                r_arr = xp.asarray(r_input, dtype=xp_float).flatten()
+                r_arr = np.asarray(r_input, dtype=np.float64).flatten()
                 R_from_vec = rotation_matrix(r_arr)
-                T_mat = set_at(T_mat, (slice(3), slice(3)), R_from_vec)
+                T_mat[:3, :3] = R_from_vec
 
             # Resolve Translation
             if t_input is not None:
-                t_arr = xp.asarray(t_input, dtype=xp_float).flatten()
-                T_mat = set_at(T_mat, (slice(3), 3), t_arr)
+                t_arr = np.asarray(t_input, dtype=np.float64).flatten()
+                T_mat[:3, 3] = t_arr
 
         # Handle convention
         if convention.lower() in ('c2w', 'cam-to-world', 'camera-to-world'):
@@ -112,7 +112,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         )
 
     @synchronized
-    def __matmul__(self, other: Union['Extrinsics', ArrayLike]) -> Union['Extrinsics', xp.ndarray]:
+    def __matmul__(self, other: Union['Extrinsics', ArrayLike]) -> Union['Extrinsics', np.ndarray]:
         """
         Implements the @ operator.
 
@@ -128,7 +128,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
                 metadata=self.metadata.copy()
             )
 
-        arr = xp.asarray(other)
+        arr = np.asarray(other)
 
         # Transformation by matrix (composition): returns a new object
         if arr.ndim >= 2 and arr.shape[-2:] == (4, 4):
@@ -162,7 +162,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         if not self._is_valid_extrinsics:
             return False
 
-        is_identity = xp.allclose(self.T, self._identity, atol=1e-6)
+        is_identity = np.allclose(self.T, self._identity, atol=1e-6)
         if is_identity:
             # Identity is only 'set' if it has metrics (rms, mre, etc.) or a covariance matrix
             return len(self.stats) > 0 or self.covariance is not None
@@ -173,14 +173,14 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def T(self) -> xp.ndarray:
+    def T(self) -> np.ndarray:
         """4x4 Transformation matrix (world -> camera)."""
         return self._T
 
     @T.setter
     @mutates
     def T(self, value: ArrayLike):
-        arr = xp.array(value, dtype=xp_float)
+        arr = np.array(value, dtype=np.float64)
         if arr.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T = arr
@@ -191,28 +191,28 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @mutates
     def _set_R(self, value: ArrayLike):
         """Set 3x3 Rotation matrix (world -> camera)."""
-        arr = xp.array(value, dtype=xp_float)
+        arr = np.array(value, dtype=np.float64)
         if arr.shape != (3, 3):
             if arr.size == 9:
                 arr = arr.reshape(3, 3)
             else:
                 raise ValueError(f"Rotation matrix must be 3x3, got {arr.shape}")
-        self._T = set_at(self._T, (slice(3), slice(3)), arr)
+        self._T[:3, :3] = arr
         self._T_c2w = invert_transform(self._T)
 
     @mutates
     def _set_tvec(self, value: ArrayLike):
         """Set translation vector (world -> camera)."""
-        arr = xp.array(value, dtype=xp_float).flatten()
+        arr = np.array(value, dtype=np.float64).flatten()
         if arr.size != 3:
             raise ValueError(f"Translation vector must have 3 elements, got {arr.size}")
-        self._T = set_at(self._T, (slice(3), 3), arr)
+        self._T[:3, 3] = arr
         self._T_c2w = invert_transform(self._T)
 
     @mutates
     def _set_rvec(self, value: ArrayLike):
         """Set rotation vector (world -> camera)."""
-        arr = xp.array(value, dtype=xp_float).flatten()
+        arr = np.array(value, dtype=np.float64).flatten()
         if arr.size != 3:
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self._set_R(rotation_matrix(arr))
@@ -220,7 +220,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @mutates
     def _set_T_c2w(self, value: ArrayLike):
         """Set 4x4 Transformation matrix (camera -> world)."""
-        arr = xp.array(value, dtype=xp_float)
+        arr = np.array(value, dtype=np.float64)
         if arr.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {arr.shape}")
         self._T_c2w = arr
@@ -229,7 +229,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @mutates
     def _set_R_c2w(self, value: ArrayLike):
         """Set 3x3 Rotation matrix (camera -> world)."""
-        arr = xp.asarray(value, dtype=xp_float)
+        arr = np.asarray(value, dtype=np.float64)
         if arr.shape != (3, 3):
             if arr.size == 9:
                 arr = arr.reshape(3, 3)
@@ -240,7 +240,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @mutates
     def _set_center(self, value: ArrayLike):
         """Set center/position/tvec_c2w."""
-        C = xp.asarray(value, dtype=xp_float).flatten()
+        C = np.asarray(value, dtype=np.float64).flatten()
         if C.size != 3:
             raise ValueError(f"Camera center must have 3 elements, got {C.size}")
         # center = -R.T @ tvec, so tvec = -R @ center
@@ -249,7 +249,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @mutates
     def _set_rvec_c2w(self, value: ArrayLike):
         """Set rotation vector (camera -> world)."""
-        arr = xp.array(value, dtype=xp_float).flatten()
+        arr = np.array(value, dtype=np.float64).flatten()
         if arr.size != 3:
             raise ValueError(f"Rotation vector must have 3 elements, got {arr.size}")
         self._set_R(rotation_matrix(arr).T)
@@ -278,12 +278,12 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     # ──────────────── Simple aliases for the mixin internals ────────────────
 
     @synchronized
-    def vector_to(self, target: ArrayLike, normalize: bool = False) -> xp.ndarray:
+    def vector_to(self, target: ArrayLike, normalize: bool = False) -> np.ndarray:
         """Returns the vector from the pose to the target (3,)."""
         return self._vector_to(target=target, normalize=normalize)
 
     @synchronized
-    def distance_to(self, target: ArrayLike) -> xp.ndarray:
+    def distance_to(self, target: ArrayLike) -> np.ndarray:
         """Returns the vector from the pose to the target (3,)."""
         return self._distance_to(target=target)
 
@@ -291,7 +291,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     @property
     @synchronized
-    def std_err(self) -> Optional[Tuple[xp.ndarray, xp.ndarray]]:
+    def std_err(self) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         """
         Uncertainty of the pose parameters (standard deviations).
 
@@ -305,8 +305,8 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         if self.covariance is None:
             return None
 
-        diag = xp.diag(self.covariance)
-        std = xp.sqrt(xp.abs(diag))
+        diag = np.diag(self.covariance)
+        std = np.sqrt(np.abs(diag))
 
         # Sync with stats dict as a flat list [rx, ry, rz, tx, ty, tz]
         self.stats['std_pose'] = std.tolist()
@@ -328,7 +328,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
                    coordinate system (e.g. [0, 0, 1] is moving forward).
                    Only applicable when relative=True.
         """
-        v = xp.asarray(translation, dtype=xp_float).flatten()
+        v = np.asarray(translation, dtype=np.float64).flatten()
 
         if relative:
             if local:
@@ -356,7 +356,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         C = self.center.copy()
 
         # Resolve input R
-        r_arr = xp.asarray(rotation, dtype=xp_float)
+        r_arr = np.asarray(rotation, dtype=np.float64)
         R_input = rotation_matrix(r_arr) if r_arr.size == 3 else r_arr
 
         # Apply rotation
@@ -389,7 +389,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         """
         Applies a rigid transformation to the extrinsics in-place.
         """
-        M = xp.asarray(matrix, dtype=xp_float)
+        M = np.asarray(matrix, dtype=np.float64)
         if M.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {M.shape}")
 
@@ -505,9 +505,9 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     @synchronized
     def copy(self) -> 'Extrinsics':
         obj = Extrinsics(
-            T=xp.copy(self._T),
+            T=np.copy(self._T),
             metadata=self.metadata.copy(),
             stats=self.stats.copy()
         )
-        obj.covariance = xp.copy(self.covariance) if self.covariance is not None else None
+        obj.covariance = np.copy(self.covariance) if self.covariance is not None else None
         return obj

@@ -7,7 +7,7 @@ import gc
 import numpy as np
 from scipy.sparse.csgraph import minimum_spanning_tree, connected_components
 
-from lucida.geometry.backend import xp
+
 from lucida.core.camera_rig import CameraRig
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
@@ -34,7 +34,7 @@ class Observation:
     """
     frame_idx: int
     cam_index: int
-    T_o2c: xp.ndarray  # (4, 4)
+    T_o2c: np.ndarray  # (4, 4)
     detection: Detection
     pnp_rms: float  # Euclidian RMSE from solve_pnp
 
@@ -47,16 +47,16 @@ class MultiviewSample:
     missing points are represented by NaNs.
     """
     frame_idx: int
-    cam_indices: xp.ndarray      # Indices of the subset of cameras that saw the board (C,)
-    T_o2c: xp.ndarray            # Poses in those cameras (C, 4, 4)
-    image_points: xp.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
+    cam_indices: np.ndarray      # Indices of the subset of cameras that saw the board (C,)
+    T_o2c: np.ndarray            # Poses in those cameras (C, 4, 4)
+    image_points: np.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
     rms: float = np.inf          # RMS against the rig when sample was taken
     cells: Optional[List[np.ndarray]] = None   # Coverage grid cells of each camera's points
 
     @property
-    def visibility_mask(self) -> xp.ndarray:
+    def visibility_mask(self) -> np.ndarray:
         """Boolean mask (C, N) where True indicates a valid point."""
-        return ~xp.isnan(self.image_points).any(axis=-1)
+        return ~np.isnan(self.image_points).any(axis=-1)
 
 
 class MultiviewCalibrationTool:
@@ -110,10 +110,10 @@ class MultiviewCalibrationTool:
         self._max_depth_ratio = settings.max_depth_ratio
 
         # 3D object model (pushed to backend)
-        self._object_points = xp.asarray(calibration_board.object_points, dtype=xp.float32)
+        self._object_points = np.asarray(calibration_board.object_points, dtype=np.float32)
 
         # Object pose tracking (for 180 flip disambiguation)
-        self._current_object_pose: Optional[xp.ndarray] = None  # latest object pose as a T mat, in o2w
+        self._current_object_pose: Optional[np.ndarray] = None  # latest object pose as a T mat, in o2w
         self._object_poses_stack = deque(maxlen=20)
 
         # Buffers
@@ -121,7 +121,7 @@ class MultiviewCalibrationTool:
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
         # First-sighting positions of cameras (not yet positioned) waiting for confirmation
-        self._pending_positions: Dict[int, xp.ndarray] = {}
+        self._pending_positions: Dict[int, np.ndarray] = {}
 
         # Samples for BA
         self._min_samples = min_samples if min_samples is not None else settings.min_samples
@@ -129,16 +129,16 @@ class MultiviewCalibrationTool:
         self._samples_stack = deque()
 
         # Temporary attributes to run the BA
-        self._ba_points2d: Optional[xp.ndarray] = None
-        self._ba_visibility: Optional[xp.ndarray] = None
-        self._ba_object_poses: Optional[xp.ndarray] = None
+        self._ba_points2d: Optional[np.ndarray] = None
+        self._ba_visibility: Optional[np.ndarray] = None
+        self._ba_object_poses: Optional[np.ndarray] = None
 
         # Same thing but for post-BA (for debug, diagnostics, whatever)
-        self._final_points2d: Optional[xp.ndarray] = None
-        self._refined_object_poses: Optional[xp.ndarray] = None  # (P, 4, 4)
-        self._final_residuals: Optional[xp.ndarray] = None  # (C, P, N, 2)
-        self._final_parallax: Optional[xp.ndarray] = None  # (P, N)
-        self._final_points3d: Optional[xp.ndarray] = None  # (P, N, 3)
+        self._final_points2d: Optional[np.ndarray] = None
+        self._refined_object_poses: Optional[np.ndarray] = None  # (P, 4, 4)
+        self._final_residuals: Optional[np.ndarray] = None  # (C, P, N, 2)
+        self._final_parallax: Optional[np.ndarray] = None  # (P, N)
+        self._final_points3d: Optional[np.ndarray] = None  # (P, N, 3)
 
         # Results state
         self._is_refined = False
@@ -215,7 +215,7 @@ class MultiviewCalibrationTool:
 
         object_points_subset, image_points_subset = detection.get_correspondences(self.calibration_board.object_points)
 
-        if are_collinear(xp.asarray(object_points_subset).reshape(-1, 3)):
+        if are_collinear(np.asarray(object_points_subset).reshape(-1, 3)):
             return False
 
         pose_success, T_o2c, errors_dict = solve_pnp(
@@ -321,22 +321,33 @@ class MultiviewCalibrationTool:
 
         Samples of a camera pair that shares protected_links samples or fewer are kept.
         """
-        grids = [monitor.grid for monitor in self.coverage_monitors]
+        samples = self._samples_stack
+        grids = [monitor.grid.ravel() for monitor in self.coverage_monitors]
+        offsets = np.cumsum([0] + [g.size for g in grids])
 
-        def value(sample):
-            gain = sum(float(np.sum(1.0 / np.maximum(grids[c].flat[cells], 1)))
-                       for c, cells in zip(sample.cam_indices, sample.cells))
-            return gain, -sample.rms
+        # Gain brought by each sample: sum over the sample's cells of 1 / (samples covering the cell)
+        cells = [(i, offsets[c] + cl) for i, s in enumerate(samples) for c, cl in zip(s.cam_indices, s.cells)]
+        owner = np.repeat([i for i, _ in cells], [len(cl) for _, cl in cells])
+        flat = np.concatenate([cl for _, cl in cells])
+        weights = 1.0 / np.maximum(np.concatenate(grids)[flat], 1)
+        gain = np.round(np.bincount(owner, weights=weights, minlength=len(samples)), 9)
+        rms = np.array([s.rms for s in samples], dtype=np.float64)
 
-        def protected(sample):
-            cams = np.asarray(sample.cam_indices)
-            if self._protected_links <= 0 or len(cams) < 2:
-                return False
-            counts = self._link_counts[np.ix_(cams, cams)]
-            return counts[~np.eye(len(cams), dtype=bool)].min() <= self._protected_links
+        # Protected: weakest pair link of the sample's cameras (one test per camera subset)
+        protected = np.zeros(len(samples), dtype=bool)
+        if self._protected_links > 0:
+            weak = {}
+            for i, s in enumerate(samples):
+                key = tuple(int(c) for c in s.cam_indices)
+                if key not in weak:
+                    cams = np.asarray(key)
+                    counts = self._link_counts[np.ix_(cams, cams)]
+                    weak[key] = len(key) >= 2 and counts[~np.eye(len(cams), dtype=bool)].min() <= self._protected_links
+                protected[i] = weak[key]
 
-        free = [i for i, s in enumerate(self._samples_stack) if not protected(s)]
-        victim = min(free or range(len(self._samples_stack)), key=lambda i: value(self._samples_stack[i]))
+        # Least gain, then worst rms, then oldest
+        free = np.flatnonzero(~protected) if not protected.all() else np.arange(len(samples))
+        victim = int(free[np.lexsort((-rms[free], gain[free]))[0]])
 
         popped = self._samples_stack[victim]
         del self._samples_stack[victim]
@@ -373,7 +384,7 @@ class MultiviewCalibrationTool:
             self._anchor_cam_idx = detections[0].cam_index
 
             with self.rig.locked():
-                self.rig[self._anchor_cam_idx].extrinsics.T = xp.eye(4)
+                self.rig[self._anchor_cam_idx].extrinsics.T = np.eye(4)
 
             # Re-fetch positioned_mask now that _origin_cam_idx is set
             positioned_cams = self.positioned_mask
@@ -385,7 +396,7 @@ class MultiviewCalibrationTool:
         active_indices = sample.cam_indices
         is_known = positioned_cams[active_indices]  # this mask is relative to active_indices
 
-        if not xp.any(is_known):
+        if not np.any(is_known):
             return
 
         # Get votes for object-to-world (T_o2w)
@@ -413,13 +424,13 @@ class MultiviewCalibrationTool:
 
         # Depth consistency: assume all cameras are within max_depth_ratio from the board. PnP distance scales
         # with f so it only tells something for cameras with trusted intrinsics (a covariance)
-        board_distances = xp.linalg.norm(sample.T_o2c[:, :3, 3], axis=-1)
+        board_distances = np.linalg.norm(sample.T_o2c[:, :3, 3], axis=-1)
 
         trusted = np.array([self.rig[int(i)].intrinsics.covariance is not None for i in active_indices])
         depth_plausible = np.ones(len(active_indices), dtype=bool)
 
         if np.any(trusted & np.asarray(is_known)):
-            ref_distance = xp.median(board_distances[trusted & np.asarray(is_known)])
+            ref_distance = np.median(board_distances[trusted & np.asarray(is_known)])
             depth_plausible = ~trusted | np.asarray(
                 (board_distances >= ref_distance / self._max_depth_ratio) &
                 (board_distances <= ref_distance * self._max_depth_ratio)
@@ -479,7 +490,7 @@ class MultiviewCalibrationTool:
             logger.debug(f"[LINK_KEPT] Frame {sample.frame_idx} disagrees with the camera poses, kept for the BA.")
             self._store_sample(sample)
 
-    def _commit_camera_position(self, cam_idx: int, T_c2w_candidate: xp.ndarray, already_positioned: bool):
+    def _commit_camera_position(self, cam_idx: int, T_c2w_candidate: np.ndarray, already_positioned: bool):
         """
         Apply a camera position (unless it jumps further than max_position_disagreement).
         A camera positioned for the first time needs 2 consistent sightings.
@@ -488,7 +499,7 @@ class MultiviewCalibrationTool:
 
         if already_positioned:
             current_center = self.rig[cam_idx].extrinsics.T_c2w[:3, 3]
-            if float(xp.linalg.norm(new_center - current_center)) > self._max_position_disagreement:
+            if float(np.linalg.norm(new_center - current_center)) > self._max_position_disagreement:
                 logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': position jump above threshold.")
                 return
 
@@ -501,7 +512,7 @@ class MultiviewCalibrationTool:
             self._pending_positions[cam_idx] = T_c2w_candidate
             return
 
-        if float(xp.linalg.norm(new_center - pending[:3, 3])) > self._max_position_disagreement:
+        if float(np.linalg.norm(new_center - pending[:3, 3])) > self._max_position_disagreement:
             logger.debug(f"[DEPTH_PENDING] '{self.rig.get_name(cam_idx)}': first sightings disagree.")
             self._pending_positions[cam_idx] = T_c2w_candidate
             return
@@ -511,7 +522,7 @@ class MultiviewCalibrationTool:
 
         logger.info(f"Camera '{self.rig.get_name(cam_idx)}' positioned.")
 
-    def _get_priors(self) -> Tuple[Optional[xp.ndarray], Optional[xp.ndarray]]:
+    def _get_priors(self) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """
         Extracts existing covariance matrices from the Rig to use as priors.
         Returns:
@@ -534,7 +545,7 @@ class MultiviewCalibrationTool:
 
         prior_cov_extr = None
         if has_extr_prior and len(extr_covs) > 0:
-            prior_cov_extr = xp.stack(extr_covs)
+            prior_cov_extr = np.stack(extr_covs)
 
         # Intrinsics
         # TODO: Shared intrinsics?? Need to average
@@ -549,7 +560,7 @@ class MultiviewCalibrationTool:
 
         prior_cov_intr = None
         if has_intr_prior and len(intr_covs) > 0:
-            prior_cov_intr = xp.stack(intr_covs)
+            prior_cov_intr = np.stack(intr_covs)
 
         return prior_cov_intr, prior_cov_extr
 
@@ -643,7 +654,7 @@ class MultiviewCalibrationTool:
 
                 current_T_c2w = results['camera_poses_opt']
                 current_obj_poses = results['object_poses_opt']
-                self._object_points = xp.asarray(results['object_points_opt'], dtype=xp.float32)
+                self._object_points = np.asarray(results['object_points_opt'], dtype=np.float32)
 
                 cov_extr_final = results.get('covariance_extrinsics')
                 cov_intr_final = results.get('covariance_intrinsics')
@@ -1103,9 +1114,9 @@ class MultiviewCalibrationTool:
             frame_indices[i] = obs.frame_idx
             cam_indices[i] = obs.cam_index
             T_o2c[i, :, :] = obs.T_o2c
-            pts_list.append(xp.asarray(obs.detection.image_points))
+            pts_list.append(np.asarray(obs.detection.image_points))
 
-        image_points = xp.stack(pts_list, axis=0)  # (n_C, N, 2)
+        image_points = np.stack(pts_list, axis=0)  # (n_C, N, 2)
 
         return MultiviewSample(
             frame_idx=int(frame_indices[0]),
@@ -1120,7 +1131,7 @@ class MultiviewCalibrationTool:
             return T_o2w_votes
 
         # Consensus from history
-        q_ref = quaternion_average(quaternion_from_matrix(xp.stack(list(self._object_poses_stack))))
+        q_ref = quaternion_average(quaternion_from_matrix(np.stack(list(self._object_poses_stack))))
 
         # Calculate flipped alternatives
         T_o2c_alt = flip_transform_180(T_o2c_known)
@@ -1130,20 +1141,20 @@ class MultiviewCalibrationTool:
         d_alt = quaternion_distance(quaternion_from_matrix(T_o2w_alt), q_ref)
 
         use_alt_mask = d_alt < d_orig
-        mask = xp.expand_dims(d_alt < d_orig, axis=(-1, -2))  # expand for (N, 1, 1) to match (N, 4, 4)
+        mask = np.expand_dims(d_alt < d_orig, axis=(-1, -2))  # expand for (N, 1, 1) to match (N, 4, 4)
 
-        nb_corrected = xp.sum(use_alt_mask)
+        nb_corrected = np.sum(use_alt_mask)
         if nb_corrected > 0:
             logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
 
-        return xp.where(mask, T_o2w_alt, T_o2w_votes)
+        return np.where(mask, T_o2w_alt, T_o2w_votes)
 
-    def _consensus_poses(self, T_o2w_votes: xp.ndarray) -> Optional[xp.ndarray]:
+    def _consensus_poses(self, T_o2w_votes: np.ndarray) -> Optional[np.ndarray]:
 
         r, t = decompose_transform_matrix(T_o2w_votes)
         q = quaternion_from_vector(r)
 
-        qt = xp.concatenate([q, t], axis=1)
+        qt = np.concatenate([q, t], axis=1)
 
         q_avg, t_avg, success = average_qtposes(
             qt_stack=qt,
@@ -1158,7 +1169,7 @@ class MultiviewCalibrationTool:
 
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
 
-    def _validate_frame_quality(self, sample: MultiviewSample, T_o2w: xp.ndarray, T_c2w_new: xp.ndarray) -> bool:
+    def _validate_frame_quality(self, sample: MultiviewSample, T_o2w: np.ndarray, T_c2w_new: np.ndarray) -> bool:
         """
         Validates the frame by projecting the object (at estimated T_o2w) into the cameras (at inferred T_c2w_new).
         """
@@ -1314,7 +1325,7 @@ class MultiviewCalibrationTool:
         obs, rep, vis = (np.asarray(a) for a in (self._ba_points2d, reproj, self._ba_visibility))  # (C, P, N, ...)
         return np.array([self._strict_rms(obs[:, p], rep[:, p], vis[:, p]) for p in range(obs.shape[1])])
 
-    def _sample_object_pose(self, sample: MultiviewSample, T_c2w_all: xp.ndarray) -> Tuple[xp.ndarray, float]:
+    def _sample_object_pose(self, sample: MultiviewSample, T_c2w_all: np.ndarray) -> Tuple[np.ndarray, float]:
         """
         Object pose (in world coordinates) of one sample, for the given camera poses, and its reprojection
         RMS (px) over the cameras of the sample.
@@ -1326,12 +1337,12 @@ class MultiviewCalibrationTool:
         votes = T_c2w @ np.asarray(sample.T_o2c, dtype=np.float64)
 
         K, D = self.rig.K[cams], self.rig.D[cams]
-        T_w2c = invert_transform(xp.asarray(T_c2w, dtype=xp.float32))
+        T_w2c = invert_transform(np.asarray(T_c2w, dtype=np.float32))
         observed = np.asarray(sample.image_points, dtype=np.float64)
         visible = np.isfinite(observed).all(axis=-1)
 
         def rms(T_o2w) -> float:
-            world_points = transform_points(self._object_points, xp.asarray(T_o2w, dtype=xp.float32))
+            world_points = transform_points(self._object_points, np.asarray(T_o2w, dtype=np.float32))
             reproj = np.asarray(project_to_views(
                 points_world=world_points,
                 T_w2c=T_w2c,
@@ -1347,26 +1358,26 @@ class MultiviewCalibrationTool:
 
         if len(votes) > 1:
             d_rot = np.asarray(quaternion_distance(
-                quaternion_from_matrix(xp.asarray(votes[:, :3, :3])),
-                quaternion_from_matrix(xp.asarray(best_pose[:3, :3]))
+                quaternion_from_matrix(np.asarray(votes[:, :3, :3])),
+                quaternion_from_matrix(np.asarray(best_pose[:3, :3]))
             ))
 
             d_trans = np.linalg.norm(votes[:, :3, 3] - best_pose[:3, 3], axis=-1)
             agree = (d_rot < self._max_rotation_disagreement_rad) & (d_trans < self._max_position_disagreement)
 
             if agree.sum() >= 2:
-                q = quaternion_average(quaternion_from_matrix(xp.asarray(votes[agree][:, :3, :3])))
+                q = quaternion_average(quaternion_from_matrix(np.asarray(votes[agree][:, :3, :3])))
                 mean_pose = np.asarray(
                     compose_transform_matrix(
                         rvec=vector_from_quaternion(q),
-                        tvec=xp.asarray(votes[agree][:, :3, 3].mean(axis=0))
+                        tvec=np.asarray(votes[agree][:, :3, 3].mean(axis=0))
                     ), dtype=np.float64)
 
                 mean_rms = rms(mean_pose)
                 if mean_rms < best_rms:
                     best_pose, best_rms = mean_pose, mean_rms
 
-        return xp.asarray(best_pose, dtype=xp.float32), best_rms
+        return np.asarray(best_pose, dtype=np.float32), best_rms
 
     def _consensus_camera_poses(self, samples: List[MultiviewSample]) -> Optional[np.ndarray]:
         """
@@ -1402,7 +1413,7 @@ class MultiviewCalibrationTool:
 
             M = np.stack(stack)
 
-            quats, t = quaternion_from_matrix(xp.asarray(M[:, :3, :3])), M[:, :3, 3]
+            quats, t = quaternion_from_matrix(np.asarray(M[:, :3, :3])), M[:, :3, 3]
 
             d_rot = np.asarray(quaternion_distance(quats[:, None], quats[None]))
             d_trans = np.linalg.norm(t[:, None, :] - t[None, :, :], axis=-1)
@@ -1416,7 +1427,7 @@ class MultiviewCalibrationTool:
             members = agree[int(np.argmax(support))]
 
             q = quaternion_average(quats[members])
-            T = np.asarray(compose_transform_matrix(vector_from_quaternion(q), xp.asarray(t[members].mean(axis=0))),
+            T = np.asarray(compose_transform_matrix(vector_from_quaternion(q), np.asarray(t[members].mean(axis=0))),
                            dtype=np.float64)
 
             edges[pair] = (T, int(members.sum()))
@@ -1474,7 +1485,7 @@ class MultiviewCalibrationTool:
         with self.rig.locked():
             for cam_idx in range(self._nb_cameras):
                 if cam_idx != self._anchor_cam_idx:
-                    self.rig[cam_idx].extrinsics.T_c2w = xp.asarray(consensus[cam_idx], dtype=xp.float32)
+                    self.rig[cam_idx].extrinsics.T_c2w = np.asarray(consensus[cam_idx], dtype=np.float32)
 
         return True
 
@@ -1498,18 +1509,18 @@ class MultiviewCalibrationTool:
                 mask = sample.visibility_mask[i]
 
                 # Sanitize NaNs to 0.0
-                clean_points = xp.where(xp.isnan(raw_points), 0.0, raw_points)
+                clean_points = np.where(np.isnan(raw_points), 0.0, raw_points)
 
                 pts[c_idx, p, :, :] = clean_points
                 vis[c_idx, p, :] = mask
 
             poses.append(self._sample_object_pose(sample, self.rig.T_c2w)[0])
 
-        self._ba_points2d = xp.asarray(pts)
-        self._ba_visibility = xp.asarray(vis)
-        self._ba_object_poses = xp.stack(poses)
+        self._ba_points2d = np.asarray(pts)
+        self._ba_visibility = np.asarray(vis)
+        self._ba_object_poses = np.stack(poses)
 
-    def reproject(self, cam_id: int) -> Optional[xp.ndarray]:
+    def reproject(self, cam_id: int) -> Optional[np.ndarray]:
         """
         Reprojects the calibration board points onto a specific camera view
         based on the current consensus object pose.
@@ -1580,12 +1591,12 @@ class MultiviewCalibrationTool:
     ## TODO: Decide whether these are needed or not
 
     @property
-    def current_object_pose(self) -> Optional[xp.ndarray]:
+    def current_object_pose(self) -> Optional[np.ndarray]:
         """Most recent object pose in world coordinates."""
         return self._current_object_pose
 
     @property
-    def object_poses(self) -> Optional[xp.ndarray]:
+    def object_poses(self) -> Optional[np.ndarray]:
         """
         Returns object poses history.
         If refined, returns the full BA optimised history.
@@ -1595,12 +1606,12 @@ class MultiviewCalibrationTool:
             return self._refined_object_poses
 
         if len(self._object_poses_stack) > 0:
-            return xp.stack(list(self._object_poses_stack))
+            return np.stack(list(self._object_poses_stack))
 
         return None
 
     @property
-    def camera_poses(self) -> xp.ndarray:
+    def camera_poses(self) -> np.ndarray:
         """Returns the current world-to-camera transforms of the rig."""
         return self.rig.T_w2c
 
@@ -1609,14 +1620,14 @@ class MultiviewCalibrationTool:
         return self._is_refined
 
     @property
-    def observed_points(self) -> Optional[xp.ndarray]:
+    def observed_points(self) -> Optional[np.ndarray]:
         if self._is_refined:
             return self._final_points2d
         else:
             return self._ba_points2d
 
     @property
-    def triangulated_points(self) -> Optional[xp.ndarray]:
+    def triangulated_points(self) -> Optional[np.ndarray]:
         """
         Returns the triangulated 3D points from the final refinement.
         Shape: (P, N, 3) where P is number of frames and N is points per frame.
@@ -1625,7 +1636,7 @@ class MultiviewCalibrationTool:
         return self._final_points3d
 
     @property
-    def residuals(self) -> Optional[xp.ndarray]:
+    def residuals(self) -> Optional[np.ndarray]:
         """
         Returns the reprojection residuals (observed - reprojected) from final refinement.
         Shape: (C, P, N, 2) where C is cameras, P is frames, N is points.
@@ -1635,7 +1646,7 @@ class MultiviewCalibrationTool:
         return self._final_residuals
 
     @property
-    def parallax_scores(self) -> Optional[xp.ndarray]:
+    def parallax_scores(self) -> Optional[np.ndarray]:
         """
         Returns per-point parallax scores from the final refinement.
         Shape: (P, N) where P is frames and N is points.

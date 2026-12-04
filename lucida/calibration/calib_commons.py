@@ -2,7 +2,7 @@ from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
 from dataclasses import dataclass, field
 import cv2
 import numpy as np
-from lucida.geometry.backend import xp, ArrayLike
+from numpy.typing import ArrayLike
 from lucida.geometry import (
     project_full, reprojection_metrics, compose_transform_matrix, transform_points, undistort_points
 )
@@ -96,10 +96,17 @@ def _opencv_PnP(
     }
 
     def _in_front(points3d, rvec, tvec):
-        # in Numpy (not worth the math backend dispatch)
+        """
+        Fastest version of 'in front' test
+        """
+        # TODO: is this really the fastest?
+        # TODO: Probably should be moved elsewhere
+
         R = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))[0]
-        depths = points3d.reshape(-1, 3) @ R[2] + float(np.ravel(tvec)[2])
-        return bool(np.median(depths) > 0)
+        depths = np.sort(points3d.reshape(-1, 3) @ R[2] + float(np.ravel(tvec)[2]))
+
+        n = len(depths)
+        return bool((depths[n // 2] if n % 2 else 0.5 * (depths[n // 2 - 1] + depths[n // 2])) > 0)
 
     if mode.lower() == 'iterative':
         try:
@@ -135,7 +142,6 @@ def _solve_pnp_once(points3d, points2d, K, D):
     """
     IPPE, then SQPNP, then iterative.
     """
-
     rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'IPPE')
     if rvec is None:
         rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'SQPNP')
@@ -155,7 +161,7 @@ def solve_pnp(
         refine_method: Optional[Literal['VVS', 'LM', 'none']] = None,
         reject_outliers: bool = True,
         distortion_model: Union['DistortionModel', str] = 'standard'
-    ) -> Tuple[bool, Optional[xp.ndarray], Optional[dict]]:
+    ) -> Tuple[bool, Optional[np.ndarray], Optional[dict]]:
     """
     A robust wrapper for solvePnP.
 
@@ -210,8 +216,8 @@ def solve_pnp(
     model = distortion_model
     if distortion_model == 'fisheye':
         # For fisheye undistort to pinhole view first (cv PnP only works for polynomial models)
-        points2d = np.asarray(undistort_points(xp.asarray(points2d, dtype=xp.float64), xp.asarray(K, dtype=xp.float64),
-                                               xp.asarray(D, dtype=xp.float64), 'fisheye'), dtype=np.float64)
+        points2d = np.asarray(undistort_points(np.asarray(points2d, dtype=np.float64), np.asarray(K, dtype=np.float64),
+                                               np.asarray(D, dtype=np.float64), 'fisheye'), dtype=np.float64)
         usable = np.isfinite(points2d).all(axis=1)
         if usable.sum() < 4:
             return False, None, None
@@ -345,15 +351,37 @@ def search_focal(
     no_dist = np.zeros(5)
 
     def rms_at(f: float) -> float:
+        """
+        Quick and rough solve pnp without overhead.
+        No outlier rejection: at a wrong focal everything fits badly, rejecting would flatten the curve
+        """
         K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]])
         sq_sum, n_pts = 0.0, 0
 
         for obj, img in views:
-            # No outlier rejection: at a wrong focal everything should fit badly, rejecting would flatten the curve
-            ok, _, m = solve_pnp(obj, img, K, no_dist, refine_method='LM', reject_outliers=False)
-            if ok:
-                sq_sum += float(m['rms']) ** 2 * len(img)
-                n_pts += len(img)
+
+            if len(obj) < 4:
+                continue
+
+            solution = _solve_pnp_once(obj, img, K, no_dist)
+            if solution is None:
+                continue
+
+            rvec, tvec = solution
+            try:
+                rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, no_dist, rvec, tvec)
+            except cv2.error:
+                pass
+
+            cam = obj @ cv2.Rodrigues(rvec)[0].T + tvec.ravel()
+
+            front = cam[:, 2] > 1e-4
+            if not front.any():
+                continue
+
+            sq = np.square(f * cam[front, :2] / cam[front, 2:] + (cx, cy) - img[front]).sum()
+            sq_sum += sq * len(img) / front.sum()      # the RMS over the projected points, weighted by all points
+            n_pts += len(img)
 
         return float(np.sqrt(sq_sum / n_pts)) if n_pts else np.inf
 
@@ -370,6 +398,7 @@ def search_focal(
     g = (np.sqrt(5.0) - 1.0) / 2.0   # golden section
     a, b = hi - g * (hi - lo), lo + g * (hi - lo)
     rms_a, rms_b = rms_at(np.exp(a)), rms_at(np.exp(b))
+
     for _ in range(12):
         if rms_a < rms_b:
             hi, b, rms_b = b, a, rms_a
@@ -386,6 +415,8 @@ def search_focal(
         f_best, rms_best = float(focals[i]), float(rms[i])
 
     within = focals[rms <= (1.0 + FOCAL_SEARCH_TOLERANCE) * rms_best + FOCAL_SEARCH_ABS_SLACK]
+    if within.size == 0:    # minimum sharper than the grid's spacing
+        within = np.array([f_best])
 
     return {
         'f': f_best,
@@ -498,13 +529,13 @@ def calibrate_camera(
 
             errors = []
             for obj, img, r, t in zip(object_points_stack, image_points_stack, rvecs, tvecs):
-                T = compose_transform_matrix(xp.asarray(r.ravel()), xp.asarray(t.ravel()))
+                T = compose_transform_matrix(np.asarray(r.ravel()), np.asarray(t.ravel()))
 
                 reproj = project_full(
-                    points_world=xp.asarray(obj, dtype=xp.float64),
+                    points_world=np.asarray(obj, dtype=np.float64),
                     T_w2c=T,
-                    K=xp.asarray(K_new),
-                    D=xp.asarray(D_new.ravel()),
+                    K=np.asarray(K_new),
+                    D=np.asarray(D_new.ravel()),
                     distortion_model='fisheye'
                     )
 
@@ -600,7 +631,7 @@ def calibrate_camera(
                 fixed = slice(8, 9) if distortion_model == 'standard' else slice(9, 12)     # k3, or k4-k6
                 std_clean[fixed] = np.sqrt(Intrinsics.placeholder_variance)
 
-            std_clean = xp.asarray(std_clean)
+            std_clean = np.asarray(std_clean)
 
         # Error conversion:
         # OpenCV returns the Component RMS (divides by 2N), but we want the Euclidean RMS (divides by N)
@@ -610,8 +641,8 @@ def calibrate_camera(
         rms_euclidean_per_view = np.asarray(pve_opencv).ravel() * np.sqrt(2.0)
 
         # Package results
-        rvecs_xp = xp.asarray([r.squeeze() for r in rvecs])
-        tvecs_xp = xp.asarray([t.squeeze() for t in tvecs])
+        rvecs_xp = np.asarray([r.squeeze() for r in rvecs])
+        tvecs_xp = np.asarray([t.squeeze() for t in tvecs])
 
         poses_stack = compose_transform_matrix(rvecs_xp, tvecs_xp)
 

@@ -1,4 +1,3 @@
-from .backend import USE_JAX, xp
 from .ops import *
 from .transforms import *
 from .rotations import *

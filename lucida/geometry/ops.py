@@ -1,10 +1,43 @@
 from typing import Tuple, Union
-from .backend import xp, _tiny, jit
+import numpy as np
+
+
+_tiny = 1e-12
+_eps = 1e-8
+
+
+def align_batch_dims(target_ndim: int, arr, data_dims: int = 1, xp=np):
+    """
+    Reshapes 'arr' to broadcast against data with 'target_ndim' batch dimensions: singleton dimensions go between
+    the array's batch dims and its data dims.
+
+    Args:
+        target_ndim: The number of batch dimensions in the reference data (e.g. points)
+        arr: The parameter array (e.g. K, D, rvec)
+        data_dims: How many dimensions at the end of 'arr' are data (1 for vec, 2 for matrix)
+        xp: Array module (NumPy, or jax.numpy in the JAX kernels)
+    """
+    arr = xp.asarray(arr)
+    if arr.ndim == 0:
+        return arr
+
+    arr_batch_ndim = max(0, arr.ndim - data_dims)
+    pad_needed = target_ndim - arr_batch_ndim
+    if pad_needed <= 0:
+        return arr
+
+    # e.g. K (3, 3) against points (B, N, 2): (1, 1, 3, 3)
+    if data_dims == 0:
+        return arr.reshape(arr.shape + (1,) * pad_needed)
+
+    prefix = arr.shape[:-data_dims] if arr_batch_ndim > 0 else ()
+
+    return arr.reshape(prefix + (1,) * pad_needed + arr.shape[-data_dims:])
 
 
 def homogenize(
-        points: xp.ndarray
-) -> xp.ndarray:
+        points: np.ndarray
+) -> np.ndarray:
     """
     Converts Euclidean points to homogeneous coordinates by appending 1.
 
@@ -14,13 +47,13 @@ def homogenize(
     Returns:
         Homogeneous points (..., D+1)
     """
-    points = xp.asarray(points)
-    return xp.concatenate([points, xp.ones_like(points[..., :1])], axis=-1)
+    points = np.asarray(points)
+    return np.concatenate([points, np.ones_like(points[..., :1])], axis=-1)
 
 
 def dehomogenize(
-        points: xp.ndarray
-) -> xp.ndarray:
+        points: np.ndarray
+) -> np.ndarray:
     """
     Converts homogeneous coordinates to Euclidean by dividing by the last component.
 
@@ -30,19 +63,18 @@ def dehomogenize(
     Returns:
         Euclidean points (..., D)
     """
-    points = xp.asarray(points)
+    points = np.asarray(points)
     w_coord = points[..., -1:]
-    safe_w = xp.where(xp.abs(w_coord) < _tiny, _tiny, w_coord)
+    safe_w = np.where(np.abs(w_coord) < _tiny, _tiny, w_coord)
 
     # Divide the coordinate components (all but the last) by w
     return points[..., :-1] / safe_w
 
 
-@jit
 def normalize_vector(
-        v: xp.ndarray,
+        v: np.ndarray,
         axis: int = -1
-) -> xp.ndarray:
+) -> np.ndarray:
     """
     Normalizes vectors to unit length. Handles zero-vectors safely.
 
@@ -53,15 +85,14 @@ def normalize_vector(
     Returns:
         Unit vectors (..., D)
     """
-    norm = xp.linalg.norm(v, axis=axis, keepdims=True)
-    safe_norm = xp.where(norm < _tiny, 1.0, norm)
+    norm = np.linalg.norm(v, axis=axis, keepdims=True)
+    safe_norm = np.where(norm < _tiny, 1.0, norm)
     return v / safe_norm
 
 
-@jit
 def safe_det(
-        M: xp.ndarray
-) -> xp.ndarray:
+        M: np.ndarray
+) -> np.ndarray:
     """
     Determinant of a stack of square matrices, NaN (without a warning) for any matrix with a non-finite entry.
 
@@ -71,13 +102,12 @@ def safe_det(
     Returns:
         Determinants (...)
     """
-    finite = xp.all(xp.isfinite(M), axis=(-2, -1))
-    filled = xp.where(finite[..., None, None], M, xp.eye(M.shape[-1], dtype=M.dtype))
-    return xp.where(finite, xp.linalg.det(filled), xp.nan)
+    finite = np.all(np.isfinite(M), axis=(-2, -1))
+    filled = np.where(finite[..., None, None], M, np.eye(M.shape[-1], dtype=M.dtype))
+    return np.where(finite, np.linalg.det(filled), np.nan)
 
 
-@jit
-def skew_symmetric(v: xp.ndarray) -> xp.ndarray:
+def skew_symmetric(v: np.ndarray) -> np.ndarray:
     """
     Returns the skew-symmetric cross-product matrix of vector v.
     [0 -z  y]
@@ -90,21 +120,20 @@ def skew_symmetric(v: xp.ndarray) -> xp.ndarray:
     Returns:
         Skew-symmetric cross-product matrix (..., 3, 3)
     """
+    v = np.asarray(v)
     x, y, z = v[..., 0], v[..., 1], v[..., 2]
-    zeros = xp.zeros_like(x)
 
-    return xp.stack([
-        xp.stack([zeros, -z, y], axis=-1),
-        xp.stack([z, zeros, -x], axis=-1),
-        xp.stack([-y, x, zeros], axis=-1),
-    ], axis=-2)
+    S = np.zeros(v.shape[:-1] + (3, 3), dtype=v.dtype)
+    S[..., 0, 1], S[..., 0, 2] = -z, y
+    S[..., 1, 0], S[..., 1, 2] = z, -x
+    S[..., 2, 0], S[..., 2, 1] = -y, x
+    return S
 
 
-@jit
 def intersect_rays(
-        ray_origins: xp.ndarray,
-        ray_directions: xp.ndarray
-) -> xp.ndarray:
+        ray_origins: np.ndarray,
+        ray_directions: np.ndarray
+) -> np.ndarray:
     """
     Finds the single 3D point that minimizes the sum of squared distances to a set of rays.
     Mathematically equivalent to the least-squares intersection.
@@ -118,31 +147,30 @@ def intersect_rays(
     """
 
     # Per-ray projection matrix onto the plane orthogonal to the direction
-    I = xp.eye(3)
+    I = np.eye(3)
 
     # Projections: I - v v.T
-    P_i = I - xp.einsum('ci,cj->cij', ray_directions, ray_directions)
+    P_i = I - np.einsum('ci,cj->cij', ray_directions, ray_directions)
 
     # Sum of matrices: A = sum(P_i)
-    A = xp.sum(P_i, axis=0)  # (3, 3)
+    A = np.sum(P_i, axis=0)  # (3, 3)
 
     # RHS: b = sum(P_i @ origin)
-    b_vecs = xp.einsum('cij,cj->ci', P_i, ray_origins)
-    b = xp.sum(b_vecs, axis=0)  # (3,)
+    b_vecs = np.einsum('cij,cj->ci', P_i, ray_origins)
+    b = np.sum(b_vecs, axis=0)  # (3,)
 
     # Solve 3x3
     # lstsq makes it robust against parallel rays (singular A)
-    pt, _, _, _ = xp.linalg.lstsq(A, b, rcond=None)
+    pt, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
     return pt
 
 
-@jit
 def intersect_aabb(
-        ray_origins: xp.ndarray,
-        ray_directions: xp.ndarray,
-        aabb_min: xp.ndarray,
-        aabb_max: xp.ndarray
-) -> Tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+        ray_origins: np.ndarray,
+        ray_directions: np.ndarray,
+        aabb_min: np.ndarray,
+        aabb_max: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Slab method for AABB intersection. Supports batched rays.
 
@@ -158,8 +186,8 @@ def intersect_aabb(
         has_intersection: Boolean mask
     """
     # Safe inverse direction
-    is_zero = xp.abs(ray_directions) < _tiny
-    safe_dir = xp.where(is_zero, _tiny, ray_directions)
+    is_zero = np.abs(ray_directions) < _tiny
+    safe_dir = np.where(is_zero, _tiny, ray_directions)
     dir_inv = 1.0 / safe_dir
 
     # Broadcast AABB to rays
@@ -167,8 +195,8 @@ def intersect_aabb(
     t2 = (aabb_max - ray_origins) * dir_inv
 
     # Find entering and exiting planes
-    t_min = xp.max(xp.minimum(t1, t2), axis=-1)
-    t_max = xp.min(xp.maximum(t1, t2), axis=-1)
+    t_min = np.max(np.minimum(t1, t2), axis=-1)
+    t_max = np.min(np.maximum(t1, t2), axis=-1)
 
     has_intersection = t_min < t_max
 
@@ -177,22 +205,21 @@ def intersect_aabb(
     p_far = ray_origins + t_max[..., None] * ray_directions
 
     # Masking
-    nan_v = xp.full_like(p_near, xp.nan)
+    nan_v = np.full_like(p_near, np.nan)
     mask = has_intersection[..., None]
 
-    p_near = xp.where(mask, p_near, nan_v)
-    p_far = xp.where(mask, p_far, nan_v)
+    p_near = np.where(mask, p_near, nan_v)
+    p_far = np.where(mask, p_far, nan_v)
 
     return p_near, p_far, has_intersection
 
 
-@jit
 def intersect_ray_sphere(
-        ray_origins: xp.ndarray,
-        ray_directions: xp.ndarray,
-        sphere_center: xp.ndarray,
-        sphere_radius: Union[float, xp.ndarray]
-) -> Tuple[xp.ndarray, xp.ndarray, xp.ndarray]:
+        ray_origins: np.ndarray,
+        ray_directions: np.ndarray,
+        sphere_center: np.ndarray,
+        sphere_radius: Union[float, np.ndarray]
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Computes the intersection points of rays with a sphere.
 
@@ -210,17 +237,17 @@ def intersect_ray_sphere(
 
     v = ray_origins - sphere_center
 
-    a = xp.sum(ray_directions * ray_directions, axis=-1)
-    b = 2.0 * xp.sum(v * ray_directions, axis=-1)
-    c = xp.sum(v * v, axis=-1) - (sphere_radius ** 2)
+    a = np.sum(ray_directions * ray_directions, axis=-1)
+    b = 2.0 * np.sum(v * ray_directions, axis=-1)
+    c = np.sum(v * v, axis=-1) - (sphere_radius ** 2)
 
     discriminant = (b ** 2) - (4.0 * a * c)
 
     has_intersection = discriminant >= 0
 
-    sqrt_delta = xp.sqrt(xp.maximum(discriminant, 0.0))
+    sqrt_delta = np.sqrt(np.maximum(discriminant, 0.0))
 
-    safe_2a = xp.where(a < _tiny, 1.0, 2.0 * a)
+    safe_2a = np.where(a < _tiny, 1.0, 2.0 * a)
     inv_2a = 1.0 / safe_2a
 
     # Solutions for t
@@ -231,10 +258,10 @@ def intersect_ray_sphere(
     p1 = ray_origins + t1[..., None] * ray_directions
     p2 = ray_origins + t2[..., None] * ray_directions
 
-    nan_v = xp.full_like(p1, xp.nan)
+    nan_v = np.full_like(p1, np.nan)
     mask_exp = has_intersection[..., None]
 
-    p1_out = xp.where(mask_exp, p1, nan_v)
-    p2_out = xp.where(mask_exp, p2, nan_v)
+    p1_out = np.where(mask_exp, p1, nan_v)
+    p2_out = np.where(mask_exp, p2, nan_v)
 
     return p1_out, p2_out, has_intersection

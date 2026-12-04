@@ -6,10 +6,8 @@ calibration with bundle adjustment, from a board or from tracked points.
 ## Install
 
 ```bash
-pip install "lucida[jax] @ git+https://github.com/FlorentLM/lucida"
+pip install "lucida @ git+https://github.com/FlorentLM/lucida"
 ```
-
-The geometry code can run on JAX or pure NumPy. Bundle adjustment (multi-camera calibration) needs JAX.
 
 ## Using it as a library
 
