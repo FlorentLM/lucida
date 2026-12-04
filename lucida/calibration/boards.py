@@ -3,16 +3,16 @@ from typing import Optional, Union, Any, Tuple
 import cv2
 import numpy as np
 import rtoml
+from numpy.typing import ArrayLike
 
 
 class ChessBoard:
 
-    def __init__(
-            self,
-            rows: int,  # TODO: rows and cols should have nice default values
-            cols: int,
-            square_length: float,  # in real-life units (e.g. mm)
-            points: Optional[np.ndarray] = None   # measured or refined inner points, instead of the ideal grid
+    def __init__(self,
+        rows: int,
+        cols: int,
+        square_length: float,                  # in real-life units (e.g. mm)
+        points: Optional[ArrayLike] = None     # measured or refined inner points, instead of the ideal grid
     ):
 
         if rows < 2 or cols < 2:
@@ -36,7 +36,7 @@ class ChessBoard:
         self._N = self._object_points.shape[0]
         self._grid_points = self._object_points
         if points is not None:
-            self.object_points = points
+            self.object_points = np.array(points)
 
         # Board outer corners in 3D (these ones aren't detected)
         self._corners = np.array([
@@ -117,10 +117,12 @@ class ChessBoard:
         return self._object_points
 
     @object_points.setter
-    def object_points(self, points: np.ndarray):
+    def object_points(self, points: ArrayLike):
+
         points = np.asarray(points, dtype=np.float32)
         if points.shape != (self._N, 3) or not np.isfinite(points).all():
             raise ValueError(f"{type(self).__name__} has {self._N} inner points, expected finite ({self._N}, 3) points.")
+
         self._object_points = points
 
     @property
@@ -200,18 +202,17 @@ class ChessBoard:
 
 class CharucoBoard(ChessBoard):
 
-    def __init__(
-            self,
-            rows: int,
-            cols: int,
-            square_length: float,  # in real-life units (e.g. mm)
-            marker_size: int = 4,
-            margin: int = 1,
-            padding: int = 1,  # black margin inside the markers (i.e. OpenCV's borderBits)
-            marker_length: Optional[float] = None,  # override the derived marker length
-            legacy: bool = False,   # old OpenCV layout (pre-4.6)
-            first_id: int = 0,      # id of first marker (e.g. several boards from one dictionary)
-            points: Optional[np.ndarray] = None   # measured or refined inner points (not the ideal grid)
+    def __init__(self,
+        rows: int,
+        cols: int,
+        square_length: float,  # in real-life units (e.g. mm)
+        marker_size: int = 4,
+        margin: int = 1,
+        padding: int = 1,  # black margin inside the markers (i.e. OpenCV's borderBits)
+        marker_length: Optional[float] = None,  # override the derived marker length
+        legacy: bool = False,   # old OpenCV layout (pre-4.6)
+        first_id: int = 0,      # id of first marker (e.g. several boards from one dictionary)
+        points: Optional[ArrayLike] = None   # measured or refined inner points (not the ideal grid)
     ):
         super().__init__(rows, cols, square_length, points)
 
@@ -660,7 +661,3 @@ def generate_board_svg(
     svg_content.append('</svg>')
 
     return '\n'.join(svg_content)
-
-##
-
-board_test = CharucoBoard(rows=6, cols=5, square_length=1.5, marker_size=4)
