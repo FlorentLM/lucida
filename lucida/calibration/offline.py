@@ -257,12 +257,14 @@ def calibrate_intrinsics(
         frame_idx = 0
         try:
             while True:
+                if frame_idx % step != 0:
+                    if not reader.grab():
+                        break
+                    frame_idx += 1
+                    continue
                 ok, frames = reader.read()
                 if not ok:
                     break
-                if frame_idx % step != 0:
-                    frame_idx += 1
-                    continue
 
                 for i, tool in enumerate(tools):
 
@@ -370,12 +372,14 @@ def calibrate_extrinsics(
         frame_idx = 0
         try:
             while True:
+                if frame_idx % step != 0:
+                    if not reader.grab():
+                        break
+                    frame_idx += 1
+                    continue
                 ok, frames = reader.read()
                 if not ok:
                     break
-                if frame_idx % step != 0:
-                    frame_idx += 1
-                    continue
 
                 for cam_idx, frame in enumerate(frames):
                     cam = rig[cam_idx]
