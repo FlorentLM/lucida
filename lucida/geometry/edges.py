@@ -247,9 +247,6 @@ def refine(
                              clear=clear, iters=5 if last else 3, across=across)
         ok = np.asarray(ok) & sel
 
-        # Second pass loses the corner? keep first pass position
-        points = np.where(ok[:, None], np.asarray(X), np.where(first[:, None], points, np.nan) if last else points)
-        points = points.astype(np.float32)
-        first = ok
+        points = np.where(ok[:, None], np.asarray(X), np.nan if last else points).astype(np.float32)
 
     return points
