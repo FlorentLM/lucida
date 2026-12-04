@@ -1,4 +1,5 @@
-from typing import Tuple, Union
+from functools import reduce
+from typing import Tuple, Union, Optional
 import numpy as np
 
 
@@ -69,6 +70,56 @@ def dehomogenize(
 
     # Divide the coordinate components (all but the last) by w
     return points[..., :-1] / safe_w
+
+
+def finite_weights(
+        *points: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> Tuple[np.ndarray, ...]:
+    """
+    Weights of the points that are finite in every set (0 for the others),
+    (with non-finite points zeroed)
+
+    Args:
+        points: Point sets (..., N, D)
+        weights: Optional weights (..., N). If None, all = 1.0
+
+    Returns:
+        weights (..., N), and each point set
+    """
+    seen = reduce(np.logical_and, [np.isfinite(p).all(-1) for p in points])
+    w = np.where(seen, 1.0 if weights is None else np.asarray(weights, np.float64), 0.0)
+    return (w, *(np.where(seen[..., None], p, 0.0) for p in points))
+
+
+def gauss_newton(
+        J: np.ndarray,
+        r: np.ndarray,
+        weights: np.ndarray = None
+) -> np.ndarray:
+    """
+    Gauss-Newton step of a batch of least squares problems: solves (J^T W J + damping) step = J^T W r,
+    damping 1e-9 of the trace (rank-deficient problems stay solvable).
+    Problems with non-finite terms get a zero step.
+
+    Args:
+        J: Jacobians of the residuals (..., M, n)
+        r: Residuals (..., M)
+        weights: Optional weights of the residuals (..., M)
+
+    Returns:
+        The step to subtract from the parameters (..., n)
+    """
+    Jw = np.swapaxes(J if weights is None else J * weights[..., None], -1, -2)
+    H, g = Jw @ J, (Jw @ r[..., None])[..., 0]
+
+    eye = np.eye(H.shape[-1], dtype=H.dtype)
+    ok = np.isfinite(H).all(axis=(-1, -2)) & np.isfinite(g).all(axis=-1)
+    damping = 1e-9 * np.trace(H, axis1=-2, axis2=-1) + _tiny
+
+    H = np.where(ok[..., None, None], H + damping[..., None, None] * eye, eye)
+
+    return np.linalg.solve(H, np.where(ok[..., None], g, 0.0)[..., None])[..., 0]
 
 
 def normalize_vector(

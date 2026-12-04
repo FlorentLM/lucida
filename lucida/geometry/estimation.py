@@ -2,7 +2,7 @@ from typing import Tuple, Optional, Dict
 
 import numpy as np
 from scipy.spatial import ConvexHull
-from .ops import homogenize, safe_det, _tiny
+from .ops import homogenize, safe_det, finite_weights, gauss_newton, _tiny
 from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
@@ -26,14 +26,7 @@ def align_rigid(
         t: Translation vector (..., 3)
     """
 
-    # Handle weights / masks
-    if weights is None:
-        # only use points where both A and B are valid
-        valid_A = np.all(np.isfinite(points3d_A), axis=-1)
-        valid_B = np.all(np.isfinite(points3d_B), axis=-1)
-        weights = (valid_A & valid_B).astype(points3d_A.dtype)
-    else:
-        weights = weights.astype(points3d_A.dtype)
+    weights, points3d_A, points3d_B = finite_weights(points3d_A, points3d_B, weights=weights)
 
     # Normalize weights to sum to 1
     total_weight = np.sum(weights, axis=-1, keepdims=True)
@@ -106,13 +99,7 @@ def align_affine(
         t_vec: The translation vector (..., 3)
     """
 
-    # Weights
-    if weights is None:
-        valid_A = np.all(np.isfinite(points3d_A), axis=-1)
-        valid_B = np.all(np.isfinite(points3d_B), axis=-1)
-        weights = (valid_A & valid_B).astype(points3d_A.dtype)
-    else:
-        weights = weights.astype(points3d_A.dtype)
+    weights, points3d_A, points3d_B = finite_weights(points3d_A, points3d_B, weights=weights)
 
     # Broadcast weights for element-wise multiplication with coordinates
     # Weights need to be sqrt(w) for linear least squares design matrix
@@ -145,6 +132,101 @@ def align_affine(
     A_mat = np.swapaxes(A_mat_T, -1, -2)
 
     return A_mat, t_vec
+
+
+def align_homography(
+        points2d_A: np.ndarray,
+        points2d_B: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        iterations: int = 2
+) -> np.ndarray:
+    """
+    Estimate the homographies H mapping points A to points B (B ~ H A), least squares on the error in B:
+    normalised DLT then Gauss-Newton (same as cv2.findHomography with method 0)
+
+    Args:
+        points2d_A: Source points (..., M, 2)
+        points2d_B: Destination points (..., M, 2)
+        weights: Optional weights (..., M). Points that are not finite are ignored
+        iterations: Number of Gauss-Newton steps
+
+    Returns:
+        H: Homographies (..., 3, 3), NaN where fewer than 4 points or degenerate
+    """
+
+    shape = np.broadcast_shapes(
+        np.shape(points2d_A)[:-1],
+        np.shape(points2d_B)[:-1],
+        np.shape(weights) if weights is not None else ()
+    )
+
+    w, A, B = finite_weights(
+        np.broadcast_to(np.asarray(points2d_A, np.float64), shape + (2,)),
+        np.broadcast_to(np.asarray(points2d_B, np.float64), shape + (2,)),
+        weights=weights
+    )
+    n = np.maximum(w.sum(-1), _tiny)
+
+    def normalise(P):
+        """
+        Centred, unit RMS distance (Hartley)
+        """
+        c = (w[..., None] * P).sum(-2) / n[..., None]
+        s = np.sqrt((w * ((P - c[..., None, :]) ** 2).sum(-1)).sum(-1) / n)
+        s = np.where(s > _tiny, s, 1.0)
+        return (P - c[..., None, :]) / s[..., None, None], c, s
+
+    (x, cA, sA) = normalise(A)
+    (y, cB, sB) = normalise(B)
+
+    x = homogenize(x)
+    zero = np.zeros_like(x)
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+
+        # DLT: smallest eigenvector of A^T W A
+        rows = np.stack([
+            np.concatenate([x, zero, -y[..., :1] * x], -1),
+            np.concatenate([zero, x, -y[..., 1:] * x], -1)
+        ], -2)     # (..., M, 2, 9)
+
+        M = np.einsum('...m,...mai,...maj->...ij', w, rows, rows)
+        h = np.linalg.eigh(np.where(np.isfinite(M), M, 0.0))[1][..., 0]
+        h = h / h[..., 8:9]
+
+        # Gauss-Newton on error in B
+        for _ in range(iterations):
+            q = x @ h.reshape(shape[:-1] + (3, 3)).swapaxes(-1, -2)
+            iz = 1 / q[..., 2:]
+            r = q[..., :2] * iz - y
+
+            J = np.stack([
+                np.concatenate([x * iz, zero, -x[..., :2] * q[..., :1] * iz ** 2], -1),
+                np.concatenate([zero, x * iz, -x[..., :2] * q[..., 1:2] * iz ** 2], -1)
+            ], -2)
+
+            step = gauss_newton(
+                J=J.reshape(shape[:-1] + (-1, 8)),
+                r=r.reshape(shape[:-1] + (-1,)),
+                weights=np.repeat(w, 2, axis=-1)
+            )
+
+            h = h - np.concatenate([step, np.zeros_like(step[..., :1])], -1)
+
+    # Undo normalisations: H = T_B^-1 H_n T_A
+    def matrix(c, s, inverse=False):
+        T = np.zeros(shape[:-1] + (3, 3))
+        T[..., 0, 0] = T[..., 1, 1] = s if inverse else 1 / s
+        T[..., :2, 2] = c if inverse else -c / s[..., None]
+        T[..., 2, 2] = 1.0
+        return T
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        H = matrix(cB, sB, inverse=True) @ h.reshape(shape[:-1] + (3, 3)) @ matrix(cA, sA)
+        H = H / H[..., 2:3, 2:3]
+
+    ok = ((w > 0).sum(-1) >= 4) & np.isfinite(H).all((-1, -2))
+    return np.where(ok[..., None, None], H, np.nan)
 
 
 def weighted_median(
@@ -192,53 +274,26 @@ def weighted_median(
 def fill_missing_points(
         points3d: np.ndarray,
         points3d_theoretical: np.ndarray,
-        visibility_mask: Optional[np.ndarray] = None
+        weights: Optional[np.ndarray] = None
 ) -> np.ndarray:
     """
-    Fills in missing points in a cloud using a theoretical template.
-    Uses Weighted Least Squares (via Normal Equations) to align the template to visible points.
+    Fills in missing points in a cloud from a template: the template aligned to the seen points (affine, weighted
+    least squares) gives the others.
 
     Args:
-        points3d: Observed points (N, 3)
+        points3d: Observed points (N, 3), NaN where missing
         points3d_theoretical: Template points (N, 3)
-        visibility_mask: Optional visibility (N,). If None, inferred from points3d.
+        weights: Optional weights (N,), e.g. a visibility mask. Points that are not finite are not used
 
     Returns:
-        Completed point cloud (N, 3)
+        Completed point cloud (N, 3): the observed points where used, the aligned template elsewhere
     """
+    # TODO: This isn't used anymore, might remove
 
-    if visibility_mask is None:
-        visibility_mask = np.all(np.isfinite(points3d), axis=-1)
+    A, t = align_affine(points3d_theoretical, points3d, weights)
+    seen = finite_weights(points3d, points3d_theoretical, weights=weights)[0] > 0
 
-    mask = visibility_mask.astype(np.float32)
-
-    # Design matrix [X_th | 1]
-    A = homogenize(points3d_theoretical)  # (N, 4)
-
-    # We want to solve A * T = Y, but weighted by mask
-    # W is diagonal of mask
-    # Normal eq: (A.T W A) T = A.T W Y
-
-    # Multiply A and Y by sqrt(weights) (which is just mask (0 or 1) here)
-    # Broadcasting mask: (N, 1)
-    mask_col = mask[:, None]
-
-    A_weighted = A * mask_col
-    Y_weighted = points3d * mask_col
-
-    # Solve
-    AT_W_A = A_weighted.T @ A_weighted
-    AT_W_Y = A_weighted.T @ Y_weighted
-
-    # Regularize slightly
-    eps = 1e-6 * np.eye(4)
-    T = np.linalg.solve(AT_W_A + eps, AT_W_Y)  # (4, 3)
-
-    # Predict all
-    filled_all = A @ T
-
-    # Combine original and filled
-    return np.where(mask_col.astype(bool), points3d, filled_all)
+    return np.where(seen[..., None], points3d, points3d_theoretical @ np.swapaxes(A, -1, -2) + t[..., None, :])
 
 
 def translation_average(
@@ -258,6 +313,7 @@ def translation_average(
     Returns:
         The robustly averaged translation vector (3,)
     """
+    # TODO: This isn't used anymore, might remove
 
     M = tvec_stack.shape[0]
 
@@ -296,10 +352,7 @@ def quaternion_average(
         The averaged unit quaternion (4,)
     """
 
-    if weights is None:
-        # default to uniform, but mask out NaNs
-        valid = np.all(np.isfinite(q_stack), axis=-1)
-        weights = valid.astype(q_stack.dtype)
+    weights, q_stack = finite_weights(q_stack, weights=weights)
 
     # Normalise weights
     weights = weights / (np.sum(weights) + 1e-8)
@@ -359,15 +412,7 @@ def average_qtposes(
         valid: Boolean indicating if enough inliers were found to form a valid estimate
     """
 
-    # Clean data
-    finite_mask = np.all(np.isfinite(qt_stack), axis=1)
-    finite_mask = finite_mask.astype(np.float64)
-
-    if weights is not None:
-        weights = np.array(weights, dtype=np.float64)
-        weights_init = finite_mask * weights
-    else:
-        weights_init = finite_mask
+    weights_init, qt_stack = finite_weights(qt_stack, weights=weights)
 
     quats = qt_stack[:, :4]
     trans = qt_stack[:, 4:]

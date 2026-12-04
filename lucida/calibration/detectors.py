@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.calibration.calib_commons import Detection
-from lucida.geometry import edges
+from lucida.geometry import edges, align_homography, homogenize, dehomogenize
 
 if TYPE_CHECKING:
     from lucida.calibration.boards import CharucoBoard, ChessBoard
@@ -266,21 +266,26 @@ class CharucoDetector(ChessboardDetector):
         Square along the board's rows and columns at each seen corner (px, (N, 2, 2)), from a
         homography of the markers within 2 squares of it
         """
+        axes = np.full((len(points), 2, 2), np.nan)
 
-        known = [(self._markers_xy[i], c.reshape(4, 2).astype(np.float64))
-                 for c, i in zip(markers, np.ravel(ids)) if i in self._markers_xy]
+        known = [(self._markers_xy[i], c.reshape(4, 2)) for c, i in zip(markers, np.ravel(ids)) if i in self._markers_xy]
+        seen = np.flatnonzero(np.isfinite(points).all(-1))
+        if not known or not len(seen):
+            return axes
+
+        board_xy = np.stack([m for m, _ in known])      # (M, 4, 2)
+        image_xy = np.stack([c for _, c in known]).reshape(-1, 2)
+
+        corners = self._corners_xy[seen]
+
+        # One homography per corner (from marker points near it)
+        near = np.linalg.norm(board_xy.mean(1)[None] - corners[:, None], axis=-1) < 2 * self._square
+        H = align_homography(board_xy.reshape(-1, 2), image_xy, np.repeat(near, 4, axis=1))
 
         steps = self._square * np.array([[-1, 0], [1, 0], [0, -1], [0, 1]])
+        ends = dehomogenize(homogenize(corners[:, None] + steps) @ H.swapaxes(-1, -2))   # (K, 4, 2)
 
-        axes = np.full((len(points), 2, 2), np.nan)
-        for k in np.flatnonzero(np.isfinite(points).all(-1)):
-            near = [m for m in known if np.linalg.norm(m[0].mean(0) - self._corners_xy[k]) < 2 * self._square]
-            if near:
-                H, _ = cv2.findHomography(*(np.concatenate(m) for m in zip(*near)), 0)
-
-                if H is not None:
-                    ends = cv2.perspectiveTransform((self._corners_xy[k] + steps)[:, None], H)[:, 0]
-                    axes[k] = [(ends[1] - ends[0]) / 2, (ends[3] - ends[2]) / 2]
+        axes[seen] = np.stack([ends[:, 1] - ends[:, 0], ends[:, 3] - ends[:, 2]], 1) / 2
 
         return axes
 

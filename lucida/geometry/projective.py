@@ -10,7 +10,7 @@ Coordinate spaces:
 from typing import Tuple, Union, Optional
 import cv2
 import numpy as np
-from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, _tiny
+from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, finite_weights, gauss_newton, _tiny
 from .transforms import invert_intrinsics
 
 
@@ -578,25 +578,6 @@ def project_full(
     return norm_to_px(points_norm_dist, K)
 
 
-def homography_jacobian(
-        H: np.ndarray,
-        points: np.ndarray
-) -> np.ndarray:
-    """
-    Jacobian of a homography at points (its local affine part).
-
-    Args:
-        H: Homographies (..., 3, 3)
-        points: 2D points (..., 2)
-
-    Returns:
-        d(mapped point) / d(point) (..., 2, 2)
-    """
-    p = (H @ homogenize(points)[..., None])[..., 0]
-    u = dehomogenize(p)
-    return (H[..., :2, :2] - u[..., :, None] * H[..., 2:3, :2]) / p[..., 2:3, None]
-
-
 def project_linear(
         points_world: np.ndarray,
         T_w2c: np.ndarray,
@@ -871,17 +852,10 @@ def _triangulate_core(
     C = points2d.shape[0]
     original_shape = points2d.shape[1:-1]
 
-    pts_flat = points2d.reshape(C, -1, 2)
-    valid_observations = np.isfinite(pts_flat[..., 0])
+    w, points2d = finite_weights(points2d, weights=weights)
+    w, pts_flat = w.reshape(C, -1), points2d.reshape(C, -1, 2)
 
-    u = np.where(valid_observations, pts_flat[..., 0], 0.0)
-    v = np.where(valid_observations, pts_flat[..., 1], 0.0)
-
-    if weights is None:
-        w = valid_observations.astype(pts_flat.dtype)
-    else:
-        w_flat = np.asarray(weights).reshape(C, -1)
-        w = np.where(valid_observations, w_flat, 0.0)
+    u, v = pts_flat[..., 0], pts_flat[..., 1]
 
     # view count: if a weight is 0.0, it is treated it as not observed
     n_obs = np.sum((w > _tiny).astype(np.float32), axis=0)
@@ -937,11 +911,9 @@ def triangulate_rays(
     """
     C = points_norm.shape[0]
     original_shape = points_norm.shape[1:-1]
-    x = points_norm.reshape(C, -1, 2)
+    w, x = finite_weights(points_norm, weights=weights)
+    w, x = w.reshape(C, -1), x.reshape(C, -1, 2)
 
-    seen = np.isfinite(x[..., 0]) & np.isfinite(x[..., 1])
-    w = seen.astype(x.dtype) if weights is None else np.where(seen, np.asarray(weights).reshape(C, -1), 0.0)
-    x = np.where(seen[..., None], x, 0.0)
     n_obs = np.sum((w > _tiny).astype(np.float32), axis=0)
 
     R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
@@ -989,12 +961,11 @@ def refine_triangulation(
         Refined 3D points (..., 3). Point whose error did not decrease are returned unchanged.
     """
     C = points_norm.shape[0]
-    x = points_norm.reshape(C, -1, 2)
     X0 = points3d.reshape(-1, 3)
 
-    seen = np.isfinite(x[..., 0]) & np.isfinite(x[..., 1])
-    w = seen.astype(x.dtype) if weights is None else np.where(seen, np.asarray(weights).reshape(C, -1), 0.0)
-    x = np.where(seen[..., None], x, 0.0)
+    w, x = finite_weights(points_norm, weights=weights)
+    w, x = w.reshape(C, -1), x.reshape(C, -1, 2)
+
     scale = w[..., None] * (1.0 if focal is None else np.asarray(focal)[:, None, :])    # (C, N, 2) or (C, N, 1)
 
     finite = np.isfinite(X0).all(axis=-1)
@@ -1014,11 +985,7 @@ def refine_triangulation(
         J = np.stack([np.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
                       np.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)], axis=-2)     # (C, N, 2, 3), camera frame
         J = np.einsum('cnij,cjk->cnik', J, R) * scale[..., None]
-        H = np.einsum('cnij,cnik->njk', J, J)
-        g = np.einsum('cnij,cni->nj', J, r)
-        damping = 1e-9 * np.trace(H, axis1=-2, axis2=-1) + _tiny
-        H = H + damping[:, None, None] * np.eye(3, dtype=H.dtype)
-        X = X - np.linalg.solve(H, g[..., None])[..., 0]
+        X = X - gauss_newton(J.transpose(1, 0, 2, 3).reshape(len(X), -1, 3), r.transpose(1, 0, 2).reshape(len(X), -1))
 
     improved = (project(X)[2] ** 2).sum(axis=(0, 2)) <= (project(X_init)[2] ** 2).sum(axis=(0, 2))
     X = np.where((improved & finite)[:, None], X, X0)
@@ -1061,10 +1028,6 @@ def triangulate(
         K_exp = K[:, None, :, :]  # (C, 1, 3, 3) for broadcasting
         D_exp = D[:, None, :]     # (C, 1, D)
         points_norm = undistort_to_norm(points_dist, K_exp, D_exp, distortion_model)
-
-    if weights is None:
-        weights = np.isfinite(points_dist[..., 0]).astype(points_dist.dtype)
-    weights = weights.astype(np.float32)
 
     return triangulate_norm(points_norm, T_w2c, weights, np.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1), method)
 

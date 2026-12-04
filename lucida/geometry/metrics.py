@@ -1,7 +1,7 @@
 import numpy as np
 from typing import Optional, Dict, Union, Tuple
 from numpy.typing import ArrayLike
-from .ops import align_batch_dims, intersect_aabb, _tiny, _eps
+from .ops import align_batch_dims, intersect_aabb, finite_weights, _tiny, _eps
 from .projective import px_to_norm, px_to_ray, world_to_cam, cam_to_norm, norm_to_px
 
 
@@ -218,7 +218,7 @@ def reprojection_metrics(
     Args:
         points_observed: Observed 2D points (..., N, 2)
         points_reprojected: Reprojected 2D points (..., N, 2)
-        visibility_mask: Optional boolean mask (..., N)
+        visibility_mask: Optional mask (..., N) (or weights, only zeros matter)
         per_view_errors: Include 'rms_per_view' and 'mre_per_view'
         per_point_errors: Include 'mre_per_point', 'observation_count', 'std_per_point'
         return_residuals: Include 'residuals' (dx, dy)
@@ -229,15 +229,7 @@ def reprojection_metrics(
     Returns:
         Dictionary with 'rms', 'mre', and optional per-point/per-view metrics.
     """
-    # Determine validity
-    is_valid_observation = np.isfinite(points_observed[..., 0])
-    is_valid_projection = np.isfinite(points_reprojected[..., 0])
-    is_valid = is_valid_observation & is_valid_projection
-
-    if visibility_mask is not None:
-        final_mask = visibility_mask.astype(bool) & is_valid
-    else:
-        final_mask = is_valid
+    final_mask = finite_weights(points_observed, points_reprojected, weights=visibility_mask)[0] != 0
 
     # Calculate residuals
     diff = points_observed - points_reprojected
