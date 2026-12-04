@@ -541,12 +541,12 @@ def calibrate_camera(
 
                 errors.append(np.linalg.norm(np.asarray(reproj) - img.reshape(-1, 2), axis=-1))
 
-            pve_opencv = np.array([np.sqrt(np.mean(e ** 2)) for e in errors]) / np.sqrt(2.0)
-            component_rms = np.sqrt(np.mean(np.concatenate(errors) ** 2)) / np.sqrt(2.0)
+            rms_per_view = np.array([np.sqrt(np.mean(e ** 2)) for e in errors])
+            rms = np.sqrt(np.mean(np.concatenate(errors) ** 2))
 
         else:
-            (component_rms, K_new, D_new, rvecs, tvecs,
-             std_intr, _, pve_opencv) = cv2.calibrateCameraExtended(
+            (rms, K_new, D_new, rvecs, tvecs,
+             std_intr, _, rms_per_view) = cv2.calibrateCameraExtended(
                 objectPoints=object_points_stack,
                 imagePoints=image_points_stack,
                 imageSize=image_size_wh,
@@ -633,13 +633,6 @@ def calibrate_camera(
 
             std_clean = np.asarray(std_clean)
 
-        # Error conversion:
-        # OpenCV returns the Component RMS (divides by 2N), but we want the Euclidean RMS (divides by N)
-        # So: RMS_euclidean = RMS_component * sqrt(2)
-
-        rms_euclidean = component_rms * np.sqrt(2.0)
-        rms_euclidean_per_view = np.asarray(pve_opencv).ravel() * np.sqrt(2.0)
-
         # Package results
         rvecs_xp = np.asarray([r.squeeze() for r in rvecs])
         tvecs_xp = np.asarray([t.squeeze() for t in tvecs])
@@ -651,8 +644,8 @@ def calibrate_camera(
             K=K_new.squeeze(),
             D=D_new,
             poses=poses_stack,
-            rms_euclidean=rms_euclidean,
-            rms_per_view=rms_euclidean_per_view,
+            rms_euclidean=float(rms),
+            rms_per_view=np.asarray(rms_per_view, dtype=np.float64).ravel(),
             std_devs_intrinsics=std_clean
         )
 

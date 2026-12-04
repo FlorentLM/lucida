@@ -235,15 +235,14 @@ def cost_function(
         # (zero out invalid points immediately so they don't affect sums)
         sq_dist_per_point = jnp.sum(jnp.square(diff), axis=-1) * mask
 
-        # Component RMS: sqrt( Sum(dx^2 + dy^2) / 2N )
-        total_sse = jnp.sum(sq_dist_per_point)
-        comp_rms = jnp.sqrt(total_sse / (2.0 * N))
+        # Euclidean RMS: sqrt( Sum(dx^2 + dy^2) / N )
+        rms = jnp.sqrt(jnp.sum(sq_dist_per_point) / N)
 
         # MRE: Sum( sqrt(dx^2 + dy^2) ) / N
         # Note: sqrt(0) is 0, so invalid points add nothing to the sum
         mre = jnp.sum(jnp.sqrt(sq_dist_per_point)) / N
 
-        jax.debug.print("Component RMS: {x:.3f} px, MRE: {y:.3f} px", x=comp_rms, y=mre)
+        jax.debug.print("RMS: {x:.3f} px, MRE: {y:.3f} px", x=rms, y=mre)
         # ──────────────────────────────────────────────────────────────────────────────
 
     # Priors with covariance matrices (SRIM)

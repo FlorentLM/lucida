@@ -907,7 +907,7 @@ class MultiviewCalibrationTool:
         best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
 
         def noise_level(res: Dict) -> float:
-            per_view = np.asarray(res['rms_per_view'], dtype=np.float64)
+            per_view = np.asarray(res['rms_per_view'], dtype=np.float64) / np.sqrt(2.0)    # per axis
             noise = float(np.median(per_view[np.isfinite(per_view)])) if np.isfinite(per_view).any() else np.nan
             return noise if np.isfinite(noise) and noise > 0 else 1.0
 
@@ -964,7 +964,7 @@ class MultiviewCalibrationTool:
                 logger.info(
                     f"[BA] {label}: board points refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a "
                     f"square RMS (max {100 * moved.max() / square:.2f}%, was {100 * (1 / scale - 1):+.3f}%), "
-                    f"component RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
+                    f"RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
                 )
                 refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))
                 best = best[0] and ok, refined

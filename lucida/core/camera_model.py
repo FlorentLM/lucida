@@ -430,7 +430,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
             commit: If True, commit the stats to the internal stats dict
 
         Returns:
-            Dictionary with 'rms' (also aliased to 'rms_euclidean'), 'rms_component', 'mre',
+            Dictionary with 'rms' (Euclidean, also aliased to 'rms_euclidean'), 'mre',
             and optional per-point ('mre_per_point')
         """
 

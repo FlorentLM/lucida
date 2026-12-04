@@ -336,7 +336,7 @@ def run_bundle_adjustment(
     # Setup pretty progress report
     def status_formatter(match):
         rms, mre = match.groups()
-        return f"| Component RMS: {rms} px | MRE: {mre} px"
+        return f"| RMS: {rms} px | MRE: {mre} px"
 
     ls_verbose = 0 if silent else 2
     title_str = f'Stage: {title}' if title else 'Bundle Adjustment'
@@ -355,7 +355,7 @@ def run_bundle_adjustment(
                 stack.enter_context(
                     CallbackOutputStream(
                         bar,
-                        pattern=r"Component RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
+                        pattern=r"RMS: ([0-9\.]+) px, MRE: ([0-9\.]+) px",
                         refresh_rate=5,
                         formatter=status_formatter
                     )
@@ -409,7 +409,7 @@ def run_bundle_adjustment(
     n_valid = np.sum(valid_mask)
 
     if n_valid > 0:
-        rms = float(np.sqrt(np.sum(residual_norms_sq) / (2.0 * n_valid)))
+        rms = float(np.sqrt(np.sum(residual_norms_sq) / n_valid))
         mre = float(np.sum(np.sqrt(residual_norms_sq[valid_mask])) / n_valid)
     else:
         rms = np.inf
@@ -419,13 +419,13 @@ def run_bundle_adjustment(
     valid_per_view = valid_mask.sum(axis=(0, 2))
     sum_sq_per_view = residual_norms_sq.sum(axis=(0, 2))
     # TODO: this divide needs to be safe
-    rms_per_view = np.sqrt(sum_sq_per_view / (2.0 * np.maximum(valid_per_view, 1)))
+    rms_per_view = np.sqrt(sum_sq_per_view / np.maximum(valid_per_view, 1))
     rms_per_view = np.where(valid_per_view > 0, rms_per_view, np.inf)
 
     # Per-camera RMS
     valid_per_cam = valid_mask.sum(axis=(1, 2))
     sum_sq_per_cam = residual_norms_sq.sum(axis=(1, 2))
-    rms_per_camera = np.sqrt(sum_sq_per_cam / (2.0 * np.maximum(valid_per_cam, 1)))
+    rms_per_camera = np.sqrt(sum_sq_per_cam / np.maximum(valid_per_cam, 1))
     rms_per_camera = np.where(valid_per_cam > 0, rms_per_camera, np.inf)
 
     results = {

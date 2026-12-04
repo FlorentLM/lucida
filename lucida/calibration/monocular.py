@@ -278,11 +278,8 @@ class MonocularCalibrationTool:
 
                 self.camera.intrinsics.K = calib_results.K
                 self.camera.intrinsics.D = calib_results.D
-                self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
+                self.camera.intrinsics.rms = float(calib_results.rms_euclidean)    # over all points
                 self.camera.intrinsics.stats['rms_per_view'] = new_rms_per_view.tolist()
-
-                # Overall calibration quality
-                self.camera.intrinsics.rms = float(np.mean(new_rms_per_view))
 
                 if self.profile.monocular.std_inflation > 0 and std_devs is not None:
 

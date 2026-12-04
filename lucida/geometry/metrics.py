@@ -245,11 +245,8 @@ def reprojection_metrics(
 
     total_sse = np.sum(sq_diff_safe)
 
-    # Euclidean RMS (standard PnP metric)
+    # Euclidean RMS
     rms_euclidean = np.sqrt(total_sse / safe_total_count)
-
-    # Component RMS (OpenCV calibrateCamera metric, divisor is 2*N)
-    rms_component = np.sqrt(total_sse / (2.0 * safe_total_count))
 
     # Mean Reprojection Error
     mre = np.sum(dist_safe) / safe_total_count
@@ -262,14 +259,12 @@ def reprojection_metrics(
     has_data = total_count > 0
 
     rms_euclidean = np.where(has_data, rms_euclidean, np.inf)[()]
-    rms_component = np.where(has_data, rms_component, np.inf)[()]
     mre = np.where(has_data, mre, np.inf)[()]
     std = np.where(has_data, std, np.nan)[()]
 
     results = {
         'rms': rms_euclidean,
         'rms_euclidean': rms_euclidean,
-        'rms_component': rms_component,
         'mre': mre,
         'std': std
     }
