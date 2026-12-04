@@ -46,18 +46,18 @@ max_focal_std = 2        # Max std dev of focal length in monocular calibration,
 #   distortion_change: Coefficient values     outlier_scale: Cauchy loss scale in px (default 2.5)
 #   edge_weight: weight at the image corners (1 = uniform), edge_falloff: weight falloff exponent (default 2)
 
-[refine.from_scratch]        # No priors
+[refine.from_scratch]       # No priors
 label = "From scratch"
 shared_intrinsics = false
 edge_weight = 0.5
 edge_falloff = 4
-outlier_scale = 5.0        # rough start: tolerate larger residuals
-focal_change = 7           # ~100 px for f = 1500 px
+outlier_scale = 5.0         # For 1 px of noise. Rough start (tolerates large residuals)
+focal_change = 7            # ~100 px for f = 1500 px
 pp_change = 0.05
-distortion_change = 0.1
-rotation_change = 570      # loose extrinsics (finding the pose)
-position_change = 100
-solver_tolerance = 1e-6    # tighter than the default (1e-5)
+distortion_change = 0.1     # For 1 px of noise
+rotation_change = 570       # For 1 px of noise. Loose extrinsics (finding the pose)
+position_change = 100       # For 1 px of noise
+solver_tolerance = 1e-6     # tighter than the default (1e-5)
 
 [refine.trusted_intrinsics]  # With intrinsics prior
 label = "Pose estimation"

@@ -2,7 +2,7 @@
 Bundle adjustment: JAX cost function, sparse Levenberg-Marquardt solver and posterior covariance.
 """
 from .run import (
-    run_bundle_adjustment, SolverSettings, DEFAULT_TOLERANCE, QUICKMODE_TOLERANCE, SPARSE_JACOBIAN_THRESHOLD,
+    run_bundle_adjustment, SolverSettings, DEFAULT_TOLERANCE, SPARSE_JACOBIAN_THRESHOLD,
     DENSE_SOLVE_COST_LIMIT, MAX_UNINVERTIBLE_OBSERVED
 )
 from .kernel import cost_function, jax_residual_weights

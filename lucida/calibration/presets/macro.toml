@@ -55,13 +55,13 @@ label = "From scratch"
 shared_intrinsics = true
 edge_weight = 0.5
 edge_falloff = 4
-outlier_scale = 5.0        # Rough start: tolerate larger residuals
-focal_change = 0.6         # ~100 px from datasheet
-pp_change = 0.015          # Principal point near the centre
-distortion_change = 0.1
-rotation_change = 570      # Loose extrinsics (finding the pose)
-position_change = 700
-solver_tolerance = 1e-6    # Tighter than the default (1e-5)
+outlier_scale = 5.0         # For 1 px of noise. Rough start (tolerates large residuals)
+focal_change = 0.6          # ~100 px from datasheet
+pp_change = 0.015           # Principal point near the centre
+distortion_change = 0.1     # For 1 px of noise
+rotation_change = 570       # For 1 px of noise. Loose extrinsics (finding the pose)
+position_change = 700       # For 1 px of noise
+solver_tolerance = 1e-6     # Tighter than the default (1e-5)
 
 [refine.trusted_intrinsics]  # With intrinsics prior
 label = "Pose estimation"

@@ -23,7 +23,7 @@ from lucida.jaxconf import jax, jnp, jit
 from .kernel import cost_function, jax_residual_weights
 from .priors import PriorInfo
 from .layout import ParameterLayout, scene_scale
-from .solver import color_jacobian_columns, sparse_least_squares
+from .solver import color_jacobian_columns, sparse_least_squares, JacobianPattern, CompressedJacobian
 from .posterior import covariance_from_jacobian
 
 if TYPE_CHECKING:
@@ -31,13 +31,15 @@ if TYPE_CHECKING:
 
 
 DEFAULT_TOLERANCE = 1e-5
-QUICKMODE_TOLERANCE = 1e-4
 
 SPARSE_JACOBIAN_THRESHOLD = 2.5e8  # Size of J (2.5e8 float32 = 1 GB)
 DENSE_SOLVE_COST_LIMIT = 5e8       # jacobian_mode='auto' goes sparse above this
 
 # Fraction of points allowed beyond the distortion model's fold (these points can't be undistorted)
 MAX_UNINVERTIBLE_OBSERVED = 0.01
+
+# Jacobian patterns of the last layouts (successive BAs can share one)
+_patterns: Dict[tuple, JacobianPattern] = {}
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,6 @@ def run_bundle_adjustment(
         - uninvertible_image_fraction: Fraction of image (border) beyond the distortion model's fold.
         - uninvertible_points_fraction: Fraction of observed points beyond the distortion model's fold.
     """
-
 
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
@@ -291,9 +292,24 @@ def run_bundle_adjustment(
             nb_residuals * nb_params ** 2 > DENSE_SOLVE_COST_LIMIT or nb_residuals * nb_params > SPARSE_JACOBIAN_THRESHOLD))
 
     if use_sparse:
-        # One forward pass (JVP) per colour, re scattered after
-        S = layout.sparsity(prior_info)
-        colors = color_jacobian_columns(S)
+        # One forward pass (JVP) per colour
+        key = (
+            layout.key,
+            prior_info.extrinsics_srim is not None,
+            prior_info.intrinsics_srim is not None,
+            prior_info.points_mean is not None
+        )
+        pattern = _patterns.get(key)
+
+        if pattern is None:
+            S = layout.sparsity(prior_info)
+            pattern = JacobianPattern(layout, S, color_jacobian_columns(S))
+
+            if len(_patterns) >= 4:
+                _patterns.pop(next(iter(_patterns)))
+            _patterns[key] = pattern
+
+        colors = pattern.colors
         nb_colors = int(colors.max()) + 1 if len(colors) else 0
 
         seeds_np = np.zeros((nb_colors, layout.size), dtype=np.float32)
@@ -308,14 +324,8 @@ def run_bundle_adjustment(
         def compressed_jac(x):
             return jax.vmap(lambda v: jax.jvp(cost_fn_jac, (x,), (v,))[1])(seeds)  # (nb_colors, nb_residuals)
 
-        S_indices, S_indptr = S.indices, S.indptr
-        entry_rows = np.repeat(np.arange(S.shape[0]), np.diff(S_indptr))
-        entry_colors = colors[S_indices]
-
         def jac_wrapped(x):
-            J_compressed = np.asarray(compressed_jac(jnp.asarray(x, dtype=jnp.float32)))
-            data = J_compressed[entry_colors, entry_rows].astype(np.float64)
-            return csr_matrix((data, S_indices, S_indptr), shape=S.shape)
+            return CompressedJacobian(pattern, np.asarray(compressed_jac(jnp.asarray(x, dtype=jnp.float32))))
 
     else:
         jac_fn_jitted = jit(jax.jacfwd(partial(cost_fn, layout=layout)))
@@ -438,7 +448,7 @@ def run_bundle_adjustment(
 
     # Jacobian at the solution and posterior covariance
     try:
-        J = jac_wrapped(res.x)
+        J = jac_wrapped(res.x).tocsr() if use_sparse else jac_wrapped(res.x)
         results['jacobian'] = csr_matrix(J)
         full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(
             res, J, layout,

@@ -14,7 +14,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
-    run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE, QUICKMODE_TOLERANCE
+    run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
 )
 from lucida.calibration.calib_commons import solve_pnp, plausible_intrinsics, CoverageMonitor, Detection
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
@@ -568,15 +568,13 @@ class MultiviewCalibrationTool:
 
         return prior_cov_intr, prior_cov_extr
 
-    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False, quick: bool = False) -> bool:
+    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False) -> bool:
         """
         Runs Bundle Adjustment.
 
         Args:
             trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior.
             trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
-            quick: If True, use a relaxed solver tolerance (e.g. for a preview, not for a final calibration).
-                   (ignored if using a refine() scenario that sets solver_tolerance)
 
         Returns:
             True if the result was kept. Otherwise the rig, the board (and the tool) are left unchanged.
@@ -656,7 +654,7 @@ class MultiviewCalibrationTool:
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 initial_K = np.array(self.rig.K)    # reference for the plausibility guard
 
-                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr, quick)
+                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr)
                 if not success:
                     logger.warning("[BA] The bundle adjustment reported failure/no-convergence.")
 
@@ -822,7 +820,7 @@ class MultiviewCalibrationTool:
 
         return give_up(f"Not enough memory for the bundle adjustment, even with {self._min_samples} samples.")
 
-    def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr, quick: bool) -> Tuple[bool, Dict]:
+    def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr) -> Tuple[bool, Dict]:
         """
         Bundle adjustment for one refine() scenario.
         """
@@ -840,9 +838,7 @@ class MultiviewCalibrationTool:
         if scenario.shared_intrinsics:
             sigma_f, sigma_c = sigma_f.mean(), sigma_c.mean()
 
-        tolerance = scenario.solver_tolerance
-        if tolerance is None:
-            tolerance = QUICKMODE_TOLERANCE if quick else DEFAULT_TOLERANCE
+        tolerance = scenario.solver_tolerance if scenario.solver_tolerance is not None else DEFAULT_TOLERANCE
 
 
         common = dict(
@@ -857,16 +853,10 @@ class MultiviewCalibrationTool:
             fix_object_poses=scenario.fix_object_poses,
             fix_aspect_ratio=scenario.fix_aspect_ratio,
             shared_intrinsics=scenario.shared_intrinsics,
-            settings=SolverSettings(
-                edge_weight=scenario.edge_weight,
-                edge_falloff=scenario.edge_falloff,
-                outlier_scale=scenario.outlier_scale,
-                tolerance=tolerance,
-                max_evaluations=scenario.solver_max_evaluations
-            ),
             bounds=self.profile.distortion_bounds,
         )
 
+        # Priors and outlier scale given for 1 px of noise: with s px (from an earlier solve), sigmas / s, scale * s
         def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0) -> dict:
 
             synth_extr, synth_intr = synthetic_prior_covariances(
@@ -883,20 +873,25 @@ class MultiviewCalibrationTool:
 
             cov_intr = synth_intr
 
-            if fit_model == model:
+            # the rig's covariance if usable (same shape and f and pp estimated)
+            if (fit_model == model and prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
+                    and valid_prior(prior_intr)):
+                cov_intr = np.asarray(prior_intr, dtype=np.float64)
 
-                # the rig's covariance if usable (same shape and f and pp estimated)
-                if (prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
-                        and valid_prior(prior_intr)):
-                    cov_intr = np.asarray(prior_intr, dtype=np.float64) / noise ** 2
-
-            cov_extr = np.asarray(prior_extr, dtype=np.float64) / noise ** 2 if prior_extr is not None else synth_extr
+            cov_extr = np.asarray(prior_extr, dtype=np.float64) if prior_extr is not None else synth_extr
 
             return dict(
                 **common, **start,
+                settings=SolverSettings(
+                    edge_weight=scenario.edge_weight,
+                    edge_falloff=scenario.edge_falloff,
+                    outlier_scale=scenario.outlier_scale * noise,
+                    tolerance=tolerance,
+                    max_evaluations=scenario.solver_max_evaluations
+                ),
+                covariance_intrinsics=cov_intr / noise ** 2,
+                covariance_extrinsics=cov_extr / noise ** 2,
                 distortion_model=fit_model,
-                covariance_intrinsics=cov_intr,
-                covariance_extrinsics=cov_extr,
                 title=title
             )
 
@@ -917,10 +912,10 @@ class MultiviewCalibrationTool:
             return noise if np.isfinite(noise) and noise > 0 else 1.0
 
         if nested:
-            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label)
+            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label,
+                                                 noise=noise_level(best[1]))
 
-        # Rig's covariances are in the parameters' units, and reprojection residuals are in px
-        # With a noise of s px, priors are loosened by 1/s (s: residual level of the first solve, median over the views)
+        # Again with the priors scaled to the noise
         elif prior_intr is not None or prior_extr is not None:
             res = best[1]
             best = run_bundle_adjustment(
@@ -930,15 +925,16 @@ class MultiviewCalibrationTool:
 
         # A printed board is rarely the ideal grid: refine points in its plane
         square = self.calibration_board.square_length
-        tolerance = self.profile.multiview.board_tolerance / 100 * square
-        if tolerance > 0:
+        board_tolerance = self.profile.multiview.board_tolerance / 100 * square
+        if board_tolerance > 0:
             res = best[1]
             D = np.asarray(res['D_opt'], dtype=np.float64)
             fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
             noise = noise_level(res)
 
             args = ba_args(fit_model, self._continue_from(res), f'{label} (board)', noise=noise)
-            args.update(fix_object_points=False, object_points_std=np.array([tolerance, tolerance, 0.0]) / noise)
+            args.update(fix_object_points=False,
+                        object_points_std=np.array([board_tolerance, board_tolerance, 0.0]) / noise)
             ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
 
             if refined['rms'] < res['rms']:
@@ -1011,7 +1007,7 @@ class MultiviewCalibrationTool:
         return best
 
     def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], shared_intrinsics: bool,
-                                 label: str) -> Tuple[bool, Dict]:
+                                 label: str, noise: float) -> Tuple[bool, Dict]:
         """
         From a simple-model fit, fits the rig's model and keeps its extra coefficients only if they pass a BIC test
         (otherwise they stay at 0): fitted from a rough start, they can land in a wrong minimum that reprojects well.
@@ -1020,14 +1016,15 @@ class MultiviewCalibrationTool:
         success, simple = best
         polished = run_bundle_adjustment(
             D=np.asarray(simple['D_opt'], dtype=np.float64),
-            **ba_args('simple', self._continue_from(simple), f'{label} (simple model)')
+            **ba_args('simple', self._continue_from(simple), f'{label} (simple model)', noise=noise)
         )
         if polished[1]['cost'] <= simple['cost']:
             success, simple = polished
 
         nb_extra = np.asarray(self.rig.D).shape[-1] - 4
         D_padded = np.pad(np.asarray(simple['D_opt'], dtype=np.float64), ((0, 0), (0, nb_extra)))
-        full = run_bundle_adjustment(D=D_padded, **ba_args(model, self._continue_from(simple), f'{label} ({model} model)'))
+        full = run_bundle_adjustment(D=D_padded, **ba_args(model, self._continue_from(simple), f'{label} ({model} model)',
+                                                           noise=noise))
 
         # BIC: relative cost gain must beat log(nb_observations) per extra parameter
         nb_obs = 2 * np.count_nonzero(np.asarray(self._ba_visibility))

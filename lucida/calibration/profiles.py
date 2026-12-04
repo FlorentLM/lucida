@@ -22,7 +22,7 @@ class RefineSettings:
     edge_weight: float = 1.0
     edge_falloff: float = 2.0
 
-    # Scale of the Cauchy loss in px: residuals above it count as outliers
+    # Cauchy loss scale for 1 px of noise: residuals above it count as outliers
     # (rough start scenarios generally need more than this default)
     outlier_scale: float = 2.5
     shared_intrinsics: bool = False
@@ -34,7 +34,7 @@ class RefineSettings:
 
     # Solver params
     solver_max_evaluations: int = 500
-    solver_tolerance: Optional[float] = None  # None = default (or quick mode) tolerance
+    solver_tolerance: Optional[float] = None  # None = default tolerance
 
     # Optional label for progress/log output
     label: Optional[str] = None

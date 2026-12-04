@@ -87,6 +87,17 @@ class ParameterLayout:
             offset += size
         self.size = offset
 
+    @property
+    def key(self) -> tuple:
+        """
+        Everything the structure (sparsity) depends on.
+        """
+        return (
+            self.nb_cams, self.nb_frames, self.nb_points, self.size, self.origin_cam_idx, self.distortion_model,
+            self.fix_intrinsics, self.fix_extrinsics, self.fix_object_points, self.fix_object_poses,
+            self.fix_aspect_ratio, self.shared_intrinsics, tuple((k, b.start, b.stop) for k, b in self.blocks.items())
+        )
+
     def __contains__(self, block: str) -> bool:
         return block in self.blocks
 
