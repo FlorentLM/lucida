@@ -51,7 +51,7 @@ class MultiviewSample:
     T_o2c: np.ndarray            # Poses in those cameras (C, 4, 4)
     image_points: np.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
     rms: float = np.inf          # RMS against the rig when sample was taken
-    cells: Optional[List[np.ndarray]] = None   # Coverage grid cells of each camera's points
+    cells: Optional[np.ndarray] = None   # Coverage grid cells of its points (index across all cameras' grids)
 
     @property
     def visibility_mask(self) -> np.ndarray:
@@ -322,15 +322,12 @@ class MultiviewCalibrationTool:
         Samples of a camera pair that shares protected_links samples or fewer are kept.
         """
         samples = self._samples_stack
-        grids = [monitor.grid.ravel() for monitor in self.coverage_monitors]
-        offsets = np.cumsum([0] + [g.size for g in grids])
+        grids = np.concatenate([monitor.grid.ravel() for monitor in self.coverage_monitors])
 
         # Gain brought by each sample: sum over the sample's cells of 1 / (samples covering the cell)
-        cells = [(i, offsets[c] + cl) for i, s in enumerate(samples) for c, cl in zip(s.cam_indices, s.cells)]
-        owner = np.repeat([i for i, _ in cells], [len(cl) for _, cl in cells])
-        flat = np.concatenate([cl for _, cl in cells])
-        weights = 1.0 / np.maximum(np.concatenate(grids)[flat], 1)
-        gain = np.round(np.bincount(owner, weights=weights, minlength=len(samples)), 9)
+        flat = np.concatenate([s.cells for s in samples])
+        owner = np.repeat(np.arange(len(samples)), [len(s.cells) for s in samples])
+        gain = np.round(np.bincount(owner, weights=1.0 / np.maximum(grids[flat], 1), minlength=len(samples)), 9)
         rms = np.array([s.rms for s in samples], dtype=np.float64)
 
         # Protected: weakest pair link of the sample's cameras (one test per camera subset)
@@ -338,11 +335,11 @@ class MultiviewCalibrationTool:
         if self._protected_links > 0:
             weak = {}
             for i, s in enumerate(samples):
-                key = tuple(int(c) for c in s.cam_indices)
+                key = np.asarray(s.cam_indices).tobytes()
                 if key not in weak:
-                    cams = np.asarray(key)
+                    cams = np.asarray(s.cam_indices)
                     counts = self._link_counts[np.ix_(cams, cams)]
-                    weak[key] = len(key) >= 2 and counts[~np.eye(len(cams), dtype=bool)].min() <= self._protected_links
+                    weak[key] = len(cams) >= 2 and counts[~np.eye(len(cams), dtype=bool)].min() <= self._protected_links
                 protected[i] = weak[key]
 
         # Least gain, then worst rms, then oldest
@@ -470,10 +467,9 @@ class MultiviewCalibrationTool:
         self._store_sample(sample)
 
     def _store_sample(self, sample: MultiviewSample):
-        sample.cells = [
-            self.coverage_monitors[c].cells(np.asarray(sample.image_points[i]))
-                for i, c in enumerate(sample.cam_indices)
-        ]
+        offsets = np.cumsum([0] + [monitor.grid.size for monitor in self.coverage_monitors])
+        sample.cells = np.concatenate([offsets[c] + self.coverage_monitors[c].cells(np.asarray(sample.image_points[i]))
+                                       for i, c in enumerate(sample.cam_indices)])
 
         self._samples_stack.append(sample)
         self._update_monitors(sample, remove=False)
