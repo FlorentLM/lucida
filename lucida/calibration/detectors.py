@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 class ChessboardDetector:
     """
     Detects standard chessboard corners in images.
-    This class is stateless.
     """
+
     def __init__(self, board: 'ChessBoard', downsample_size: int = 480):
         self._board = board
 
@@ -143,7 +143,7 @@ class ChessboardDetector:
             frame: image data (grayscale or RGB)
             refine_points: False: fast detection on downsampled image.
                            'subpix': OpenCV's cornerSubPix, with retries at higher resolution if needed.
-                           'edges' (or True): also where the edges of the squares cross (most accurate refinement)
+                           'edges' (or True): where the edges of the squares cross (most accurate refinement)
 
         Returns:
             success (bool): Board was found
@@ -213,12 +213,12 @@ class ChessboardDetector:
 class CharucoDetector(ChessboardDetector):
     """
     Detects ChArUco board corners in images.
-    This class is stateless.
     """
+
     def __init__(self, board: 'CharucoBoard'):
         super().__init__(board)
-        self._board = board
 
+        self._board = board
         self._board_opencv = board.to_opencv()
 
         # White margin between a square edge and the marker (fraction of the square)
@@ -227,14 +227,16 @@ class CharucoDetector(ChessboardDetector):
         # Corners and markers on the board (for corners with unseen neighbours)
         self._square = self._board_opencv.getSquareLength()
         self._corners_xy = np.asarray(self._board_opencv.getChessboardCorners(), np.float64)[:, :2]
-        self._markers_xy = {int(i): np.asarray(m, np.float64)[:, :2]
-                            for i, m in zip(np.ravel(self._board_opencv.getIds()), self._board_opencv.getObjPoints())}
+        self._markers_xy = {
+            int(i): np.asarray(m, np.float64)[:, :2]
+                for i, m in zip(np.ravel(self._board_opencv.getIds()), self._board_opencv.getObjPoints())
+        }
 
         self._detector_parameters = cv2.aruco.DetectorParameters()
         self._detector_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
 
         self._cv_detector = cv2.aruco.ArucoDetector(
-            self._board_opencv.getDictionary(),
+            dictionary=self._board_opencv.getDictionary(),
             detectorParams=self._detector_parameters
         )
 
