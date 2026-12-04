@@ -189,12 +189,14 @@ class ChessBoard:
         Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
 
     @classmethod
-    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard']:
-        """Loads a ChessBoard or CharucoBoard from a TOML file (type is read from the file)."""
+    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard', 'AprilGrid']:
+        """Loads a ChessBoard, CharucoBoard or AprilGrid from a TOML file (type is read from the file)."""
         data = rtoml.load(Path(path))
         board_type = data.get('type', 'chess')
         if board_type == 'charuco':
             return CharucoBoard.from_dict(data)
+        if board_type == 'aprilgrid':
+            return AprilGrid.from_dict(data)
         if board_type == 'chess':
             return ChessBoard.from_dict(data)
         raise ValueError(f"Unknown board type '{board_type}'")
@@ -297,6 +299,327 @@ class CharucoBoard(ChessBoard):
             legacy=data.get('legacy', False),
             first_id=data.get('first_id', 0),
             points=data.get('points'),
+        )
+
+
+class AprilGrid:
+    """
+    A grid of AprilTags (tag_spacing x tag_size apart), with small black squares at each junction of
+    tag corners.
+
+    Grid is numbered row-major from the bottom-left, with tag 0 at the bottom-left and ids row-major:
+
+        12-----13  14-----15
+        | tag 2 |  | tag 3 |
+        8-------9  10-----11
+        4-------5  6-------7
+        | tag 0 |  | tag 1 |
+        0-------1  2-------3
+    """
+
+    def __init__(self,
+        rows: int,      # tags
+        cols: int,
+        tag_size: float,            # edge to edge of the black border, in real-life units (e.g. mm)
+        tag_spacing: float = 0.3,   # gap between tags, as ratio of tag size
+        family: str = '36h11',
+        first_id: int = 0,
+        corner_squares: bool = True,          # Whether there are black squares at the junctions
+        points: Optional[ArrayLike] = None    # Measured or refined points, instead of the ideal grid
+    ):
+
+        if rows < 1 or cols < 1 or rows * cols < 2:
+            raise ValueError(f'{type(self).__name__} needs at least 2 tags.')
+
+        if tag_size <= 0 or tag_spacing <= 0:
+            raise ValueError('tag_size and tag_spacing must be positive.')
+
+        self.rows = rows
+        self.cols = cols
+
+        self.tag_size = tag_size
+        self.tag_spacing = tag_spacing
+
+        self.family = family.lower().lstrip('t')    # 't36h11' or '36h11'
+
+        self.first_id = first_id
+        self.corner_squares = corner_squares
+
+        self.dict_name = f'DICT_APRILTAG_{self.family}'
+
+        if not hasattr(cv2.aruco, self.dict_name):
+            raise ValueError(f"Unknown AprilTag family '{family}'.")
+
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, self.dict_name))
+
+        if first_id + rows * cols > len(self.aruco_dict.bytesList):
+            raise ValueError(f"{self.dict_name} has {len(self.aruco_dict.bytesList)} tags, the grid needs ids "
+                             f"{first_id}-{first_id + rows * cols - 1}.")
+
+        self.border_bits = 2    # black border around the tag's bits
+        self.tag_bits = self.aruco_dict.markerSize + 2 * self.border_bits
+
+        # Tag corners, from the bottom-left, with y down
+        step = (1 + tag_spacing) * tag_size
+
+        c = np.arange(2 * cols)
+        r = np.arange(2 * rows)
+
+        xx = c // 2 * step + c % 2 * tag_size
+        yy = (rows - 1) * step + tag_size - (r // 2 * step + r % 2 * tag_size)
+        xx, yy = np.meshgrid(xx, yy)
+
+        self._grid_points = np.stack((xx, yy, np.zeros_like(xx)), axis=-1).reshape(-1, 3).astype(np.float32)
+        self._object_points = self._grid_points
+        self._N = len(self._grid_points)
+
+        if points is not None:
+            self.object_points = np.array(points)
+
+        # Point indices of each tag's corners in OpenCV order (top-left, top-right, bottom-right,
+        # bottom-left of its marker image, which is the printed tag turned by 180 degrees)
+        tags = np.arange(rows * cols)
+        base = tags // cols * 4 * cols + tags % cols * 2
+
+        self.tag_corner_ids = np.stack([base + 1, base, base + 2 * cols, base + 2 * cols + 1], axis=1)
+
+        self._width_world = float(cols * tag_size + (cols - 1) * tag_spacing * tag_size)
+        self._height_world = float(rows * tag_size + (rows - 1) * tag_spacing * tag_size)
+        self._diagonal_world = float(np.hypot(self._width_world, self._height_world))
+
+    def __repr__(self) -> str:
+        return (
+            f"<{self.__class__.__name__} {self.rows}x{self.cols} tags {self.family}"
+            f" (dims=[{self.width:.2f}, {self.height:.2f}], tags={self.tag_size:.2f},"
+            f" spacing={self.tag_spacing:g}{f', first_id={self.first_id}' if self.first_id else ''})>"
+        )
+
+    @property
+    def shape(self):
+        return self.rows, self.cols
+
+    @property
+    def dimensions(self) -> Tuple[float, float]:
+        return self.width, self.height
+
+    @property
+    def object_points(self) -> np.ndarray:
+        """
+        Tag corners in object-local space (X, Y, Z=0): ideal grid, unless measured or refined.
+        """
+        return self._object_points
+
+    @object_points.setter
+    def object_points(self, points: ArrayLike):
+
+        points = np.asarray(points, dtype=np.float32)
+        if points.shape != (self._N, 3) or not np.isfinite(points).all():
+            raise ValueError(f"{type(self).__name__} has {self._N} points, expected finite ({self._N}, 3) points.")
+
+        self._object_points = points
+
+    @property
+    def is_grid(self) -> bool:
+        return self._object_points is self._grid_points
+
+    @property
+    def corner_points(self) -> np.ndarray:
+        """Outer corners of the tag area (X, Y, Z=0)."""
+        return np.array([[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]], dtype=np.float32) * [self.width, self.height, 0]
+
+    @property
+    def points_count(self) -> int:
+        return self._N
+
+    @property
+    def square_length(self) -> float:
+        """Board's scale for tolerances expressed per square."""
+        return self.tag_size
+
+    @property
+    def width(self) -> float:
+        return self._width_world
+
+    @property
+    def height(self) -> float:
+        return self._height_world
+
+    @property
+    def diagonal(self) -> float:
+        return self._diagonal_world
+
+    def get_detector(self):
+        from lucida.calibration.detectors import AprilGridDetector
+        return AprilGridDetector(self)
+
+    def tag_image(self, i: int, bit_px: int = 1) -> np.ndarray:
+        """
+        Tag i as printed (with its black border).
+        """
+        side = self.tag_bits * bit_px
+        img = self.aruco_dict.generateImageMarker(self.first_id + i, side, borderBits=self.border_bits)
+        return np.ascontiguousarray(np.rot90(img, 2))
+
+    def _layout(self) -> Tuple[list, list, float]:
+        """
+        Black tag and corner square rectangles (x, y of the top-left, side) in a y-down page frame, and the margin
+        """
+        t, s = self.tag_size, self.tag_spacing * self.tag_size
+        margin = s if self.corner_squares else 0.0
+        step = t + s
+
+        tags, squares = [], []
+        for i in range(self.rows * self.cols):
+            x = margin + i % self.cols * step
+            y = margin + (self.rows - 1 - i // self.cols) * step    # tag 0 at the bottom
+            tags.append((x, y, t))
+
+            if self.corner_squares:
+                squares += [(x - s, y - s, s), (x + t, y - s, s), (x + t, y + t, s), (x - s, y + t, s)]
+
+        return tags, list(dict.fromkeys(squares)), margin
+
+    def to_array(self, bit_px: int = 10, quiet_zone: Optional[float] = None) -> np.ndarray:
+        """
+        Renders the board with bit_px pixels per tag bit.
+            quiet_zone: white margin around the board, in tag sizes (default: one tag spacing)
+        """
+
+        unit = self.tag_bits * bit_px / self.tag_size     # px per world unit
+        quiet = (self.tag_spacing if quiet_zone is None else quiet_zone) * self.tag_size
+
+        tags, squares, margin = self._layout()
+
+        w = int(round((self.width + 2 * (margin + quiet)) * unit))
+        h = int(round((self.height + 2 * (margin + quiet)) * unit))
+
+        img = np.full((h, w), 255, dtype=np.uint8)
+
+        def px(v):
+            return int(round((v + quiet) * unit))
+
+        for x, y, side in squares:
+            img[px(y):px(y + side), px(x):px(x + side)] = 0
+
+        for i, (x, y, side) in enumerate(tags):
+            tag = self.tag_image(i, bit_px)
+            img[px(y):px(y) + tag.shape[0], px(x):px(x) + tag.shape[1]] = tag
+
+        return img
+
+    def to_svg(self, multi_size=False, factor=2.0, dpi=1200) -> str:
+        """
+        Printable SVG, world units = mm, on an A4 page (or larger if board doesn't fit).
+        """
+        if multi_size:
+            raise NotImplementedError(f"multi_size is not implemented for {type(self).__name__}.")
+
+        tags, squares, margin = self._layout()
+        board_w, board_h = self.width + 2 * margin, self.height + 2 * margin
+        page = np.maximum([210.0, 297.0], [board_w + 40, board_h + 60])
+        ox, oy = (page[0] - board_w) / 2, (page[1] - board_h) / 2
+        bit = self.tag_size / self.tag_bits
+
+        out = [
+            f'<svg version="1.1" width="{page[0]}mm" height="{page[1]}mm" viewBox="0 0 {page[0]} {page[1]}"'
+            f' xmlns="http://www.w3.org/2000/svg">',
+            svg_rect(0, 0, page[0], page[1], fill='#ffffff', indent=2, label='page'),
+            f'  <g id="aprilgrid" transform="translate({ox}, {oy})">'
+        ]
+
+        out += [svg_rect(x, y, side, side, fill='#000000', indent=4) for x, y, side in squares]
+
+        for i, (x, y, side) in enumerate(tags):
+            out.append(f'    <g id="tag{self.first_id + i}">')
+            out.append(svg_rect(x, y, side, side, fill='#000000', indent=6))
+
+            for r, c in zip(*np.nonzero(self.tag_image(i))):
+                out.append(svg_rect(x + c * bit, y + r * bit, bit, bit, fill='#ffffff', indent=6))
+
+            out.append('    </g>')
+
+        out.append('  </g>')
+
+        lines = [
+            f'{self.rows} x {self.cols} tags {self.family}, {self.width:.1f} x {self.height:.1f} mm',
+            f'(tags: {self.tag_size:.3f} mm, spacing: {self.tag_spacing:g})'
+        ]
+
+        for k, line in enumerate(lines):
+            out.append(svg_text(line, ox, oy + board_h + 8 + 5 * k, size=3.5, weight='bold', color='#000000', indent=2))
+
+        out.append('</svg>')
+        return '\n'.join(out)
+
+    def copy(self):
+        return self.from_dict(self.to_dict())
+
+    def to_dict(self) -> dict:
+        d = {
+            'type': 'aprilgrid',
+            'rows': self.rows,
+            'cols': self.cols,
+            'tag_size': self.tag_size,
+            'tag_spacing': self.tag_spacing,
+            'family': self.family,
+            'first_id': self.first_id,
+            'corner_squares': self.corner_squares,
+        }
+        if not self.is_grid:
+            d['points'] = [[round(float(v), 6) for v in p] for p in self._object_points]
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'AprilGrid':
+        return cls(
+            rows=data['rows'],
+            cols=data['cols'],
+            tag_size=data['tag_size'],
+            tag_spacing=data.get('tag_spacing', 0.3),
+            family=data.get('family', '36h11'),
+            first_id=data.get('first_id', 0),
+            corner_squares=data.get('corner_squares', True),
+            points=data.get('points')
+        )
+
+    def save(self, path: Union[Path, str]):
+        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
+
+    @classmethod
+    def load(cls, path: Union[Path, str]):
+        return ChessBoard.load(path)
+
+    @classmethod
+    def from_kalibr(cls, path: Union[Path, str], scale: float = 1000.0) -> 'AprilGrid':
+        """
+        Reads a Kalibr target yaml
+        """
+        data = {}
+
+        for line in Path(path).read_text(encoding='utf-8').splitlines():
+            key, sep, value = line.split('#', 1)[0].partition(':')
+            if sep:
+                data[key.strip()] = value.strip().strip('\'"')
+
+        if data.get('target_type') != 'aprilgrid':
+            raise ValueError(f"{path} is not a Kalibr AprilGrid target (target type: {data.get('target_type')}).")
+
+        return cls(
+            rows=int(data['tagRows']),
+            cols=int(data['tagCols']),
+            tag_size=float(data['tagSize']) * scale,
+            tag_spacing=float(data['tagSpacing']),
+            family=data.get('tagFamily', '36h11'),
+            first_id=int(data.get('codeOffset', 0))
+        )
+
+    def to_kalibr(self, path: Union[Path, str], scale: float = 1000.0):
+        """
+        Writes a Kalibr target yaml
+        """
+        Path(path).write_text(
+            f"target_type: 'aprilgrid'\ntagCols: {self.cols}\ntagRows: {self.rows}\n"
+            f"tagSize: {self.tag_size / scale:g}\ntagSpacing: {self.tag_spacing:g}\n", encoding='utf-8'
         )
 
 
