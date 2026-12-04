@@ -128,6 +128,14 @@ class MultiviewCalibrationTool:
         self._max_samples = max_samples if max_samples is not None else settings.max_samples
         self._samples_stack = deque()
 
+        needed = (self._nb_cameras - 1) * self._min_shared_samples
+        if self._max_samples < needed:
+            logger.warning(
+                f"max_samples = {self._max_samples} is too small for {self._nb_cameras} cameras with "
+                f"min_shared_samples = {self._min_shared_samples} (needs about {needed}): "
+                f"some cameras may end up weakly linked."
+            )
+
         # Temporary attributes to run the BA
         self._ba_points2d: Optional[np.ndarray] = None
         self._ba_visibility: Optional[np.ndarray] = None
@@ -591,8 +599,15 @@ class MultiviewCalibrationTool:
                              f"the board together.")
                 return False
 
+            a, b = (self.rig.get_name(i) for i in weakest)
+            if self._min_shared_samples > 0 and strength < self._protected_links:
+                logger.error(
+                    f"[BA] Cameras '{a}' and '{b}' share only {strength} samples (protected_links = "
+                    f"{self._protected_links}): their relative pose is not determined."
+                )
+                return False
+
             if strength < self._min_shared_samples:
-                a, b = (self.rig.get_name(i) for i in weakest)
                 logger.warning(f"[BA] Weakly linked cameras: '{a}' and '{b}' share only {strength} samples "
                                f"(min_shared_samples = {self._min_shared_samples}).")
 
