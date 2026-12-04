@@ -2,7 +2,7 @@
 Pure JAX geometry kernel and cost function.
 """
 from lucida.geometry.projective import apply_distortion
-from .backend import jax, jnp, jit
+from lucida.jaxconf import jax, jnp, jit
 from .priors import PriorInfo
 from .layout import ParameterLayout
 

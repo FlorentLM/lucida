@@ -8,7 +8,7 @@ from scipy.sparse import csr_matrix, vstack as sparse_vstack
 
 from lucida.core.commons import dist_coeffs_names, EXTRINSICS_NAMES
 from lucida.geometry import transform_points
-from .backend import jnp
+from lucida.jaxconf import jnp
 
 if TYPE_CHECKING:
     from lucida.calibration.profiles import DistortionBounds

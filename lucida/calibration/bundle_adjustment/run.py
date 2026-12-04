@@ -18,7 +18,8 @@ from lucida.utils.general import CallbackOutputStream
 from lucida.calibration.profiles import DistortionBounds
 from lucida.geometry import compose_transform_matrix, decompose_transform_matrix
 from lucida.geometry.projective import uninvertible_image_fraction, undistort_to_norm
-from .backend import jax, jnp, jit, ArrayLike
+from jax.typing import ArrayLike
+from lucida.jaxconf import jax, jnp, jit
 from .kernel import cost_function, jax_residual_weights
 from .priors import PriorInfo
 from .layout import ParameterLayout, scene_scale

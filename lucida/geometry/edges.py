@@ -2,12 +2,7 @@ from functools import partial
 from typing import Callable
 import numpy as np
 from numpy.typing import ArrayLike
-import jax
-import jax.numpy as xp
-from jax import jit, lax
-from .backend import cache_kernels
-
-cache_kernels(jax)
+from lucida.jaxconf import jit, lax, jnp as xp
 
 
 # TODO: integrate this better with the rest of geometry/ module

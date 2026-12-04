@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional
 import numpy as np
 
-from .backend import jnp
+from lucida.jaxconf import jnp
 
 if TYPE_CHECKING:
     from .layout import ParameterLayout
