@@ -8,6 +8,7 @@ Coordinate spaces:
 """
 
 from typing import Tuple, Union, Optional
+import cv2
 import numpy as np
 from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, _tiny
 from .transforms import invert_intrinsics
@@ -161,6 +162,16 @@ def norm_to_ray(
     return dirs_unscaled / (norm + _tiny)
 
 
+NB_COEFFS = {
+    'simple': 4,        # k1, k2, p1, p2
+    'fisheye': 4,       # k1, k2, k3, k4
+    'standard': 5,      # k1, k2, p1, p2, k3
+    'rational': 8,      # k1, k2, p1, p2, k3, k4, k5, k6
+    'thinprism': 12,    # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
+    'tilted': 14        # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
+}
+
+
 def apply_distortion(
         points_norm: np.ndarray,
         D: np.ndarray,
@@ -184,14 +195,7 @@ def apply_distortion(
     if distortion_model == 'none':
         return points_norm
 
-    req_len = {
-        'simple': 4,        # k1, k2, p1, p2
-        'fisheye': 4,       # k1, k2, k3, k4
-        'standard': 5,      # k1, k2, p1, p2, k3
-        'rational': 8,      # k1, k2, p1, p2, k3, k4, k5, k6
-        'thinprism': 12,    # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4
-        'tilted': 14        # k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4, tauX, tauY
-    }.get(distortion_model, 5)
+    req_len = NB_COEFFS.get(distortion_model, 5)
 
     if D.shape[-1] < req_len:
         D = xp.pad(D, [(0, 0)] * (D.ndim - 1) + [(0, req_len - D.shape[-1])])
@@ -538,6 +542,32 @@ def project_full(
     Returns:
         Distorted pixel coordinates (..., 2). Invalid points are NaN.
     """
+
+    points_world = np.asarray(points_world)
+    T_w2c = np.asarray(T_w2c)
+    K = np.asarray(K)
+
+    # One camera at one pose: using OpenCV is a bit less overhead
+    if (points_world.ndim == 2 and len(points_world) and T_w2c.shape == (4, 4) and K.shape == (3, 3)
+            and distortion_model != 'fisheye' and (distortion_model == 'none' or np.ndim(D) == 1)):
+
+        n = 0 if distortion_model == 'none' else NB_COEFFS.get(distortion_model, 5)
+        coeffs = np.zeros(n)
+
+        if n:
+            D = np.asarray(D, np.float64)[:n]
+            coeffs[:len(D)] = D
+
+        T_w2c = T_w2c.astype(np.float64)
+        uv = cv2.projectPoints(
+            points_world.astype(np.float64),
+            T_w2c[:3, :3],
+            T_w2c[:3, 3],
+            K.astype(np.float64),
+            coeffs)[0][:, 0]
+
+        return np.where((points_world @ T_w2c[2, :3] + T_w2c[2, 3] > 1e-4)[:, None], uv, np.nan)
+
     # world -> norm (transform + perspective division)
     points_norm = world_to_norm(points_world, T_w2c)
 

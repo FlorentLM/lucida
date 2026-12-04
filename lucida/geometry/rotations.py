@@ -1,3 +1,4 @@
+import cv2
 import numpy as np
 from typing import Union
 from numpy.typing import ArrayLike
@@ -19,6 +20,8 @@ def rotation_matrix(
     """
 
     rvec = np.asarray(rvec)
+    if rvec.shape == (3,):      # single vector: OpenCV is less overhead
+        return cv2.Rodrigues(rvec.astype(np.float64))[0]
 
     # Magnitude of each vector
     theta_sq = np.sum(rvec ** 2, axis=-1, keepdims=True)  # (..., 1)
