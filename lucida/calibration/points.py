@@ -37,6 +37,8 @@ class PointsCalibrationTool:
 
         self._min_pnp_points = 6
         self._min_pair_points = 8
+        self._nb_seed_pairs = 3
+        self._nb_attempts = 4          # For from scratch: retries on a random 75 % of the frames
         self._max_error = self.profile.multiview.max_sample_rms    # px, median reprojection error of a kept result
 
         # Results state
@@ -60,7 +62,8 @@ class PointsCalibrationTool:
             fix_aspect_ratio: bool = True,
             tolerance: float = 1e-8,
             max_nfev: int = 500,
-            silent: bool = False
+            silent: bool = False,
+            start: str = 'scratch'
     ) -> bool:
         """
         Calibrate the rig from point observations.
@@ -76,13 +79,53 @@ class PointsCalibrationTool:
             tolerance: BA convergence tolerance
             max_nfev: BA max function evaluations
             silent: Silence the progress report
+            start: 'scratch': initial poses from the observations (unknown points) or by PnP (known points).
+                   'current': from the rig's current poses (refines an existing calibration on new points)
 
         Returns:
             True on success. Otherwise the rig is left unchanged.
         """
-        C = self._nb_cameras
+
+        if start not in ('scratch', 'current'):
+            raise ValueError(f"start must be 'scratch' or 'current', got {start!r}.")
+
+        if start == 'current' and not all(cam.extrinsics.is_set for cam in self.rig):
+            raise ValueError("start='current' needs the poses of all the cameras.")
 
         uv, X = self._check_inputs(points2d, points3d, known_distance, distance_pair)
+        args = (known_distance, distance_pair, refine_intrinsics, fix_aspect_ratio, tolerance, max_nfev, silent)
+
+        ok = self._calibrate(uv, X, start, *args)
+        if ok or start == 'current' or X is not None:
+            return ok
+
+        # A wrong start can survive all the pose candidates: try from subsets of the frames, then refine on all
+        rng = np.random.default_rng(0)
+        for attempt in range(1, self._nb_attempts):
+            logger.info(f"[PointsTool] Retrying from a random 75 % of the frames ({attempt + 1}/{self._nb_attempts}).")
+
+            subset = np.where((rng.random(uv.shape[1]) < 0.75)[None, :, None, None], uv, np.nan)
+
+            if self._calibrate(subset, None, 'scratch', *args):
+                self._calibrate(uv, None, 'current', *args)
+                return True
+
+        return False
+
+    def _calibrate(self,
+            uv,
+            X,
+            start,
+            known_distance,
+            distance_pair,
+            refine_intrinsics,
+            fix_aspect_ratio,
+            tolerance,
+            max_nfev,
+            silent
+        ) -> bool:
+
+        C = self._nb_cameras
         _, P, N, _ = uv.shape
         known_points = X is not None
 
@@ -104,7 +147,7 @@ class PointsCalibrationTool:
             X_ok = np.isfinite(X).all(axis=-1)  # (P, N)
             vis &= X_ok[None]
 
-            T_w2c = self._init_from_known_points(
+            T_w2c = np.array(self.rig.T, dtype=np.float64) if start == 'current' else self._init_from_known_points(
                 uv=uv.reshape(C, P * N, 2),
                 vis=vis.reshape(C, P * N),
                 X=X.reshape(P * N, 3),
@@ -119,11 +162,17 @@ class PointsCalibrationTool:
 
         else:
             # Undistorted normalised coordinates, NaN where not visible (or not undistortable)
-            norm = np.stack([np.asarray(undistort_to_norm(uv[c], K[c], D[c], self.rig.distortion_model), dtype=np.float64)
-                             for c in range(C)])
+            norm = np.stack([
+                np.asarray(undistort_to_norm(uv[c], K[c], D[c], self.rig.distortion_model), dtype=np.float64)
+                    for c in range(C)
+            ])
             norm = np.where(vis[..., None], norm, np.nan).reshape(C, P * N, 2)
 
-            init = self._init_from_observations(norm, uv.reshape(C, P * N, 2), K, D)
+            if start == 'current':      # Camera seeing the most points is fixed
+                init = np.array(self.rig.T, dtype=np.float64), int(np.argmax(vis.sum(axis=(1, 2))))
+            else:
+                init = self._init_from_observations(norm, uv.reshape(C, P * N, 2), K, D)
+
             if init is None:
                 return False
 
@@ -353,71 +402,121 @@ class PointsCalibrationTool:
 
     def _init_from_observations(self, norm, uv, K, D) -> Optional[Tuple[np.ndarray, int]]:
         """
-        Essential matrix on the best camera pair, then PnP of the others against triangulated points.
-        Returns (T_w2c (C, 4, 4), anchor camera index), or None. Arbitrary scale.
+        Relative pose of camera pair (essential matrix) then PnP of the others using triangulated points.
+        Arbitrary scale.
+        Returns (T_w2c (C, 4, 4), anchor camera index), or None.
         """
-
         C = self._nb_cameras
+
         vis = np.isfinite(norm).all(axis=-1)
+        seen = vis.sum(axis=0) >= 2
 
-        # Seed pair: most points in common
         common = (vis[:, None] & vis[None]).sum(axis=-1)
-        np.fill_diagonal(common, 0)
+        pairs = sorted(((int(common[a, b]), a, b) for a in range(C) for b in range(a + 1, C)), reverse=True)
 
-        a, b = (int(i) for i in np.unravel_index(np.argmax(common), common.shape))
-        name_a, name_b = self.rig.get_name(a), self.rig.get_name(b)
-
-        if common[a, b] < self._min_pair_points:
+        if pairs[0][0] < self._min_pair_points:
             logger.error(f"[PointsTool] No camera pair shares enough points (min {self._min_pair_points}).")
             return None
 
-        # USAC threshold  ~1.5 px (in normalised coordinates)
-        m = vis[a] & vis[b]
-        threshold = 1.5 / float(np.mean([K[a, 0, 0], K[a, 1, 1], K[b, 0, 0], K[b, 1, 1]]))
-        try:
-            E, inliers = cv2.findEssentialMat(norm[a][m], norm[b][m], np.eye(3), method=cv2.USAC_DEFAULT,
-                                              prob=0.999, threshold=threshold)
-            if E is None or E.shape != (3, 3):
-                raise cv2.error("no unique essential matrix")
+        best, best_score = None, np.inf
+        for count, a, b in pairs[:self._nb_seed_pairs]:
+            if count < self._min_pair_points:
+                break
 
-            nb_good, R, t, _ = cv2.recoverPose(E, norm[a][m], norm[b][m], np.eye(3), mask=inliers.copy())
+            # USAC threshold ~1.5 px
+            m = vis[a] & vis[b]
+            threshold = 1.5 / float(np.mean([K[a, 0, 0], K[a, 1, 1], K[b, 0, 0], K[b, 1, 1]]))
 
-        except cv2.error as e:
-            logger.error(f"[PointsTool] Could not estimate the relative pose of '{name_a}' and '{name_b}': {e}")
+            poses = []
+            try:
+                E, _ = cv2.findEssentialMat(
+                    points1=norm[a][m],
+                    points3=norm[b][m],
+                    cameraMatrix=np.eye(3),
+                    method=cv2.USAC_DEFAULT,
+                    prob=0.999,
+                    threshold=threshold
+                )
+
+                for E1 in (E.reshape(-1, 3, 3) if E is not None else ()):
+                    R1, R2, t = cv2.decomposeEssentialMat(E1)
+                    poses += [(R1, t), (R1, -t), (R2, t), (R2, -t)]
+
+                H, _ = cv2.findHomography(
+                    srcPoints=norm[a][m],
+                    dstPoints=norm[b][m],
+                    method=cv2.USAC_DEFAULT,
+                    ransacReprojThreshold=threshold
+                )
+
+                if H is not None:
+                    _, Rs, ts, _ = cv2.decomposeHomographyMat(H, K=np.eye(3))
+                    poses += list(zip(Rs, ts))
+
+            except cv2.error:
+                pass
+
+            for R, t in poses:
+                T_w2c = np.tile(np.eye(4), (C, 1, 1))
+                T_w2c[b, :3, :3], T_w2c[b, :3, 3] = R, t.ravel()
+
+                # Most points in front of both cameras
+                X = np.asarray(triangulate_linear(norm[[a, b]][:, m], T_w2c[[a, b]]), dtype=np.float64)
+                if not np.mean((X[:, 2] > 0) & ((X @ R.T + t.ravel())[:, 2] > 0)) >= 0.6:
+                    continue
+
+                T_w2c = self._chain(T_w2c, [a, b], norm, uv, K, D, vis)
+                if T_w2c is None:
+                    continue
+
+                # MRE over all cameras for all the points seen twice
+                X = np.asarray(triangulate_linear(norm[:, seen], T_w2c), dtype=np.float64)
+                reproj = np.asarray(project_to_views(X, T_w2c, K, D, self.rig.distortion_model), dtype=np.float64)
+                errors = np.linalg.norm(reproj - uv[:, seen], axis=-1)[vis[:, seen]]
+
+                score = float(np.median(np.where(np.isfinite(errors), errors, np.inf)))
+
+                if score < best_score:
+                    best, best_score = (T_w2c, a, b), score
+
+        if best is None:
+            logger.error("[PointsTool] No seed pair positions all the cameras (too few points shared between them?).")
             return None
 
-        if nb_good < self._min_pair_points:
-            logger.error(f"[PointsTool] Relative pose of '{name_a}' and '{name_b}' only has {nb_good} inliers.")
-            return None
+        T_w2c, a, b = best
+        logger.info(f"[PointsTool] Seed pair '{self.rig.get_name(a)}' / '{self.rig.get_name(b)}': "
+                    f"median reprojection error {best_score:.2f} px before refinement.")
 
-        logger.info(f"[PointsTool] Seed pair '{name_a}' / '{name_b}': {int(inliers.sum())}/{int(m.sum())} inliers.")
+        return T_w2c, a
 
-        T_w2c = np.tile(np.eye(4), (C, 1, 1))
-        T_w2c[b, :3, :3] = R
-        T_w2c[b, :3, 3] = t.ravel()
+    def _chain(self, T_w2c, placed, norm, uv, K, D, vis) -> Optional[np.ndarray]:
+        """
+        Position other cameras one by one using PnP on the points that can be triangulated.
+        Returns T_w2c (C, 4, 4), or None if camera can't be positioned.
+        """
+        T_w2c = T_w2c.copy()
+        placed = list(placed)
 
-        placed = [a, b]
-
-        while len(placed) < C:
-            X = np.asarray(triangulate_linear(norm[placed], T_w2c[placed]), dtype=np.float64)
+        while len(placed) < self._nb_cameras:
+            X = np.asarray(triangulate_linear(points_norm=norm[placed], T_w2c=T_w2c[placed]), dtype=np.float64)
             X_ok = np.isfinite(X).all(axis=-1)
 
             # Next: camera that sees the most triangulated points
-            nxt = max((c for c in range(C) if c not in placed), key=lambda c: int((vis[c] & X_ok).sum()))
-            name = self.rig.get_name(nxt)
+            nxt = max((c for c in range(self._nb_cameras) if c not in placed), key=lambda c: int((vis[c] & X_ok).sum()))
             m = vis[nxt] & X_ok
 
-            T, rms = self._solve_camera_pose(X[m], uv[nxt][m], K[nxt], D[nxt])
+            T, _ = self._solve_camera_pose(X[m], uv[nxt][m], K[nxt], D[nxt])
             if T is None:
-                logger.error(f"[PointsTool] Could not position camera '{name}' "
-                             f"(only {int(m.sum())} points shared with the other cameras).")
+                logger.debug(
+                    f"[PointsTool] Could not position camera '{self.rig.get_name(nxt)}' "
+                    f"({int(m.sum())} points shared with the placed cameras)."
+                )
                 return None
 
-            logger.info(f"[PointsTool] Camera '{name}' positioned from {int(m.sum())} points (RMS {rms:.2f} px).")
             T_w2c[nxt] = T
             placed.append(nxt)
 
-        return T_w2c, a
+        return T_w2c
 
     def _run_ba(self,
         uv,
