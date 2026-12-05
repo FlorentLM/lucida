@@ -189,14 +189,16 @@ class ChessBoard:
         Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
 
     @classmethod
-    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard', 'AprilGrid']:
-        """Loads a ChessBoard, CharucoBoard or AprilGrid from a TOML file (type is read from the file)."""
+    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard', 'AprilGrid', 'Markers']:
+        """Loads a ChessBoard, CharucoBoard, AprilGrid or Markers from a TOML file (type is read from the file)."""
         data = rtoml.load(Path(path))
         board_type = data.get('type', 'chess')
         if board_type == 'charuco':
             return CharucoBoard.from_dict(data)
         if board_type == 'aprilgrid':
             return AprilGrid.from_dict(data)
+        if board_type == 'markers':
+            return Markers.from_dict(data)
         if board_type == 'chess':
             return ChessBoard.from_dict(data)
         raise ValueError(f"Unknown board type '{board_type}'")
@@ -621,6 +623,115 @@ class AprilGrid:
             f"target_type: 'aprilgrid'\ntagCols: {self.cols}\ntagRows: {self.rows}\n"
             f"tagSize: {self.tag_size / scale:g}\ntagSpacing: {self.tag_spacing:g}\n", encoding='utf-8'
         )
+
+
+class Markers:
+    """
+    Single markers (ArUco or AprilTag) with no layout between them.
+
+    Each ID has a slice of the points: 4 outer corners (ArUco order), and the X-junctions if 'interior'.
+    Object points are in each marker's frame.
+    """
+
+    def __init__(self,
+        dictionary: str = 'DICT_4X4_50',
+        length: float = 1.0,                    # Outer side of the black border, in real life units
+        ids: Optional[ArrayLike] = None,        # Marker IDs used (None: the whole dictionary)
+        border_bits: int = 1,                   # (AprilTags from AprilGrid / Kalibr: 2)
+        interior: bool = False
+    ):
+        if not hasattr(cv2.aruco, dictionary):
+            raise ValueError(f"Unknown ArUco dictionary '{dictionary}'.")
+
+        self.dict_name = dictionary
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dictionary))
+
+        size = len(self.aruco_dict.bytesList)
+
+        self._all = ids is None
+
+        self.ids = np.arange(size) if ids is None else np.unique(np.asarray(ids, dtype=int))
+        if len(self.ids) == 0 or self.ids.min() < 0 or self.ids.max() >= size:
+            raise ValueError(f"{dictionary} has ids 0-{size - 1}.")
+
+        self.length, self.border_bits, self.interior = length, border_bits, interior
+
+        n = self.aruco_dict.markerSize + 2 * border_bits
+        self.tag_bits = n
+
+        # Grid coordinates (bits from marker image top-left, y down)
+        outer = np.array([[0, 0], [n, 0], [n, n], [0, n]], np.float64)
+        grid, self.slices = [], {}
+
+        for i in self.ids:
+            xy = [outer]
+
+            if interior:
+                g = self.aruco_dict.generateImageMarker(int(i), n, borderBits=border_bits) > 127
+
+                tl, tr, bl, br = g[:-1, :-1], g[:-1, 1:], g[1:, :-1], g[1:, 1:]
+                r, c = np.nonzero((tl == br) & (tr == bl) & (tl != tr))
+
+                xy.append(np.column_stack([c + 1, r + 1]).astype(np.float64))
+
+            start = sum(map(len, grid))
+            grid += xy
+            self.slices[int(i)] = (start, start + sum(map(len, xy)))
+
+        self.grid = np.concatenate(grid)
+        self.marker_ids = np.concatenate([np.full(b - a, i) for i, (a, b) in self.slices.items()])
+
+        s = length / n
+
+        self.object_points = np.column_stack([
+            self.grid[:, 0] * s - length / 2,
+            length / 2 - self.grid[:, 1] * s,
+            np.zeros(len(self.grid))
+        ]).astype(np.float32)
+
+    def __repr__(self) -> str:
+        return (f"<{self.__class__.__name__} {self.dict_name} {len(self.ids)} ids, length={self.length:g}"
+                f"{', interior' if self.interior else ''}>")
+
+    @property
+    def points_count(self) -> int:
+        return len(self.grid)
+
+    def get_detector(self, **kwargs):
+        from lucida.calibration.detectors import MarkerDetector
+        return MarkerDetector(self, **kwargs)
+
+    def copy(self):
+        return self.from_dict(self.to_dict())
+
+    def to_dict(self) -> dict:
+        d = {
+            'type': 'markers',
+            'dictionary': self.dict_name,
+            'length': self.length,
+            'border_bits': self.border_bits,
+            'interior': self.interior,
+        }
+        if not self._all:
+            d['ids'] = [int(i) for i in self.ids]
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> 'Markers':
+        return cls(
+            dictionary=data['dictionary'],
+            length=data['length'],
+            ids=data.get('ids'),
+            border_bits=data.get('border_bits', 1),
+            interior=data.get('interior', False)
+        )
+
+    def save(self, path: Union[Path, str]):
+        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
+
+    @classmethod
+    def load(cls, path: Union[Path, str]):
+        return ChessBoard.load(path)
 
 
 ##

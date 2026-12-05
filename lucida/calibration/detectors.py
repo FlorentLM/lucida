@@ -609,3 +609,100 @@ class AprilGridDetector(TagDetector):
         kept = np.isfinite(image_points[board.tag_corner_ids]).all(-1).any(-1).sum()
 
         return Detection(image_points=image_points, valid=bool(kept >= self._min_tags))
+
+
+class MarkerDetector(TagDetector):
+    """
+    Detects single markers.
+    """
+
+    def __init__(self,
+            markers: 'Markers',
+            gamma: float = 1.0,                 # (2.2: sRGB, 1.0: linear)
+            min_cell: float = 6.0,              # in px
+            max_shift: float = 0.25,            # Largest move of an interior point from its prediction (cells)
+            max_residual: float = 1.0,          # px, largest distance to the homography of the marker's points
+            distortion_model: str = 'standard'
+        ):
+        super().__init__(markers, markers.aruco_dict, markers.border_bits)
+
+        self.gamma = gamma
+        self.distortion_model = distortion_model
+
+        self.min_cell = min_cell
+        self.max_shift = max_shift
+        self.max_residual = max_residual
+
+    def _inside(self, image: np.ndarray, quad: np.ndarray, grid: np.ndarray) -> np.ndarray:
+        """
+        Interior points of one marker (NaN if not found or off the homography).
+        """
+        out = np.full((len(grid) - 4, 2), np.nan)
+
+        cell = cv2.arcLength(quad.astype(np.float32), True) / (4 * self.target.tag_bits)
+        if cell < self.min_cell:
+            return out
+
+        H = cv2.getPerspectiveTransform(grid[:4].astype(np.float32), quad.astype(np.float32))
+        guess = cv2.perspectiveTransform(grid[None, 4:], H)[0]
+
+        radius = max(2, int(0.4 * cell))    # stay within the 4 cells around the vertex
+
+        for k, (x0, y0) in enumerate(guess):
+            p = saddle(image, x0, y0, radius)
+            if p is not None and np.hypot(p[0] - x0, p[1] - y0) <= self.max_shift * cell:
+                out[k] = p
+
+        # Outlier removal: fit a homography to all the marker's points, drop the interior point furthest from it, refit
+        # (outer corners never dropped)
+        while (ok := np.flatnonzero(np.isfinite(out[:, 0]))).size:
+            H, _ = cv2.findHomography(np.vstack([grid[:4], grid[4:][ok]]), np.vstack([quad, out[ok]]))
+            res = np.linalg.norm(cv2.perspectiveTransform(grid[None, 4:][:, ok], H)[0] - out[ok], axis=1)
+
+            worst = int(np.argmax(res))
+            if res[worst] <= self.max_residual:
+                break
+
+            out[ok[worst]] = np.nan
+
+        return out
+
+    def _detect(self, frame, K, D, refine_points, **kwargs) -> Detection:
+
+        markers = self.target
+        image_points = self._empty()
+
+        corners, ids = self._tags(frame)
+        keep = np.isin(ids, markers.ids)
+
+        corners = corners[keep].astype(np.float64)
+        ids = ids[keep]
+
+        if refine_points and len(ids):
+            top = np.iinfo(frame.dtype).max if np.issubdtype(frame.dtype, np.integer) else 1.0
+
+            image = (top * (frame.astype(np.float32) / top) ** self.gamma).astype(np.float32)
+
+            flat = None
+            bend = None
+            if K is not None and D is not None:
+                K = K.astype(np.float64)
+                D = D.astype(np.float64)
+                model = self.distortion_model
+
+                flat = lambda p: undistort_points(p, K, D, model)
+                bend = lambda p: norm_to_px(apply_distortion(px_to_norm(p, K), D, model), K)
+
+        for quad, i in zip(corners, ids):
+            a, b = markers.slices[int(i)]
+
+            if refine_points:
+                quad = square_corners(image, quad, markers.tag_bits, markers.border_bits, flat, bend)
+                if quad is None:
+                    continue
+
+            image_points[a:a + 4] = quad
+            if refine_points and b > a + 4:
+                image_points[a + 4:b] = self._inside(image, quad, markers.grid[a:b])
+
+        return Detection(image_points=image_points, valid=bool(np.isfinite(image_points[:, 0]).any()))
