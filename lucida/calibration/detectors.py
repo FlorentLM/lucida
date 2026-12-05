@@ -174,9 +174,7 @@ class ChessboardDetector(Detector):
     """
     Detects standard chessboard corners in images.
 
-    refine_points: False: fast detection on downsampled image.
-                   'subpix': OpenCV's cornerSubPix, with retries at higher resolution if needed.
-                   'edges' (or True): where the edges of the squares cross (most accurate refinement)
+    refine_points: False: downsampled detection only, 'subpix': cornerSubPix, 'edges' (or True): edge crossings
     """
 
     modes = (False, True, 'edges', 'subpix')
@@ -382,10 +380,8 @@ class CharucoDetector(TagDetector):
     """
     Detects ChArUco board corners in images.
 
-    refine_markers: OpenCV's refineDetectedMarkers (finds markers the first pass missed, from the board's layout)
-    refine_points: 'edges' (or True): where the edges of the squares intersect (most accurate refinement)
-                   'subpix': OpenCV's cornerSubPix
-                   False: corners interpolated from the markers
+    refine_markers: finds missed markers from the board's layout (refineDetectedMarkers)
+    refine_points: 'edges' (or True): edge crossings, 'subpix': cornerSubPix, False: interpolated from the markers
     """
 
     modes = ('edges', True, 'subpix', False)
@@ -507,12 +503,10 @@ class CharucoDetector(TagDetector):
 
 class AprilGridDetector(TagDetector):
     """
-    Detects the tag corners of an AprilGrid. ArUco's corners are rough, so refinement is almost unavoidable.
-    Corners that can't be refined are dropped. Valid with at least 'min_tags' tags.
+    Detects the tag corners of an AprilGrid (corners that can't be refined are dropped).
 
-    refine_points: 'edges' (or True): where the edges of the squares cross (most accurate, needs corner squares)
-                   'subpix': OpenCV's cornerSubPix
-                   False: ArUco's corners (usually 0.5 to 2 px off: for previews only)
+    refine_points: 'edges' (or True): edge crossings (needs corner squares), 'subpix': cornerSubPix,
+                   False: ArUco's corners (0.5-2 px off, for previews only)
     """
 
     modes = ('edges', True, 'subpix', False)
