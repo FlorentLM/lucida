@@ -431,7 +431,7 @@ class PointsCalibrationTool:
             try:
                 E, _ = cv2.findEssentialMat(
                     points1=norm[a][m],
-                    points3=norm[b][m],
+                    points2=norm[b][m],
                     cameraMatrix=np.eye(3),
                     method=cv2.USAC_DEFAULT,
                     prob=0.999,
