@@ -96,11 +96,11 @@ def _opencv_PnP(
         K: np.ndarray,
         D: np.ndarray,
         mode: Literal['IPPE', 'SQPNP', 'Iterative']
-    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], float]:
     """
     Wrapper for OpenCV PnP solvers.
     Returns:
-        Tuple of (rvec, tvec) as numpy arrays, or (None, None).
+        (rvec, tvec, ambiguity), or (None, None, nan).
     """
     flags = {
         'sqpnp': cv2.SOLVEPNP_SQPNP,
@@ -113,7 +113,7 @@ def _opencv_PnP(
             success, r, t, _ = cv2.solvePnPGeneric(points3d, points2d, K, D, flags=flags[mode.lower()])
             if success and len(t) > 0:
                 if _in_front(points3d, r[0], t[0]):
-                    return r[0], t[0]
+                    return r[0], t[0], np.nan
         except cv2.error:
             pass
 
@@ -124,12 +124,16 @@ def _opencv_PnP(
                 solutions = [{'rvec': r, 'tvec': t, 'error': e[0]} for r, t, e in zip(rvecs, tvecs, errs)
                              if _in_front(points3d, r, t)]
                 if solutions:
-                    best_solution = min(solutions, key=lambda x: x['error'])
-                    return best_solution['rvec'], best_solution['tvec']
+                    solutions.sort(key=lambda x: x['error'])
+                    ambiguity = 0.0
+                    if len(solutions) > 1:
+                        e0, e1 = solutions[0]['error'], solutions[1]['error']
+                        ambiguity = e0 / e1 if e1 > 0 else 1.0
+                    return solutions[0]['rvec'], solutions[0]['tvec'], float(ambiguity)
         except cv2.error:
             pass
 
-    return None, None
+    return None, None, np.nan
 
 
 # solve_pnp outliers = reproj error above both:
@@ -142,15 +146,11 @@ def _solve_pnp_once(points3d, points2d, K, D):
     """
     IPPE, then SQPNP, then iterative.
     """
-    rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'IPPE')
-    if rvec is None:
-        rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'SQPNP')
-        if rvec is None:
-            rvec, tvec = _opencv_PnP(points3d, points2d, K, D, 'Iterative')
-    if rvec is None:
-        return None
-
-    return rvec, tvec
+    for mode in ('IPPE', 'SQPNP', 'Iterative'):
+        rvec, tvec, ambiguity = _opencv_PnP(points3d, points2d, K, D, mode)
+        if rvec is not None:
+            return rvec, tvec, ambiguity
+    return None
 
 
 def solve_pnp(
@@ -169,7 +169,7 @@ def solve_pnp(
         reject_outliers: True: Points too incorrect are excluded and pose is solved again
                                 (keeps at least half the points)
 
-    Returns: Plausible 4x4 pose matrix, metrics over the inliers ('inliers' mask and 'nb_outliers').
+    Returns: Plausible 4x4 pose matrix, metrics over the inliers ('inliers' mask, 'nb_outliers', and 'ambiguity').
     """
 
     # OpenCV needs these as numpy arrays, no matter what's the math backend
@@ -229,7 +229,7 @@ def solve_pnp(
     solution = _solve_pnp_once(points3d, points2d, K, D)
     if solution is None:
         return False, None, None
-    best_rvec, best_tvec = solution
+    best_rvec, best_tvec, ambiguity = solution
 
     # Outlier rejection
     inliers = np.ones(n, dtype=bool)
@@ -254,7 +254,7 @@ def solve_pnp(
             if solution is None:
                 break
 
-            best_rvec, best_tvec = solution
+            best_rvec, best_tvec, ambiguity = solution
             inliers = new_inliers
 
     if refine_method and refine_method.lower() != 'none':
@@ -282,6 +282,7 @@ def solve_pnp(
     metrics_dict_final = reprojection_metrics(img_all[inliers_all], final_reproj)
     metrics_dict_final['inliers'] = inliers_all
     metrics_dict_final['nb_outliers'] = int(len(obj_all) - inliers_all.sum())
+    metrics_dict_final['ambiguity'] = ambiguity
 
     return True, T_final, metrics_dict_final
 
@@ -367,7 +368,7 @@ def search_focal(
             if solution is None:
                 continue
 
-            rvec, tvec = solution
+            rvec, tvec, _ = solution
             try:
                 rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, no_dist, rvec, tvec)
             except cv2.error:
