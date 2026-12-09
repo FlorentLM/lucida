@@ -74,7 +74,8 @@ class PointsCalibrationTool:
             known_distance: Optional, distance between the two 'distance_pair' points: sets the scale
                             (ignored if points3d is given)
             distance_pair: Indices of the two points 'known_distance' apart
-            refine_intrinsics: Also refine the intrinsics (with their covariance as prior, if any)
+            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. Skipped for
+                               unknown points without the prior.
             fix_aspect_ratio: Keep fx == fy when refining intrinsics
             tolerance: BA convergence tolerance
             max_nfev: BA max function evaluations
@@ -93,6 +94,13 @@ class PointsCalibrationTool:
             raise ValueError("start='current' needs the poses of all the cameras.")
 
         uv, X = self._check_inputs(points2d, points3d, known_distance, distance_pair)
+
+        # Unknown points and no prior: intrinsics drift at lower RMS, so better be skipped
+        if refine_intrinsics and X is None and self._intrinsics_prior() is None:
+            logger.warning("[PointsTool] Not refining intrinsics: the points are unknown and the cameras have no "
+                           "intrinsics covariance to use as a prior (calibrate them on a board first).")
+            refine_intrinsics = False
+
         args = (known_distance, distance_pair, refine_intrinsics, fix_aspect_ratio, tolerance, max_nfev, silent)
 
         ok = self._calibrate(uv, X, start, *args)
@@ -546,14 +554,7 @@ class PointsCalibrationTool:
         T_c2w = np.asarray(invert_transform(T_w2c))
         img_sizes_wh = np.stack([cam.image_size for cam in self.rig]).astype(np.int32)
 
-
-        # Intrinsics prior (if all cameras have a real one)
-        prior_intr = None
-        if refine_intrinsics and all(cam.intrinsics.covariance is not None for cam in self.rig):
-            prior_intr = np.stack([cam.intrinsics.covariance for cam in self.rig]).astype(np.float64)
-
-            if not valid_prior(prior_intr):
-                prior_intr = None
+        prior_intr = self._intrinsics_prior() if refine_intrinsics else None
 
         if refine_intrinsics:
             logger.info(f"[PointsTool] Refining intrinsics {'with' if prior_intr is not None else 'without'} a prior.")
@@ -593,6 +594,15 @@ class PointsCalibrationTool:
             return False, results
 
         return True, results
+
+    def _intrinsics_prior(self) -> Optional[np.ndarray]:
+        """(C, n, n) intrinsics covariances, if all the cameras have a valid one."""
+        if any(cam.intrinsics.covariance is None for cam in self.rig):
+            return None
+
+        prior = np.stack([cam.intrinsics.covariance for cam in self.rig]).astype(np.float64)
+
+        return prior if valid_prior(prior) else None
 
     def _apply_results(self,
         K_stack,
