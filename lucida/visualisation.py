@@ -199,23 +199,15 @@ def draw_covariance(
         if cam.extrinsics.covariance is None:
             continue
 
-        # Extract Covariance
-        # The covariance in Extrinsics is 6x6 [rx, ry, rz, tx, ty, tz]
+        # Extrinsics covariance is 6x6 [rx, ry, rz, tx, ty, tz]
         covariance = np.asarray(cam.extrinsics.covariance)
-        pos_cov = covariance[3:6, 3:6]  # we only want the position uncertainty
-
-        # This covariance is in the frame of the definition (w2c)
-        # However visualisation is in world coordinates (c2w)
-        # -> so rotate the covariance ellipsoid by R^T (cam-to-world rotation)
-        R_c2w = np.asarray(cam.R_c2w)
-        pos_cov_world = R_c2w @ pos_cov @ R_c2w.T
+        pos_cov_world = covariance[3:6, 3:6]
 
         center_world = np.asarray(cam.center)
 
         X, Y, Z = _generate_ellipsoid(pos_cov_world, center_world, scale=total_scale)
 
         # Transform to mpl viz frame
-        # Flatten, transform, reshape
         sh = X.shape
         xyz = np.stack([X.flatten(), Y.flatten(), Z.flatten()], axis=1)
         xyz_viz = transform_points(xyz, view_transform)
