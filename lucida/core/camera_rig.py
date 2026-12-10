@@ -1893,8 +1893,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._T_stack = self._T_stack @ M
 
         # Update individual camera objects to keep them in sync
-        for i, cam in enumerate(self._cameras):
-            cam.extrinsics.T = self._T_stack[i]
+        for cam in self._cameras:
+            cam.extrinsics.transform(M)
 
         # Update spatial metadata if it exists
         if 'working_volume' in self.metadata:

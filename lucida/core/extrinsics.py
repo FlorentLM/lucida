@@ -5,7 +5,7 @@ import numpy as np
 from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
 from lucida.core.mixins import ExtrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
 from numpy.typing import ArrayLike
-from lucida.geometry import rotation_matrix, rotation_vector, invert_transform, lookat_matrix
+from lucida.geometry import rotation_matrix, rotation_vector, right_jacobian, invert_transform, lookat_matrix
 
 
 @dataclass
@@ -23,7 +23,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         convention: Convention *of the input data* used during initialisation.
                     This is not stored. Extrinsics class always stores world-to-camera convention.
                     Default: assumes inputs to be world-to-camera as well.
-        covariance: Optional 6x6 covariance matrix (Lie algebra se3)
+        covariance: Optional 6x6 covariance matrix of the camera-to-world pose: [rvec_c2w, center]
         stats: Optional dictionary of pose estimation stats (e.g. 'pnp_error', 'inliers')
         metadata: Optional dictionary for extra info. Exemple: world origin, units, etc.
     """
@@ -31,7 +31,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
     _T: np.ndarray = field(init=False, repr=False)
     _T_c2w: np.ndarray = field(init=False, repr=False)
 
-    # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz]
+    # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz] (camera-to-world)
     covariance: Optional[np.ndarray] = None
 
     # Stats on how this pose was computed (e.g. PnP reprojection error)
@@ -393,7 +393,15 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         if M.shape != (4, 4):
             raise ValueError(f"Transformation matrix must be 4x4, got {M.shape}")
 
+        rvec = self.rvec_c2w
         self.T = self.T @ M
+
+        if self.covariance is not None:
+            A = np.zeros((6, 6))
+            A[:3, :3] = np.linalg.solve(right_jacobian(self.rvec_c2w), right_jacobian(rvec))
+            A[3:, 3:] = np.linalg.inv(M[:3, :3])
+            self.covariance = A @ np.asarray(self.covariance, dtype=np.float64) @ A.T
+            _ = self.std_err    # trigger std update
 
     # ──────────────── Coord changes ────────────────
 

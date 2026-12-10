@@ -120,6 +120,15 @@ def rotation_vector(
     return rvec
 
 
+def right_jacobian(rvec: np.ndarray) -> np.ndarray:
+    """
+    Right Jacobian J (3, 3) of a rotation vector (3,): R(rvec + d) ~ R(rvec) @ R(J @ d) for small d.
+    """
+    rvec = np.asarray(rvec, dtype=np.float64)
+    a, V = max(np.linalg.norm(rvec), 1e-6), skew_symmetric(rvec)
+    return np.eye(3) - (1 - np.cos(a)) / a ** 2 * V + (a - np.sin(a)) / a ** 3 * V @ V
+
+
 def matrix_from_axis_angle(
         angle_degrees: Union[float, np.ndarray],
         axis: ArrayLike,
