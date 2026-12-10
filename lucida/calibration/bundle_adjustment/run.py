@@ -363,7 +363,8 @@ def run_bundle_adjustment(
                 tolerance=settings.tolerance,
                 max_nfev=settings.max_evaluations,
                 local_blocks=layout.local_blocks(),
-                nb_robust=nb_reprojection
+                nb_robust=nb_reprojection,
+                basis=partial(layout.step_basis, cameras_poses=np.asarray(cameras_poses, dtype=np.float64))
             )
         else:
             # Solved for (x - x0) / x_scale (so xtol does not depend on units or world origin)

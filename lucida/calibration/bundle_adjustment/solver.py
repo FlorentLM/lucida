@@ -1,7 +1,7 @@
 """
 Sparse Jacobian column colouring and bounded Levenberg-Marquardt solver.
 """
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import numpy as np
 from scipy.optimize import OptimizeResult
@@ -359,7 +359,8 @@ def sparse_least_squares(
         tolerance: float = 1e-6,
         max_nfev: int = 500,
         local_blocks: Optional[Tuple[int, int, np.ndarray]] = None,
-        nb_robust: Optional[int] = None
+        nb_robust: Optional[int] = None,
+        basis: Optional[Callable] = None
     ) -> OptimizeResult:
     """
     Bounded Levenberg-Marquardt on the normal equations for sparse Jacobians.
@@ -385,6 +386,8 @@ def sparse_least_squares(
             (Schur complement) instead of solving the whole system
         nb_robust: The Cauchy loss applies to the first nb_robust residuals, the others are plain squares
             (None: to all of them)
+        basis: x -> (n, n) sparse matrix or None. The steps are solved for q, with step = basis @ q: same steps
+            without damping, but directions that a column of the basis follows are no longer held back by it
     """
 
     lb = np.asarray(lb, dtype=np.float64)
@@ -429,7 +432,7 @@ def sparse_least_squares(
         raise ValueError("Residuals are not finite at the initial point.")
 
     status, mu, nu = None, None, 2.0
-    J = H = g = free = None
+    J = H = g = free = B = None
     need_linearisation = True
 
     while status is None:
@@ -449,13 +452,20 @@ def sparse_least_squares(
                 g = np.asarray(Js.T @ (weights * f)).ravel()
                 H = (Js.T @ sparse_diags(weights) @ Js).tocsr()
 
+            # System of the step (H_step, g_step)
+            B = basis(x) if basis is not None else None
+            H_step, g_step = H, g
+            if B is not None:
+                B = sparse_diags(1.0 / scale) @ B @ sparse_diags(scale)
+                H_step, g_step = (B.T @ H @ B).tocsr(), B.T @ g
+
             free = ~(((x <= lb) & (g > 0)) | ((x >= ub) & (g < 0)))
             if mu is None:
-                mu = 1e-3 * max(float(H.diagonal().max()), 1e-12)
+                mu = 1e-3 * max(float(H_step.diagonal().max()), 1e-12)
 
             schur = None
             if local_blocks is not None and len(x) > DENSE_NORMAL_EQUATIONS_MAX_PARAMS:
-                schur = SchurSolver(H, free, *local_blocks)
+                schur = SchurSolver(H_step, free, *local_blocks)
                 if not schur.ok:
                     schur, local_blocks = None, None    # Same sparsity at every iteration
 
@@ -472,19 +482,22 @@ def sparse_least_squares(
         idx = np.nonzero(free)[0]
         if schur is not None:
             try:
-                p_free = schur.solve(-g, mu)[idx]
+                p_free = schur.solve(-g_step, mu)[idx]
                 if not np.all(np.isfinite(p_free)):
                     p_free = None
             except (LinAlgError, ValueError):
                 p_free = None
         else:
-            p_free = solve_damped(H[idx][:, idx], -g[idx], mu)
+            p_free = solve_damped(H_step[idx][:, idx], -g_step[idx], mu)
 
         if p_free is None:
             mu, nu = mu * nu, nu * 2.0
             if not np.isfinite(mu) or mu > 1e30:
                 status = 3
             continue
+
+        if B is not None:
+            p_free = B[idx][:, idx] @ p_free
 
         x_new = x.copy()
         x_new[idx] = np.clip(x[idx] + scale[idx] * p_free, lb[idx], ub[idx])

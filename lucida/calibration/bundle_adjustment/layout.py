@@ -427,6 +427,49 @@ class ParameterLayout:
 
     # Structure for the solver and the covariance
 
+    def step_basis(self, x: np.ndarray, cameras_poses: np.ndarray) -> Optional[csr_matrix]:
+        """
+        Basis of the solver's steps where f and distance are decoupled.
+        Origin camera doesn't move.
+        """
+
+        f_free = [j for j, i in enumerate(self.k_free) if self.k_names[i] in ('f', 'fx', 'fy')]
+        if not f_free or 'extrinsics' not in self or 'object_poses' not in self:
+            return None
+
+        start = self.blocks['object_poses'].start + 3 * self.nb_frames
+        objects = np.arange(start, start + 3 * self.nb_frames).reshape(-1, 3)
+
+        extr = {c: self.extrinsics_indices(k) for k, c in enumerate(self.optim_cams)}
+        scene = x[objects].mean(axis=0)
+
+        rows = [np.arange(self.size)]
+        cols = [np.arange(self.size)]
+        values = [np.ones(self.size)]
+
+        for c in range(self.nb_cams):
+            f_cols = np.array(self.intrinsics_indices(0 if self.is_shared else c))[f_free]
+
+            if c in extr:
+                axis, centre = np.asarray(rotation_matrix(x[extr[c][:3]]))[:, 2], x[extr[c][3:]]
+                moved, sign = np.array([extr[c][3:]]), -1.0
+            else:
+                axis, centre = cameras_poses[c][:3, 2], cameras_poses[c][:3, 3]
+                moved, sign = np.concatenate([objects, [idx[3:] for idx in extr.values()]]), 1.0
+
+            # Displacement per px of focal length
+            v = sign * axis * (axis @ (scene - centre)) / x[f_cols].mean()
+
+            for col in f_cols:
+                rows.append(moved.ravel())
+                cols.append(np.full(moved.size, col))
+                values.append(np.tile(v / len(f_cols), len(moved)))
+
+        return csr_matrix((
+            np.concatenate(values),
+            (np.concatenate(rows), np.concatenate(cols))
+        ), shape=(self.size, self.size))
+
     def local_blocks(self) -> Optional[Tuple[int, int, np.ndarray]]:
         """
         Per-frame / per-point parameters that can be eliminated with Schur complement: the last block (object
