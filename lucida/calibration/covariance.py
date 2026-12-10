@@ -93,8 +93,10 @@ def intrinsics_covariance_from_opencv(
         K: Camera matrix. Needed with a fixed fx/fy ratio (fx is then fully correlated to fy)
         inflation: Factor applied to the standard deviations (OpenCV's are too optimistic)
     """
-    std = np.asarray(std_devs, dtype=np.float64).ravel() * float(inflation)
-    cov = np.diag(std ** 2)
+    std = np.asarray(std_devs, dtype=np.float64).ravel()
+    estimated = ~np.isclose(std ** 2, Intrinsics.placeholder_variance)
+    std = std * float(inflation)
+    cov = np.diag(np.where(estimated, std ** 2, Intrinsics.placeholder_variance))
 
     if K is not None and len(std) >= 2 and std[0] == 0.0 and std[1] > 0.0:
         K = np.asarray(K, dtype=np.float64)

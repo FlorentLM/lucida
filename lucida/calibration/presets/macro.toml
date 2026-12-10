@@ -6,7 +6,6 @@ name = "macro"
 [monocular]
 min_samples = 15
 max_samples = 100
-fix_aspect_ratio = true    # With initial intrinsics: keep the fx/fy ratio
 # Store std devs x this factor (used as the intrinsics covariance in multiview tool)
 std_inflation = 0.0        # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
 # Whether to use MonocularCalibrationTool.fallback_intrinsics if compute fails
@@ -26,6 +25,12 @@ max_depth_ratio = 2.0
 max_sample_rms = 5.0
 # Std dev of the board's printed points positions, % of a square. 0 = board is the exact grid
 board_tolerance = 1.0     # tiny printed board: ~1 % of a square (15 um on ours)
+
+# Intrinsics that each pass does not estimate (they keep their starting values):
+#   "aspect" (fx/fy ratio), "f", "cx", "cy", "K" (all of these), "k1", "p1", ... or "D" (all the distortion)
+[fixed]
+monocular = ["aspect"]
+multiview = ["aspect"]
 
 # Optimiser bounds for the distortion coefficients
 [distortion_bounds]

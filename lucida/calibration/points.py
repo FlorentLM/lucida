@@ -74,9 +74,7 @@ class PointsCalibrationTool:
             known_distance: Optional, distance between the two 'distance_pair' points: sets the scale
                             (ignored if points3d is given)
             distance_pair: Indices of the two points 'known_distance' apart
-            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. Skipped for
-                               unknown points without the prior.
-            fix_aspect_ratio: Keep fx == fy when refining intrinsics
+            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. Skipped for unknown points without the prior.
             tolerance: BA convergence tolerance
             max_nfev: BA max function evaluations
             silent: Silence the progress report
@@ -101,7 +99,7 @@ class PointsCalibrationTool:
                            "intrinsics covariance to use as a prior (calibrate them on a board first).")
             refine_intrinsics = False
 
-        args = (known_distance, distance_pair, refine_intrinsics, fix_aspect_ratio, tolerance, max_nfev, silent)
+        args = (known_distance, distance_pair, refine_intrinsics, tolerance, max_nfev, silent)
 
         ok = self._calibrate(uv, X, start, *args)
         if ok or start == 'current' or X is not None:
@@ -203,7 +201,7 @@ class PointsCalibrationTool:
 
         success, results = self._run_ba(
             uv, vis, X, X_ok, K, D, T_w2c, anchor_idx, known_points,
-            refine_intrinsics, fix_aspect_ratio, tolerance, max_nfev, silent
+            refine_intrinsics, tolerance, max_nfev, silent
         )
         if not success:
             return False
@@ -565,6 +563,10 @@ class PointsCalibrationTool:
 
         results = {}
         for title, fix_intrinsics in stages.items():
+            fixed = {'poses', 'points'} if known_points else {'poses'}
+
+            fixed |= {'intrinsics'} if fix_intrinsics else set(self.profile.fixed.multiview)
+
             success, results = run_bundle_adjustment(
                 K=K, D=D,
                 cameras_poses=T_c2w,
@@ -573,9 +575,7 @@ class PointsCalibrationTool:
                 object_points=X_ba.reshape(P * N, 3), object_poses=None,
                 origin_cam_idx=anchor_idx,
                 distortion_model=self.rig.distortion_model,
-                fix_intrinsics=fix_intrinsics, fix_extrinsics=False,
-                fix_object_points=known_points, fix_object_poses=True,
-                fix_aspect_ratio=fix_aspect_ratio and not fix_intrinsics,
+                fixed=fixed,
                 shared_intrinsics=False,
                 covariance_intrinsics=None if fix_intrinsics else prior_intr,
                 settings=SolverSettings(edge_weight=1.0, tolerance=tolerance, max_evaluations=max_nfev),

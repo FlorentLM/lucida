@@ -824,6 +824,7 @@ class MultiviewCalibrationTool:
         """
 
         model = self.rig.distortion_model
+        fixed = set(self.profile.fixed.multiview)
         start = dict(K=self.rig.K, cameras_poses=self.rig.T_c2w, object_poses=self._ba_object_poses)
         img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
 
@@ -845,11 +846,6 @@ class MultiviewCalibrationTool:
             visibility_mask=self._ba_visibility,
             object_points=self._object_points,
             origin_cam_idx=self._anchor_cam_idx,
-            fix_intrinsics=scenario.fix_intrinsics,
-            fix_extrinsics=scenario.fix_extrinsics,
-            fix_object_points=True,
-            fix_object_poses=scenario.fix_object_poses,
-            fix_aspect_ratio=scenario.fix_aspect_ratio,
             shared_intrinsics=scenario.shared_intrinsics,
             bounds=self.profile.distortion_bounds,
         )
@@ -860,7 +856,7 @@ class MultiviewCalibrationTool:
             synth_extr, synth_intr = synthetic_prior_covariances(
                 nb_cameras=self._nb_cameras,
                 distortion_model=fit_model,
-                fix_aspect_ratio=scenario.fix_aspect_ratio,
+                fix_aspect_ratio='aspect' in fixed,
                 shared_intrinsics=scenario.shared_intrinsics,
                 sigma_f=sigma_f,
                 sigma_c=sigma_c,
@@ -880,6 +876,7 @@ class MultiviewCalibrationTool:
 
             return dict(
                 **common, **start,
+                fixed={'points'} | fixed,
                 settings=SolverSettings(
                     edge_weight=scenario.edge_weight,
                     edge_falloff=scenario.edge_falloff,
@@ -893,16 +890,19 @@ class MultiviewCalibrationTool:
                 title=title
             )
 
-        # With nothing trusted, fit the simple model first
-        nested = prior_intr is None and not scenario.fix_intrinsics and self._extends_simple_model(model)
-        fit_model = 'simple' if nested else model
         D0 = np.asarray(self.rig.D, dtype=np.float64)
+
+        # With nothing trusted, fit simple model first (unless it would lose fixed coefficients)
+        nested = prior_intr is None and 'D' not in fixed and self._extends_simple_model(model) and not any(
+            D0[:, i].any() for i, name in enumerate(dist_coeffs_names(model)) if i >= 4 and name in fixed)
+        fit_model = 'simple' if nested else model
         if nested:
             D0 = D0[:, :4]
 
         args = ba_args(fit_model, start, f'{label} (simple model)' if nested else label)
         best = run_bundle_adjustment(D=D0, **args)
-        best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
+        if not {'k1', 'D'} & fixed:
+            best = self._retry_from_barrel_k1(scenario, D0, args, best, label)
 
         def noise_level(res: Dict) -> float:
             per_view = np.asarray(res['rms_per_view'], dtype=np.float64) / np.sqrt(2.0)    # per axis
@@ -910,8 +910,7 @@ class MultiviewCalibrationTool:
             return noise if np.isfinite(noise) and noise > 0 else 1.0
 
         if nested:
-            best = self._keep_extra_coefficients(model, ba_args, best, scenario.shared_intrinsics, label,
-                                                 noise=noise_level(best[1]))
+            best = self._keep_extra_coefficients(model, ba_args, best, label, noise=noise_level(best[1]))
 
         # Again with the priors scaled to the noise
         elif prior_intr is not None or prior_extr is not None:
@@ -931,8 +930,8 @@ class MultiviewCalibrationTool:
             noise = noise_level(res)
 
             args = ba_args(fit_model, self._continue_from(res), f'{label} (board)', noise=noise)
-            args.update(fix_object_points=False,
                         object_points_std=np.array([board_tolerance, board_tolerance, 0.0]) / noise)
+            args.update(fixed=args['fixed'] - {'points'},
             ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
 
             if refined['rms'] < res['rms']:
@@ -991,7 +990,7 @@ class MultiviewCalibrationTool:
         """
 
         D_start = np.array(D0, dtype=np.float64)
-        if scenario.fix_intrinsics or D_start.size == 0 or D_start.any(axis=-1).all():
+        if D_start.size == 0 or D_start.any(axis=-1).all():
             return best
 
         bound = ba_args['bounds'].k_radial
@@ -1004,8 +1003,8 @@ class MultiviewCalibrationTool:
 
         return best
 
-    def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], shared_intrinsics: bool,
-                                 label: str, noise: float) -> Tuple[bool, Dict]:
+    def _keep_extra_coefficients(self, model: str, ba_args, best: Tuple[bool, Dict], label: str,
+                                 noise: float) -> Tuple[bool, Dict]:
         """
         From a simple-model fit, fits the rig's model and keeps its extra coefficients only if they pass a BIC test
         (otherwise they stay at 0): fitted from a rough start, they can land in a wrong minimum that reprojects well.
@@ -1026,7 +1025,7 @@ class MultiviewCalibrationTool:
 
         # BIC: relative cost gain must beat log(nb_observations) per extra parameter
         nb_obs = 2 * np.count_nonzero(np.asarray(self._ba_visibility))
-        nb_params = nb_extra * (1 if shared_intrinsics else self._nb_cameras)
+        nb_params = full[1]['layout'].size - simple['layout'].size
         gain = (simple['cost'] - full[1]['cost']) / max(simple['cost'], 1e-12) * nb_obs
         threshold = nb_params * np.log(nb_obs)
 

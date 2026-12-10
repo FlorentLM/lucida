@@ -103,7 +103,7 @@ class JacobianPattern:
         if 'object_points' in layout:
             start = layout.blocks['object_points'].start
 
-            if layout.fix_object_poses:
+            if 'poses' in layout.fixed:
                 groups.append(('pn', start + 3 * np.arange(P * N).reshape(P, N, 1) + np.arange(3)))
             else:
                 groups.append(('n', start + 3 * np.arange(N)[:, None] + np.arange(3)))

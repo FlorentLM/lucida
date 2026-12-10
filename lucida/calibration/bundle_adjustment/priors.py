@@ -70,7 +70,7 @@ class PriorInfo:
                 jnp.array(initial_params['camera_tvecs'][optim_cams])
             ], axis=-1)
 
-        if covariance_intrinsics is not None and 'K' in layout:
+        if covariance_intrinsics is not None and layout.intrinsics_dim:
             cov = layout.from_stored(covariance_intrinsics)
 
             K_init, D_init = initial_params['K'], initial_params['D']
@@ -80,8 +80,9 @@ class PriorInfo:
 
             mean = layout.intrinsics_vector(K_init, D_init)
 
-            if mean.shape[-1] != cov.shape[-1]:
-                warnings.warn(f"[BA] Ignoring intrinsics prior: Dimension mismatch {mean.shape[-1]} vs {cov.shape[-1]}.")
+            if cov is None:
+                warnings.warn(f"[BA] Ignoring intrinsics prior: its size {np.shape(covariance_intrinsics)} does not match "
+                              f"the '{layout.distortion_model}' model.")
             else:
                 prior.intrinsics_srim = srim(cov)
                 prior.intrinsics_mean = jnp.array(mean)

@@ -429,6 +429,28 @@ def search_focal(
     }
 
 
+# OpenCV fixes these together
+_FIXED_TOGETHER = (('f',), ('cx', 'cy'), ('p1', 'p2'), ('s1', 's2', 's3', 's4'), ('tx', 'ty'))
+
+
+def fixed_intrinsics(fixed: Sequence[str], distortion_model: str) -> set:
+    """
+    Names of the parameters fixed by calibrate_camera.
+    """
+    coeffs = dist_coeffs_names(distortion_model)
+
+    names = set(fixed)
+    if 'K' in names:
+        names |= {'f', 'cx', 'cy'}
+    if 'D' in names:
+        names |= set(coeffs)
+    for group in _FIXED_TOGETHER:
+        if distortion_model != 'fisheye' and names & set(group):
+            names |= set(group)
+
+    return names & {'aspect', 'f', 'cx', 'cy', *coeffs}
+
+
 def calibrate_camera(
         board: Union['ChessBoard', 'CharucoBoard'],
         image_points_samples: Sequence[np.ndarray],
@@ -437,15 +459,20 @@ def calibrate_camera(
         K: Optional[ArrayLike] = None,
         D: Optional[ArrayLike] = None,
         distortion_model: Union['DistortionModel', str] = 'standard',
-        fix_aspect_ratio: bool = False,
-        fix_highorder_k: bool = False
+        fixed: Sequence[str] = ()
     ) -> CalibrateCameraResult:
     """
     A convenience wrapper for OpenCV's camera calibration functions.
 
-    fix_highorder_k: keep the highest radial orders at their starting values (0 without a guess): k3 for the
-                     standard model, k4-k6 for the rational family. A fit with implausible distortion is retried
+    fixed: what is not estimated (focal length and aspect ratio: only with a guess). OpenCV fixes cx and cy together,
+        and tangential coefficients at 0
     """
+
+    # Highest radial orders: fixed too when the fit diverges
+    high_orders = {'standard': {'k3'}}.get(distortion_model, {'k4', 'k5', 'k6'})
+    fixed = fixed_intrinsics(fixed, distortion_model)
+    if K is None or D is None:
+        fixed -= {'aspect', 'f'}
 
     # OpenCV needs numpy no matter what
     K = np.asarray(K) if K is not None else None
@@ -480,7 +507,7 @@ def calibrate_camera(
         calib_flags |= (cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
                         cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6 |
                         cv2.CALIB_FIX_TANGENT_DIST)
-    elif distortion_model == 'simple' or (distortion_model == 'standard' and fix_highorder_k):
+    elif distortion_model == 'simple':
         calib_flags |= (cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
     elif distortion_model in ('rational', 'thinprism', 'tilted'):
         calib_flags |= cv2.CALIB_RATIONAL_MODEL
@@ -488,8 +515,16 @@ def calibrate_camera(
             calib_flags |= cv2.CALIB_THIN_PRISM_MODEL
         if distortion_model == 'tilted':
             calib_flags |= cv2.CALIB_TILTED_MODEL
-        if fix_highorder_k:
-            calib_flags |= cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6
+
+    if distortion_model != 'fisheye':
+        fix_flags = {
+            'aspect': cv2.CALIB_FIX_ASPECT_RATIO, 'f': cv2.CALIB_FIX_FOCAL_LENGTH, 'cx': cv2.CALIB_FIX_PRINCIPAL_POINT,
+            'k1': cv2.CALIB_FIX_K1, 'k2': cv2.CALIB_FIX_K2, 'k3': cv2.CALIB_FIX_K3,
+            'k4': cv2.CALIB_FIX_K4, 'k5': cv2.CALIB_FIX_K5, 'k6': cv2.CALIB_FIX_K6,
+            'p1': cv2.CALIB_FIX_TANGENT_DIST, 's1': cv2.CALIB_FIX_S1_S2_S3_S4, 'tx': cv2.CALIB_FIX_TAUX_TAUY
+        }
+        for name in fixed & fix_flags.keys():
+            calib_flags |= fix_flags[name]
 
     if D is not None and distortion_model != 'fisheye':
         D = np.pad(D.ravel(), (0, max(0, len(dist_coeffs_names(distortion_model)) - D.size)))
@@ -515,6 +550,14 @@ def calibrate_camera(
 
             if guess:
                 flags |= cv2.fisheye.CALIB_USE_INTRINSIC_GUESS
+
+            fix_flags = {
+                'f': cv2.fisheye.CALIB_FIX_FOCAL_LENGTH, 'cx': cv2.fisheye.CALIB_FIX_PRINCIPAL_POINT,
+                'k1': cv2.fisheye.CALIB_FIX_K1, 'k2': cv2.fisheye.CALIB_FIX_K2,
+                'k3': cv2.fisheye.CALIB_FIX_K3, 'k4': cv2.fisheye.CALIB_FIX_K4
+            }
+            for name in fixed & fix_flags.keys():
+                flags |= fix_flags[name]
 
             _, K_new, D_new, rvecs, tvecs = cv2.fisheye.calibrate(
                 objectPoints=[o.reshape(-1, 1, 3).astype(np.float64) for o in object_points_stack],
@@ -600,7 +643,7 @@ def calibrate_camera(
                 reason = "Unplausible higher-order distortion (k3-k6)"
 
         if (absurd_distortion and distortion_model in ('standard', 'rational', 'thinprism', 'tilted')
-                and not fix_highorder_k):
+                and not high_orders <= fixed):
             # Retried without the highest radial orders when the fit diverges: k4-k6 for rational, thinprism and
             # tilted (k1-k3 and k4-k6 are numerator and denominator and can cancel out), k3 for standard (views
             # that cover little of the image do not determine it)
@@ -611,8 +654,7 @@ def calibrate_camera(
                 image_size_wh=image_size_wh,
                 K=K, D=D,
                 distortion_model=distortion_model,
-                fix_aspect_ratio=fix_aspect_ratio,
-                fix_highorder_k=True
+                fixed=fixed | high_orders
             )
 
         if absurd_distortion:
@@ -627,10 +669,9 @@ def calibrate_camera(
             std_clean = np.zeros(nb_intr_coeffs, dtype=np.float64)
             std_clean[:min(len(std_intr), nb_intr_coeffs)] = std_intr[:min(len(std_intr), nb_intr_coeffs)]
 
-            if fix_highorder_k:
-                # not estimated
-                fixed = slice(8, 9) if distortion_model == 'standard' else slice(9, 12)     # k3, or k4-k6
-                std_clean[fixed] = np.sqrt(Intrinsics.placeholder_variance)
+            # Not estimated (OpenCV says 0)
+            names = ['f', 'f', 'cx', 'cy'] + dist_coeffs_names(distortion_model)
+            std_clean[[n in fixed for n in names]] = np.sqrt(Intrinsics.placeholder_variance)
 
             std_clean = np.asarray(std_clean)
 

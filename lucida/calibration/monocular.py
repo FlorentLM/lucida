@@ -1,15 +1,15 @@
 import logging
 from collections import deque
-from typing import Union, Optional
-import cv2
+from typing import Union, Optional, Sequence
 import numpy as np
 
 from lucida.core.camera_model import CameraModel
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile
 from lucida.calibration.calib_commons import (
-    solve_pnp, calibrate_camera, plausible_intrinsics, CoverageMonitor, Detection, search_focal
+    solve_pnp, calibrate_camera, fixed_intrinsics, plausible_intrinsics, CoverageMonitor, Detection, search_focal
 )
+from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
 from lucida.geometry.projective import undistort_to_norm
@@ -139,12 +139,12 @@ class MonocularCalibrationTool:
 
         return False
 
-    def compute_intrinsics(self, fix_aspect_ratio: Optional[bool] = None, keep_samples: bool = False) -> bool:
+    def compute_intrinsics(self, fixed: Optional[Sequence[str]] = None, keep_samples: bool = False) -> bool:
         """
         Runs the calibration optimisation using accumulated samples.
 
         Args:
-            fix_aspect_ratio: Keep fx/fy ratio of current intrinsics (if any)
+            fixed: Parameters to skip optimisation for
             keep_samples: Keep accumulated samples afterwards
 
         Returns True if optimisation ran (even if teh result was rejected),
@@ -153,8 +153,9 @@ class MonocularCalibrationTool:
 
         self.last_result_accepted = False
 
-        if fix_aspect_ratio is None:
-            fix_aspect_ratio = self.profile.monocular.fix_aspect_ratio
+        if fixed is None:
+            fixed = self.profile.fixed.monocular
+        fixed = fixed_intrinsics(fixed, self.camera.distortion_model)
 
         if len(self._image_points_stack) < self._min_samples:
             return False
@@ -165,24 +166,28 @@ class MonocularCalibrationTool:
         intr = self.camera.intrinsics
         has_guess = intr.is_set
         bare_guess = has_guess and intr.covariance is None and intr.rms is None
-        seed_K = self._search_seed() if bare_guess or not (has_guess or self._initial_intrinsics.is_set) else None
+        seed_K = self._search_seed() if (bare_guess and 'f' not in fixed) or not (has_guess or self._initial_intrinsics.is_set) else None
 
         starts = []
         if has_guess:
-            starts.append(dict(K=self.camera.K, D=self.camera.D, fix_aspect_ratio=fix_aspect_ratio))
+            starts.append(dict(K=self.camera.K, D=self.camera.D, fixed=fixed))
 
         if seed_K is not None:
             no_distortion = np.zeros_like(np.asarray(self.camera.D, dtype=np.float64).ravel())
             if has_guess:
+                kept = [i for i, n in enumerate(dist_coeffs_names(self.camera.distortion_model)) if n in fixed]
+                no_distortion[kept] = np.ravel(self.camera.D)[kept]
+
                 # the guess at f of the search (fx/fy ratio is kept)
                 K = np.array(self.camera.K, dtype=np.float64)
                 K[[0, 1], [0, 1]] *= 2.0 * seed_K[0, 0] / (K[0, 0] + K[1, 1])
-                starts.append(dict(K=K, D=no_distortion, fix_aspect_ratio=fix_aspect_ratio))
+                starts.append(dict(K=K, D=no_distortion, fixed=fixed))
             else:
-                starts.append(dict(K=seed_K, D=no_distortion))      # fx == fy in the search: ratio left free
+                # (fx == fy in the search: ratio left free)
+                starts.append(dict(K=seed_K, D=no_distortion, fixed=fixed - {'aspect', 'f'}))
 
         if not starts:
-            starts.append({})
+            starts.append(dict(fixed=fixed))
 
         views = dict(
             board=self.calibration_board,
@@ -200,14 +205,14 @@ class MonocularCalibrationTool:
             # so solve again without it.
             # (Note: OpenCV's std devs assume independent pixel noise, hence the high bar)
             std = res.std_devs_intrinsics
-            if (res.success and self.camera.distortion_model == 'standard' and std is not None
+            if (res.success and self.camera.distortion_model == 'standard' and 'k3' not in fixed and std is not None
                     and 0 < abs(res.D[4]) < K3_MIN_SIGMAS * float(std[8])):
 
                 logger.info(
                     f"[{self.camera.name}] k3 = {res.D[4]:.2f} +- {float(std[8]):.2f} is not determined by "
                     f"the views: solved again without it."
                     )
-                res = calibrate_camera(**views, **start, fix_highorder_k=True)
+                res = calibrate_camera(**views, **dict(start, fixed=start['fixed'] | {'k3'}))
 
             if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
                 calib_results = res
@@ -261,7 +266,7 @@ class MonocularCalibrationTool:
 
         # Views cant determine the focal length (board too small, not tilted enough?): large std dev
         std_devs = calib_results.std_devs_intrinsics
-        if update and checks.max_focal_std > 0 and std_devs is not None and len(std_devs) >= 2:
+        if update and 'f' not in fixed and checks.max_focal_std > 0 and std_devs is not None and len(std_devs) >= 2:
             focal_std = 100 * float(np.max(std_devs[:2] / np.diag(calib_results.K)[:2]))
 
             if not focal_std <= checks.max_focal_std:

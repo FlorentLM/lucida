@@ -314,7 +314,8 @@ def calibrate_intrinsics(
                 logger.warning(f"[calibrate_intrinsics] {rig[i].name}: no intrinsics from the video, using a "
                                f"fallback estimate ({used}).")
         # A bare starting guess (lens specs: no covariance, no rms) is checked against the board views
-        elif not from_video and intr.is_set and intr.covariance is None and intr.rms is None:
+        elif (not from_video and intr.is_set and intr.covariance is None and intr.rms is None
+                and not {'f', 'K'} & set(tool.profile.fixed.monocular)):
             tool.check_focal_guess()
         tool.clear_samples()
 

@@ -6,7 +6,7 @@ import warnings
 from contextlib import ExitStack
 from functools import partial
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -83,11 +83,7 @@ def run_bundle_adjustment(
         object_poses: Optional[jnp.ndarray] = None,
         origin_cam_idx: Optional[int] = 0,
         distortion_model: 'DistortionModel' = 'standard',
-        fix_intrinsics: bool = False,
-        fix_extrinsics: bool = False,
-        fix_object_points: bool = False,
-        fix_object_poses: bool = True,
-        fix_aspect_ratio: bool = False,
+        fixed: Union[str, Sequence[str]] = (),
         shared_intrinsics: bool = False,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
@@ -110,13 +106,11 @@ def run_bundle_adjustment(
         object_points: Initial 3D points (N, 3), or None
         object_poses: Initial object poses as T matrices (P, 4, 4), or None
         origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
-                        the world frame: fixed 3D points (fix_object_points and fix_object_poses), or extrinsics priors
+                        the world frame: fixed 3D points ('points' and 'poses' fixed), or extrinsics priors
         distortion_model: Distortion model type
-        fix_intrinsics: If True, don't optimize intrinsics
-        fix_extrinsics: If True, don't optimize extrinsics
-        fix_object_points: If True, don't optimize 3D points
-        fix_object_poses: If True, don't optimize object poses
-        fix_aspect_ratio: If True, fix fx = fy
+        fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'aspect' (fx = fy),
+               'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
+               'fx', 'fy'), 'cx', 'cy', 'k1', 'p1', ... E.g. ('poses', 'aspect', 'k4', 'k5', 'k6')
         shared_intrinsics: If True, share intrinsics across cameras
         covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
                                If None, no priors are applied.
@@ -136,7 +130,8 @@ def run_bundle_adjustment(
         - camera_poses_opt: Optimized camera poses (C, 4, 4)
         - object_poses_opt: Optimized object poses (P, 4, 4), or None
         - object_points_opt: Optimized 3D points, or None
-        - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...]
+        - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...] (fixed
+                                 parameters: their prior covariance, or the placeholder variance)
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
         - jacobian: Jacobian at the solution (sparse CSR, residuals x parameters of the layout)
         - layout: ParameterLayout of the optimisation vector
@@ -147,10 +142,11 @@ def run_bundle_adjustment(
 
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
+    fixed = {fixed} if isinstance(fixed, str) else set(fixed)
 
     if origin_cam_idx is None:
-        fixed_points = object_points is not None and fix_object_points and fix_object_poses
-        if not (fix_extrinsics or fixed_points or covariance_extrinsics is not None):
+        fixed_points = object_points is not None and {'points', 'poses'} <= fixed
+        if not ('extrinsics' in fixed or fixed_points or covariance_extrinsics is not None):
             raise ValueError("origin_cam_idx=None needs fixed 3D points or extrinsics priors to define the world frame.")
 
     elif not 0 <= origin_cam_idx < C:
@@ -161,7 +157,7 @@ def run_bundle_adjustment(
 
     camera_rvecs, camera_tvecs = decompose_transform_matrix(cameras_poses)
     object_rvecs, object_tvecs = decompose_transform_matrix(object_poses) if object_poses is not None else (None, None)
-    nb_pts_opt = object_points.shape[0] if object_points is not None and not fix_object_points else 0
+    nb_pts_opt = object_points.shape[0] if object_points is not None and 'points' not in fixed else 0
 
     # Determine needed distortion size and pad D
     nb_dist_coeffs_needed = len(dist_coeffs_names(distortion_model))
@@ -186,11 +182,7 @@ def run_bundle_adjustment(
         nb_points_to_optim=nb_pts_opt,
         origin_cam_idx=origin_cam_idx,
         distortion_model=distortion_model,
-        fix_intrinsics=fix_intrinsics,
-        fix_extrinsics=fix_extrinsics,
-        fix_object_points=fix_object_points,
-        fix_object_poses=fix_object_poses,
-        fix_aspect_ratio=fix_aspect_ratio,
+        fixed=fixed,
         shared_intrinsics=shared_intrinsics,
         silent=silent
     )
@@ -457,7 +449,7 @@ def run_bundle_adjustment(
         )
 
         if cov_intr_final is not None:
-            results['covariance_intrinsics'] = layout.to_stored(cov_intr_final)
+            results['covariance_intrinsics'] = layout.to_stored(cov_intr_final, covariance_intrinsics)
 
         if cov_extr_final is not None:
             results['covariance_extrinsics'] = cov_extr_final

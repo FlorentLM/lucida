@@ -169,7 +169,7 @@ def cost_function(
     T_w2c = jnp.concatenate([T_w2c, bottom], axis=-2)
 
     # Project
-    if not layout.fix_object_poses:
+    if 'poses' not in layout.fixed:
         # Rigid object workflow: Points(N, 3) transformed by Poses(P, 4, 4) to world
         T_o2w = _jax_compose_transform(object_rvecs, object_tvecs)
 

@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Tuple, Union
 import rtoml
+
+from lucida.core.commons import dist_coeffs_names
 
 
 PRESETS_DIR = Path(__file__).parent / 'presets'
@@ -27,11 +29,6 @@ class RefineSettings:
     outlier_scale: float = 2.5
     shared_intrinsics: bool = False
 
-    fix_intrinsics: bool = False
-    fix_extrinsics: bool = False
-    fix_object_poses: bool = False
-    fix_aspect_ratio: bool = True
-
     # Solver params
     solver_max_evaluations: int = 500
     solver_tolerance: Optional[float] = None  # None = default tolerance
@@ -54,9 +51,6 @@ class MonocularSettings:
 
     min_samples: int = 15
     max_samples: int = 100
-
-    # With initial intrinsics: keep the fx/fy ratio
-    fix_aspect_ratio: bool = True
 
     # Store std devs x this factor (used as the intrinsics covariance in multiview tool)
     std_inflation: float = 3.0   # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
@@ -86,6 +80,30 @@ class MultiviewSettings:
 
     # Std dev of the positions of the board's printed points, % of a square
     board_tolerance: float = 1.0
+
+@dataclass
+class FixedParameters:
+    """
+    Parameters that are not estimated by any pass (they keep their starting values):
+        'aspect' (fx/fy ratio), 'f', 'cx', 'cy', 'K' (all of these), distortion coefficients ('k3', ...), 'D' (all of them)
+
+    Coefficients that the distortion model does not have are ignored.
+    """
+
+    monocular: Tuple[str, ...] = ('aspect',)
+    multiview: Tuple[str, ...] = ('aspect',)
+
+    def __post_init__(self):
+        known = ['aspect', 'f', 'cx', 'cy', 'K', 'D', *dist_coeffs_names('tilted')]
+
+        for name in ('monocular', 'multiview'):
+            value = getattr(self, name)
+            value = (value,) if isinstance(value, str) else tuple(value)
+            unknown = [n for n in value if n not in known]
+            if unknown:
+                raise ValueError(f'[fixed] {name}: unknown parameter(s) {unknown} (expected some of {known})')
+
+            setattr(self, name, value)
 
 
 @dataclass
@@ -171,6 +189,7 @@ class Profile:
     monocular: MonocularSettings = field(default_factory=MonocularSettings)
     multiview: MultiviewSettings = field(default_factory=MultiviewSettings)
 
+    fixed: FixedParameters = field(default_factory=FixedParameters)
     distortion_bounds: DistortionBounds = field(default_factory=DistortionBounds)
     sanity_checks: SanityChecks = field(default_factory=SanityChecks)
 
@@ -206,6 +225,7 @@ class Profile:
         tables = {
             'monocular': MonocularSettings,
             'multiview': MultiviewSettings,
+            'fixed': FixedParameters,
             'distortion_bounds': DistortionBounds,
             'sanity_checks': SanityChecks
         }
