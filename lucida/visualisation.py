@@ -778,8 +778,24 @@ def draw_calibration_scene(
 
 # ──────────────── Visualise intrinsics ────────────────
 
+def _distortion_map(intrinsics: 'Intrinsics') -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """
+    Pixels (u, v), how far the lens moves each of them (px, NaN where there is no ray), and the end of the colour scale.
+    """
+    w, h = intrinsics.image_size
+    step = max(1, min(w, h) // 300)
+    u, v = np.meshgrid(*(np.linspace(0, n - 1, (n - 1) // step + 1) for n in (w, h)))
+    p = np.stack([u, v], axis=-1)
+    mag = np.linalg.norm(p - np.asarray(intrinsics.undistort(p)), axis=-1)
+
+    if np.isnan(mag).all():
+        return u, v, mag, 1.0
+    # (near a fold, a few values are huge)
+    return u, v, mag, float(min(np.nanmax(mag), 1.5 * np.nanpercentile(mag, 99), np.hypot(w, h)))
+
+
 def plot_intrinsics(
-        intrinsics_or_camera: Union['Intrinsics', 'CameraModel'],
+        intrinsics_or_camera: Union['Intrinsics', 'CameraModel', 'CameraRig'],
         image_path: Optional[Union[str, Path]] = None,
         grid_steps: int = 25,
         arrow_scale: Optional[float] = None,
@@ -795,7 +811,16 @@ def plot_intrinsics(
         Displays the undistorted image with a straight grid overlay.
     If image_path is None:
         Over the sensor: how far the lens moves each ray from its pinhole position.
+
+    For a whole rig: one figure per camera, all with the same colour scale (that of the largest distortion).
     """
+
+    if isinstance(intrinsics_or_camera, CameraRig):
+        if vmax is None:
+            vmax = max(_distortion_map(cam.intrinsics)[-1] for cam in intrinsics_or_camera)
+        for cam in intrinsics_or_camera:
+            plot_intrinsics(cam, image_path, grid_steps, arrow_scale, alpha, vmin, vmax, figsize)
+        return
 
     if isinstance(intrinsics_or_camera, CameraModel):
         intrinsics = intrinsics_or_camera.intrinsics
@@ -837,19 +862,10 @@ def plot_intrinsics(
 
     # Vector mode: heatmap, contours and arrows
     else:
-        # Lens displacement at sensor pixels
-        def displacement(u, v):
-            p = np.stack([u, v], axis=-1)
-            return p - np.asarray(intrinsics.undistort(p))
-
-        step = max(1, min(w, h) // 300)
-        u, v = np.meshgrid(np.arange(0, w, step, dtype=float), np.arange(0, h, step, dtype=float))
-        mag = np.linalg.norm(displacement(u, v), axis=-1)
+        u, v, mag, largest = _distortion_map(intrinsics)
         folded = np.isnan(mag)
-
-        diagonal = float(np.hypot(w, h))
         if vmax is None:
-            vmax = min(float(np.nanpercentile(mag, 99)), diagonal) if not folded.all() else 1.0
+            vmax = largest
         vmin = 0.0 if vmin is None else vmin
 
         fig, ax = plt.subplots(figsize=figsize)
@@ -887,7 +903,8 @@ def plot_intrinsics(
 
         # Arrows
         ua, va = np.meshgrid(np.linspace(0, w - 1, grid_steps), np.linspace(0, h - 1, grid_steps))
-        d = displacement(ua, va)
+        pa = np.stack([ua, va], axis=-1)
+        d = pa - np.asarray(intrinsics.undistort(pa))
 
         length = np.linalg.norm(d, axis=-1, keepdims=True)
         max_dist = float(np.nanmax(length)) if np.isfinite(d).any() else 0.0
@@ -902,6 +919,9 @@ def plot_intrinsics(
 
         handles.append(ax.scatter(intrinsics.cx, intrinsics.cy, color=INK, marker='+', s=150, linewidth=1.2,
                                   label='Principal point'))
+        ax.annotate(f'({intrinsics.cx:.1f}, {intrinsics.cy:.1f})', (intrinsics.cx, intrinsics.cy), xytext=(9, 9),
+                    textcoords='offset points', fontsize=10, color=INK,
+                    bbox=dict(boxstyle='round,pad=0.2', facecolor='white', edgecolor='none', alpha=0.7))
         ax.set_title(f'Distortion{camera_name}: {model} model', pad=20)
 
         ax.set_xlim(-0.5, w - 0.5)

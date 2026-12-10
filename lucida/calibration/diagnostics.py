@@ -34,7 +34,7 @@ def report(
 
         for cam in rig:
             viz.plot_parameter_correlations(cam)
-            viz.plot_intrinsics(cam)
+        viz.plot_intrinsics(rig)
 
         return {}
 
@@ -118,6 +118,7 @@ def report(
 
     for cam in rig:
         viz.plot_parameter_correlations(cam)
-        viz.plot_intrinsics(cam)
+
+    viz.plot_intrinsics(rig)
 
     return metrics
