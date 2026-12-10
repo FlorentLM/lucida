@@ -9,7 +9,9 @@ from alive_progress import alive_bar
 from lucida import Intrinsics
 from lucida.calibration import CharucoBoard, ChessBoard, Profile, offline
 from lucida.cli import ensure_printable_output
-from lucida.utils import format_error_report, format_intrinsics_report, format_extrinsics_report, probe_video
+from lucida.utils import (
+    format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, probe_video
+)
 
 RIG_FILE = 'camera_rig.toml'
 DEFAULT_BOARD_FILE = 'board.toml'
@@ -297,7 +299,7 @@ def main():
 
     rig, work_dir, videos, existing_board_ref, existing_profile_ref = offline.init_session(target)
     if not bootstrapped:
-        print(f'[INFO] Using existing rig: {', '.join(rig.names)}')
+        print(f"[INFO] Using existing rig: {', '.join(rig.names)}")
 
     board_obj, board_ref = _resolve_board(args, work_dir, existing_board_ref)
     profile, profile_ref = _resolve_profile(args, work_dir, existing_profile_ref)
@@ -330,11 +332,16 @@ def main():
                 print('[INFO] Intrinsics computation failed. Aborting.')
                 return
 
-        errors = {c.name: float(np.mean(c.intrinsics.stats['rms_per_view']))
-                  if c.intrinsics.is_set and 'rms_per_view' in c.intrinsics.stats else np.inf
-                  for c in rig}
+        errors = {
+            c.name: float(np.mean(c.intrinsics.stats['rms_per_view']))
+                if c.intrinsics.is_set and 'rms_per_view' in c.intrinsics.stats else np.inf for c in rig
+        }
 
-        print(format_error_report(errors, 'Monocular RMS results'))
+        print(format_report('Monocular RMS results', {
+            name: [f'{err:.4f} px' if np.isfinite(err) else 'Incomplete']
+                for name, err in errors.items()
+        }))
+
         print(format_intrinsics_report(rig))
 
         if args.yes or _confirm(f'Save results to {RIG_FILE}?'):
@@ -367,6 +374,9 @@ def main():
 
         print(format_intrinsics_report(rig))
         print(format_extrinsics_report(rig))
+        lens = format_lens_report(rig)
+        if lens:
+            print(lens)
 
         if args.yes or _confirm('Update rig file with optimised extrinsics?'):
             rig.save(work_dir / RIG_FILE)

@@ -6,7 +6,7 @@ import matplotlib.pyplot as plt
 
 from lucida import CameraRig
 from lucida import visualisation as viz
-from lucida.utils import format_intrinsics_report, format_extrinsics_report, format_full_rig_errors
+from lucida.utils import format_intrinsics_report, format_extrinsics_report, format_lens_report, format_rig_errors
 
 
 def report(
@@ -27,6 +27,13 @@ def report(
     Returns:
         A dict with metrics (empty if points2d is None).
     """
+
+    print(format_intrinsics_report(rig))
+    print(format_extrinsics_report(rig))
+
+    lens = format_lens_report(rig)
+    if lens:
+        print(lens)
 
     if points2d is None:
         viz.draw_calibration_scene(rig=rig, title=f'Calibration Setup ({len(rig)} cameras)')
@@ -54,9 +61,7 @@ def report(
 
     parallax = metrics.get('parallax_score')
 
-    print(format_intrinsics_report(rig))
-    print(format_extrinsics_report(rig))
-    print(format_full_rig_errors(rig, per_obs_err))
+    print(format_rig_errors(rig, per_obs_err))
     print(f"Global MRE: {metrics['mre']:.4f} px")
     print(f"Global STD: {metrics['std']:.4f} px")
 

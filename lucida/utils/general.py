@@ -1,16 +1,12 @@
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
-from typing import Optional, Tuple, Union, Dict, Callable, List, Sequence, cast
+from typing import Any, Optional, Tuple, Union, Dict, Callable, List, Sequence
 import cv2
 import numpy as np
-import rtoml
 
-from lucida import Intrinsics, Extrinsics, CameraModel, CameraRig
-from lucida.core.commons import ExtrinsicsConvention, DistortionModel
-from lucida.geometry import rotation_matrix
+from lucida import CameraModel, CameraRig
 
 
 class CallbackOutputStream:
@@ -86,7 +82,7 @@ class CallbackOutputStream:
         self.original_stdout.flush()
 
 
-def probe_video(video_path: Union[Path, str]) -> Dict[str, any]:
+def probe_video(video_path: Union[Path, str]) -> Dict[str, Any]:
     """
     Extracts metadata from a video file.
 
@@ -203,199 +199,144 @@ def match_strings(targets: Sequence[str], candidates: Sequence[str]) -> Dict[str
     return mapping
 
 
-def format_intrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
-    width = 60
-    title = 'Intrinsics report'
-    dashes = '─' * ((width - len(title) - 2) // 2)
-    lines = [f"\n{dashes} {title} {dashes}"]
-    for cam in cameras:
-        intr = cam.intrinsics
-        if not intr.is_set:
-            lines.append(f"[{cam.name}] UNSET")
-            continue
+## Console formatting
 
-        lines.append(f"[{cam.name}]")
-        lines.append(f"  Res: {intr.width}x{intr.height} | f: {intr.f:.2f}px | PP: ({intr.cx:.1f}, {intr.cy:.1f})")
-        lines.append(f"  Model: {intr.distortion_model} | D: {intr.D.flatten().tolist()}")
-        if intr.rms:
-            lines.append(f"  Quality: RMS={intr.rms:.4f}px, MRE={intr.mre or 0.0:.4f}px")
-    lines.append('─' * width)
-    return "\n".join(lines)
+def format_report(title: str, cameras: Dict[str, List[str]], notes: Sequence[str] = (), width: int = 60) -> str:
+    """
+    One block of lines per camera. Empty lines and cameras without any are skipped, and the report is empty if
+    nothing is left.
+    """
+
+    blocks = []
+    for name, results in cameras.items():
+        results = [f'  {r}' for r in results if r]
+        if results:
+            blocks.append('\n'.join([f'{name}:', *results]))
+
+    return '\n'.join([f' {title} '.center(width, '─'), '\n\n'.join(blocks), *notes, '']) if blocks else ''
+
+
+def _format_vector(values: np.ndarray, decimals: int) -> str:
+    return f'[{", ".join(f"{v:.{decimals}f}" for v in np.ravel(values))}]'
+
+
+def format_intrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
+
+    return format_report('Intrinsics report', {
+        cam.name: [
+            f'Resolution: {cam.intrinsics.width}x{cam.intrinsics.height}',
+            f'Focal length: {cam.intrinsics.f:.2f} px',
+            f'Principal point: {_format_vector(cam.intrinsics.c, 1)}',
+            f'Distortion ({cam.intrinsics.distortion_model}): {_format_vector(cam.intrinsics.D, 5)}',
+            cam.intrinsics.rms and f'RMS: {cam.intrinsics.rms:.4f} px',
+            cam.intrinsics.mre and f'MRE: {cam.intrinsics.mre:.4f} px'
+        ] if cam.intrinsics.is_set else ['Not set'] for cam in cameras
+    })
 
 
 def format_extrinsics_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
-    width = 60
-    title = 'Extrinsics report (w2c)'
-    dashes = '─' * ((width - len(title) - 2) // 2)
-    lines = [f"\n{dashes} {title} {dashes}"]
+
+    return format_report('Extrinsics report', {
+        cam.name: [
+            f'Position (c2w): {_format_vector(cam.center, 3)}',
+            f'Rotation (c2w): {_format_vector(cam.rvec_c2w, 4)}',
+            cam.extrinsics.rms and f'PnP RMS: {cam.extrinsics.rms:.4f} px'
+        ] if cam.extrinsics.is_set else ['Not set'] for cam in cameras
+    })
+
+
+def format_lens_report(cameras: Union['CameraRig', Sequence['CameraModel']]) -> str:
+    """
+    Lens specs vs. calibrated values, aperture and focus.
+
+    Thin lens: the calibrated focal length is the distance from lens to sensor, F * (1 + M), with F the
+    nominal (specs) focal length and M the magnification (known after the extrinsics pass, with a board in mm).
+    """
+
+    focuses = {cam.name: cam.intrinsics.stats['focus'] for cam in cameras if 'focus' in cam.intrinsics.stats}
+    apertures = [f['aperture'] for f in focuses.values() if 'aperture' in f]
+    if focuses:
+        typical = np.median([f['board'][1] for f in focuses.values()])
+        decimals = max(1, 3 - int(np.floor(np.log10(typical))))
+
+    report = {}
     for cam in cameras:
-        ext = cam.extrinsics
-        if not ext.is_set:
-            lines.append(f"[{cam.name}] UNSET/IDENTITY")
-            continue
+        intr = cam.intrinsics
+        lens, pitch = intr.metadata.get('lens_focal'), intr.metadata.get('pixel_pitch')
+        f_px = 0.5 * (intr.fx + intr.fy)
+        f_mm = f_px * pitch / 1000.0 if pitch else None
+        focus = focuses.get(cam.name)
+        lines = report[cam.name] = []
 
-        pos = cam.center.flatten()
-        rvec = cam.rvec.flatten()
-        lines.append(f"[{cam.name}]")
-        lines.append(f"  Pos: [{pos[0]:.3f}, {pos[1]:.3f}, {pos[2]:.3f}]")
-        lines.append(f"  Rot: [{rvec[0]:.4f}, {rvec[1]:.4f}, {rvec[2]:.4f}]")
-        if ext.rms:
-            lines.append(f"  PnP RMS: {ext.rms:.4f} px")
-    lines.append('─' * width)
-    return "\n".join(lines)
+        if pitch and intr.is_set:
+            spec = f'{lens:g} mm (spec)' if lens else 'no spec'
+            to_sensor = f'Lens-sensor distance (D): {f_mm:.2f} mm ({f_px:.0f} px of {pitch:g} µm)'
+
+            # (older rig files only have the distance in the focus)
+            distance = intr.stats.get('board_distance') or (focus['board'][1] if focus else None)
+
+            if intr.covariance is None and intr.rms is None:
+                lines += [f'Focal length (f): {spec}', 'Not calibrated']
+            elif not distance:
+                lines += [f'Focal length (f): {spec}', to_sensor]
+            else:
+                M = f_mm / distance
+                f_lens = f_mm / (1.0 + M)
+                off = 100 * (f_lens / lens - 1) if lens else 0.0
+
+                lines += [
+                    f'Focal length (f): {spec}, {f_lens:.2f} mm (calibrated)' + (f', {off:+.1f}%' if lens else ''),
+                    f'{to_sensor}, extension {f_mm - f_lens:.2f} mm',
+                    f'Magnification: {M:.3g}x ({f_px / distance:.3g} px/mm), with the board at {distance:.4g} mm'
+                ]
+                if abs(off) > 10:
+                    lines.append('-> far from the spec: check the focal length, the pixel pitch, and that the target is in mm')
+
+        if focus:
+            near, middle, far = focus['board']
+            in_mm = pitch and f_mm < middle      # otherwise the board is probably not in mm
+            unit = ' mm' if in_mm else ''
+
+            if 'beyond' in focus:
+                lines.append(f'Focus: {focus["beyond"]} than the board')
+            else:
+                # f-number: the lens' focal length (mm) from the calibrated one and the focus distance (thin lens)
+                aperture = f'{focus["aperture"]:.{decimals}f} (diameter)'
+                if in_mm:
+                    aperture = f'f/{1.0 / (1.0 / f_mm + 1.0 / focus["distance"]) / focus["aperture"]:.1f}'
+                lines.append(f'Aperture: {aperture}')
+
+                ratio = focus['aperture'] / np.median(apertures)
+                if max(ratio, 1 / ratio) > 1.25:
+                    lines.append(f"-> aperture {'wider' if ratio > 1 else 'narrower'} than the other cameras'")
+
+                start, end = focus['sharp']
+                lines += [
+                    f'Focus: {focus["distance"]:.{decimals}f}{unit} (blur {focus["sharpest"]:.1f} px)',
+                    f'Sharp: {start:.{decimals}f} to {end:.{decimals}f}{unit}'
+                ]
+
+            lines.append(f'Board seen: {near:.{decimals}f} to {far:.{decimals}f}{unit}')
+            if 'sharp' in focus and not focus['sharp'][0] <= middle <= focus['sharp'][1]:
+                lines.append(f"-> the middle of the board's positions ({middle:.{decimals}f}{unit}) is out of focus")
+
+        elif focuses:
+            lines.append('Focus: unknown (not enough depth or points)')
+
+    noise = [f['noise'] for f in focuses.values() if 'noise' in f]
+    notes = [f'\nErrors 1.4x larger at a {np.median(noise):.1f} px blur'] if noise else []
+
+    return format_report('Lens report', report, notes)
 
 
-def format_error_report(errors: Dict[str, float], title: str = "RMSE Report") -> str:
-    lines = [f"\n─── {title} ───"]
-    for name, err in errors.items():
-        err_str = f"{err:.4f}" if np.isfinite(err) else "Incomplete"
-        lines.append(f"  {name:<15} : {err_str} px")
-    lines.append("────────────────" + "─" * len(title))
-    return "\n".join(lines)
+def format_rig_errors(rig: 'CameraRig', per_obs_error: np.ndarray) -> str:
 
+    report = {}
+    for cam, errors in zip(rig, per_obs_error):
+        errors = errors[np.isfinite(errors)]
+        report[cam.name] = [
+            f'Mean: {errors.mean():.4f} px',
+            f'Max: {errors.max():.4f} px'
+        ] if errors.size else ['No valid observations']
 
-def format_full_rig_errors(rig: 'CameraRig', per_obs_error: np.ndarray) -> str:
-    """
-    New helper specifically for the debug script.
-    Computes Mean/Max per camera from the residual norms.
-    """
-    lines = ["\n─── Detailed Reprojection Errors ───"]
-    for i, cam in enumerate(rig):
-        cam_errs = per_obs_error[i, :]
-        valid_errs = cam_errs[np.isfinite(cam_errs)]
-        if len(valid_errs) > 0:
-            stats = f"Mean={np.mean(valid_errs):.4f} px, Max={np.max(valid_errs):.4f} px"
-        else:
-            stats = "No valid observations"
-        lines.append(f"  {cam.name:<15}: {stats}")
-    lines.append("────────────────────────────────────")
-    return "\n".join(lines)
-
-
-def convert_legacy_calibration(
-        file_path: Union[str, Path],
-        image_size: Optional[Tuple[int, int]] = None,
-        convention: ExtrinsicsConvention = 'c2w',
-        backup: bool = True,
-        precision_cutoff: float = 1e-9
-) -> None:
-    """
-    Converts a legacy calibration TOML file to the Lucida rig format.
-
-    Args:
-        file_path: Path to the input .toml file
-        image_size: Force a specific resolution (width, height)
-                    If None, it is inferred from the principal point
-        convention: Interpretation of the input vectors
-                    'c2w': tvec is Camera position in world coords, rvec is camera-to-world rotation
-                    'w2c': tvec is translation, rvec is world-to-camera rotation
-        backup: If True, renames the original file to '{name}.toml.old' before saving the new one
-        precision_cutoff: Precision cutoff to remove distortion coefficients that are essentially 0
-    """
-
-    path = Path(file_path)
-    if not path.exists():
-        raise FileNotFoundError(f"{path} does not exist.")
-
-    data = rtoml.load(path)
-
-    if 'cameras' in data:
-        print(f"File {path.name} appears to already be in the new format. Skipping.")
-        return
-
-    camera_models = []
-
-    # Variables for origin detection
-    closest_origin_dist = float('inf')
-    origin_camera_name = None
-
-    try:
-        video_files = list(path.parent.glob('*.mp4'))
-    except:
-        video_files = None
-
-    print(f"Converting {path.name}...")
-
-    for name, params in data.items():
-        K = np.array(params['camera_matrix'], dtype=np.float64)
-        D = np.array(params['dist_coeffs'], dtype=np.float64).flatten()
-
-        # Remove parameters that are essentially 0
-        D = D[np.abs(D) >= precision_cutoff]
-
-        d_len = D.size
-        if d_len == 4:
-            # Ambiguous: could be fisheye or simple...
-            # Defaulting to simple (k1, k2, p1, p2) is safer for standard lenses
-            # TODO: fisheye usually has larger coeffs, simple usually has 2 small p1, p2 ,so this could disambiguate?
-            dist_model = 'simple'
-        elif d_len == 5:
-            dist_model = 'standard'
-        elif d_len == 8:
-            dist_model = 'rational'
-        elif d_len == 12:
-            dist_model = 'thinprism'
-        elif d_len == 14:
-            dist_model = 'tilted'
-        else:
-            dist_model = 'standard'
-            print(f"Warning: Camera '{name}' has {d_len} distortion coeffs. Defaulting to 'standard'.")
-
-        if video_files is not None:
-            corresp_vid = next(vid for vid in video_files if name in vid.stem)  # TODO: This matching could be safer
-
-            vid_metadata = probe_video(corresp_vid)
-            image_size_inferred = (vid_metadata['width'], vid_metadata['height'])
-            print(f"Image resolution for camera '{name}' inferred from {corresp_vid.name}: {image_size_inferred[0]}x{image_size_inferred[1]}")
-        else:
-            image_size_inferred = None
-
-        intrinsics = Intrinsics(
-            K=K,
-            D=D,
-            image_size=image_size or image_size_inferred,
-            distortion_model=cast(DistortionModel, dist_model)
-        )
-
-        r_input = np.array(params['rvec'], dtype=np.float64).flatten()
-        t_input = np.array(params['tvec'], dtype=np.float64).flatten()
-
-        dist_from_identity = np.linalg.norm(r_input) + np.linalg.norm(t_input)
-        if dist_from_identity < closest_origin_dist:
-            closest_origin_dist = dist_from_identity
-            origin_camera_name = name
-
-        R_c2w = rotation_matrix(r_input)
-        T_c2w = np.eye(4)
-        T_c2w[:3, :3] = R_c2w
-        T_c2w[:3, 3] = t_input
-
-        extrinsics = Extrinsics(
-            T=T_c2w,
-            convention=convention
-        )
-
-        cam = CameraModel(
-            name=name,
-            intrinsics=intrinsics,
-            extrinsics=extrinsics
-        )
-        camera_models.append(cam)
-
-    rig = CameraRig(cameras=camera_models)
-
-    if origin_camera_name and closest_origin_dist < 1e-3:
-        rig.metadata['origin_camera'] = origin_camera_name
-        print(f"Detected origin camera: '{origin_camera_name}' (distance: {closest_origin_dist:.4f})")
-
-    if backup:
-        backup_path = path.with_name(f"{path.name}.old")
-        if backup_path.exists():
-            # TODO: avoid overwriting an existing backup? append timestamp or counter or idk
-            print(f"Warning: Backup file {backup_path} already exists. Overwriting.")
-
-        shutil.move(str(path), str(backup_path))
-        print(f"Original file moved to {backup_path}")
-
-    rig.save(path)
-    print(f"Successfully converted and saved {len(camera_models)} cameras to {path}")
+    return format_report('Reprojection errors', report)

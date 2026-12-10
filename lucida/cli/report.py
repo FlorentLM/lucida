@@ -38,7 +38,7 @@ def main():
 
     points2d = np.load(points_file)['arr_0'] if points_file.exists() else None
     if points2d is None:
-        print(f'No detections found ({points_file.name}). Plotting cameras only.')
+        print(f'No detections found ({points_file.name}). Reporting on the cameras only.')
 
     diagnostics.report(rig, points2d=points2d, frame=args.frame, select=args.select)
 
