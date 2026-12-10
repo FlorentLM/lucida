@@ -183,7 +183,7 @@ class MultiviewCalibrationTool:
 
         self._pending_positions = {idx: T_old2new @ T for idx, T in self._pending_positions.items()}
 
-        logger.info(f"[MultiviewTool] Origin updated. Rig metadata volume was transformed.")
+        logger.info("[MultiviewTool] Origin updated. Rig metadata volume was transformed.")
 
     def register_detection(
             self,
@@ -215,8 +215,6 @@ class MultiviewCalibrationTool:
 
         if not detection.valid or detection.nb_detected < 4:
             return False
-
-        detected_points = detection.detected_points
 
         # Fetch intrinsics from the Rig
         cam = self.rig[cam_idx]
@@ -611,6 +609,12 @@ class MultiviewCalibrationTool:
 
         logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
+        # Switch from temporary anchor to highest-quality one (the priors depend on it)
+        best_anchor_idx = self._identify_best_anchor()
+        ba_anchor_name = self.rig.get_name(best_anchor_idx)
+
+        snapshot = self._snapshot_state()
+        self.rebase_to_anchor(best_anchor_idx)
         real_cov_intr, real_cov_extr = self._get_priors()
 
         prior_intr = real_cov_intr if trust_intrinsics else None
@@ -627,12 +631,6 @@ class MultiviewCalibrationTool:
         logger.info(f"[BA] {scenario_label}.")
 
         current_P = len(self._samples_stack)
-
-        # Switch from the temporary anchor to the highest-quality one
-        best_anchor_idx = self._identify_best_anchor()
-        ba_anchor_name = self.rig.get_name(best_anchor_idx)
-
-        snapshot = self._snapshot_state()
 
         def give_up(message: str) -> bool:
             logger.error(f"[BA] {message} Rig unchanged.")
@@ -685,7 +683,8 @@ class MultiviewCalibrationTool:
 
                 # Triangulate 3D points from observed 2D points
                 C, P, N, _ = self._ba_points2d.shape
-                pts2d_flat = self._ba_points2d.reshape(C, P * N, 2)
+                points2d = np.where(np.asarray(self._ba_visibility)[..., None], self._ba_points2d, np.nan)
+                pts2d_flat = points2d.reshape(C, P * N, 2)
 
                 points3d_flat = triangulate(
                     points_dist=pts2d_flat,
@@ -797,8 +796,7 @@ class MultiviewCalibrationTool:
                 if self.profile.multiview.board_tolerance > 0:
                     self.calibration_board.object_points = np.asarray(self._object_points)
                 self._refined_object_poses = current_obj_poses
-                self._final_points2d = np.array(self._ba_points2d).copy()
-                self._final_points2d[~np.asarray(self._ba_visibility)] = np.nan
+                self._final_points2d = points2d
 
                 self._is_refined = True
 
