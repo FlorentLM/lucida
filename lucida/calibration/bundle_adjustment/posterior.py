@@ -4,7 +4,7 @@ Posterior covariance of the camera parameters, from the Jacobian at the solution
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
-from scipy.sparse import bsr_matrix, csr_matrix, issparse
+from scipy.sparse import bsr_matrix, csr_matrix, diags as sparse_diags
 
 if TYPE_CHECKING:
     from .layout import ParameterLayout
@@ -94,7 +94,11 @@ def covariance_from_jacobian(
 
     # J^T @ J (Hessian approximation)
     JtJ = J.T @ J
-    reg = 1e-8 * float(JtJ.diagonal().sum()) / n_params    # regularisation
+    sensitivity = np.sqrt(JtJ.diagonal())
+    sensitivity[sensitivity == 0] = 1.0
+    units = sparse_diags(1.0 / sensitivity)
+    JtJ = (units @ JtJ @ units).tocsr()
+    reg = 1e-12
 
     camera_cov = None
     local = layout.local_blocks()
@@ -109,8 +113,7 @@ def covariance_from_jacobian(
         if n_params > MAX_COVARIANCE_PARAMS:
             raise ValueError(f"Too many parameters ({n_params} > {MAX_COVARIANCE_PARAMS}) for dense covariance estimate")
 
-        JtJ = JtJ.toarray() if issparse(JtJ) else np.asarray(JtJ, dtype=np.float64)
-        JtJ_reg = JtJ + reg * np.eye(n_params)
+        JtJ_reg = JtJ.toarray() + reg * np.eye(n_params)
         try:
             camera_cov = np.linalg.inv(JtJ_reg)
         except np.linalg.LinAlgError:
@@ -119,7 +122,8 @@ def covariance_from_jacobian(
         nc = layout.nb_camera_params
         camera_cov = camera_cov[:nc, :nc]
 
-    full_cov = residual_variance * camera_cov
+    sensitivity = sensitivity[:len(camera_cov)]
+    full_cov = residual_variance * camera_cov / (sensitivity[:, None] * sensitivity)
 
     intr_cov, extr_cov = layout.split_covariance(full_cov)
 
