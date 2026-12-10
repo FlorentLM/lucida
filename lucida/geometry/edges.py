@@ -188,6 +188,10 @@ def edge_corners(
     X = corners + t[:, None] * u + (cu[:, 0] + cu[:, 1] * t + cu[:, 2] * t ** 2)[:, None] * nu
 
     ok = fitted[:N] & fitted[N:] & xp.isfinite(X).all(-1)
+
+    # Black and white should swap sides (if not, 1st guess was off and the wrong edges were fitted)
+    swaps = halves[:, 0] * halves[:, 1] < 0
+    ok = ok & swaps[:N] & swaps[N:]
     ok = ok & (xp.linalg.norm(X - corners, axis=-1) <= 0.1 * xp.minimum(su, sv))
     return X, ok
 
