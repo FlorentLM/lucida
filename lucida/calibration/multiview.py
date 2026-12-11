@@ -648,6 +648,7 @@ class MultiviewCalibrationTool:
 
                 self._prepare_ba_data(current_P)
                 rms_start = self._ba_data_rms()
+                median_start = float(np.median(self._ba_data_rms(per_sample=True)))
 
                 prior_K = None
                 if prior_intr is None and not {'f', 'K'} & set(self.profile.fixed.multiview):
@@ -753,12 +754,12 @@ class MultiviewCalibrationTool:
                 final = dict(K=current_K, D=current_D, T_c2w=current_T_c2w, T_o2w=current_obj_poses)
                 rms_final = self._ba_data_rms(**final)
 
-                if not np.isfinite(rms_final) or not rms_final < rms_start:
-                    return give_up(f"Rejected result: reprojection RMS {rms_final:.2f} px is not better than "
-                                   f"the start ({rms_start:.2f} px).")
-
                 rms_per_sample = self._ba_data_rms(**final, per_sample=True)
                 median_sample_rms = float(np.median(rms_per_sample))
+
+                if not np.isfinite(rms_final) or not (rms_final < rms_start or median_sample_rms < median_start):
+                    return give_up(f"Rejected result: reprojection RMS {rms_final:.2f} px is not better than "
+                                   f"the start ({rms_start:.2f} px).")
 
                 if not median_sample_rms <= self._max_sample_rms:
                     return give_up(f"Rejected result: median sample reprojection RMS {median_sample_rms:.2f} px is "
