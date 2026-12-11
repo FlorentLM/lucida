@@ -688,8 +688,6 @@ def calibrate_camera(
     calib_flags = 0
     if K is not None and D is not None:
         calib_flags |= cv2.CALIB_USE_INTRINSIC_GUESS
-        if fix_aspect_ratio:
-            calib_flags |= cv2.CALIB_FIX_ASPECT_RATIO
     if distortion_model == 'none':
         calib_flags |= (cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
                         cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6 |

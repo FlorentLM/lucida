@@ -59,7 +59,6 @@ class PointsCalibrationTool:
             known_distance: Optional[float] = None,
             distance_pair: Sequence[int] = (0, 1),
             refine_intrinsics: bool = False,
-            fix_aspect_ratio: bool = True,
             tolerance: float = 1e-8,
             max_nfev: int = 500,
             silent: bool = False,
@@ -125,7 +124,6 @@ class PointsCalibrationTool:
             known_distance,
             distance_pair,
             refine_intrinsics,
-            fix_aspect_ratio,
             tolerance,
             max_nfev,
             silent
@@ -542,7 +540,6 @@ class PointsCalibrationTool:
         anchor_idx,
         known_points,
         refine_intrinsics,
-        fix_aspect_ratio,
         tolerance,
         max_nfev,
         silent
