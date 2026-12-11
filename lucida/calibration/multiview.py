@@ -815,7 +815,7 @@ class MultiviewCalibrationTool:
                 self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
                 # Persist data for this successful refinement
-                if self.profile.multiview.board_tolerance > 0 or self.profile.multiview.board_flatness > 0:
+                if self.profile.board.tolerance > 0 or self.profile.board.flatness > 0:
                     self.calibration_board.object_points = np.asarray(self._object_points)
                 self._refined_object_poses = current_obj_poses
                 self._final_points2d = points2d
@@ -1034,8 +1034,8 @@ class MultiviewCalibrationTool:
 
         # A printed board is rarely the ideal grid so we refine them
         square = self.calibration_board.square_length
-        board_tolerance = self.profile.multiview.board_tolerance / 100 * square
-        board_flatness = self.profile.multiview.board_flatness / 100 * square
+        board_tolerance = self.profile.board.tolerance / 100 * square
+        board_flatness = self.profile.board.flatness / 100 * square
 
         if board_tolerance > 0 or board_flatness > 0:
             res = best[1]

@@ -46,6 +46,17 @@ class RefineSettings:
 
 
 @dataclass
+class BoardSettings:
+    """How far the board's points can be from the ideal grid (both passes refine them)."""
+
+    # Std dev of the positions of the printed points (in the board plane)
+    tolerance: float = 1.0    # % of a square. 0 = exact
+
+    # Same for their heights, for a board that is not flat (e.g. bent paper)
+    flatness: float = 0.0     # % of a square. 0 = flat
+
+
+@dataclass
 class MonocularSettings:
     """Single camera calibration."""
 
@@ -77,12 +88,6 @@ class MultiviewSettings:
 
     # Max reprojection RMS of a sample for online gate on new samples, and median sample after a BA
     max_sample_rms: float = 5.0     # px
-
-    # Std dev of the positions of the board's printed points (in the board plane)
-    board_tolerance: float = 1.0    # % of a square
-
-    # Board's points heights, for a board that is not flat (e.g. bent paper)
-    board_flatness: float = 0.0    # % of a square. 0 = flat
 
     # Std dev around the focal lengths predicted from the lens specs (--focal, --pixel-pitch, board in mm)
     lens_tolerance: float = 0.0    # % of the focal length. 0 = no prediction
@@ -193,6 +198,8 @@ class Profile:
 
     name: str
 
+
+    board: BoardSettings = field(default_factory=BoardSettings)
     monocular: MonocularSettings = field(default_factory=MonocularSettings)
     multiview: MultiviewSettings = field(default_factory=MultiviewSettings)
 
@@ -230,6 +237,7 @@ class Profile:
         data.setdefault('name', path.stem)
 
         tables = {
+            'board': BoardSettings,
             'monocular': MonocularSettings,
             'multiview': MultiviewSettings,
             'fixed': FixedParameters,

@@ -290,16 +290,16 @@ Note: The intrinsics pass has OpenCV's limits: `cx` and `cy` are fixed together,
 
 ## Imperfect boards
 
-Printed boards are never exactly the grid in the file. The extrinsics pass refines each board point within the
+Printed boards are never exactly the grid in the file. Both passes refine each board point within the
 board's plane, limited by the profile's tolerance (std dev, in % of a square).
 
-`board_tolerance` corrects for printing errors/scale/offsets in the pattern
-`board_flatness` corrects for board twist/bend
+`tolerance` corrects for printing errors/scale/offsets in the pattern
+`flatness` corrects for board twist/bend
 
 ```toml
-[multiview]
-board_tolerance = 1.0    # default (0 treats the board as exact)
-board_flatness = 0.0     # default: flat (1.0 in the macro profile)
+[board]
+tolerance = 1.0    # default (0 treats the board as exact)
+flatness = 0.0     # default: flat (1.0 in the macro profile)
 ```
 
 The refined points are saved in the board TOML and used by later calibrations with it. From Python, `tool.refine()`

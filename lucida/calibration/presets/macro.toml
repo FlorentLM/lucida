@@ -3,6 +3,14 @@
 
 name = "macro"
 
+#   "auto" (square unless clearly not), a number (1.0 = square), "keep" (the starting ratio) or "free" (estimated)
+# How far the board's points can be from the ideal grid (both passes refine them)
+[board]
+# Std dev of the positions of the printed points (in the board plane)
+tolerance = 1.0      # % of a square. 0 = exact (15 μm in our setup)
+# Same for their heights, for a board that is not flat (e.g. bent paper)
+flatness = 1.0       # % of a square. 0 = flat
+
 [monocular]
 min_samples = 15
 max_samples = 100
@@ -23,10 +31,6 @@ max_position_disagreement = 250    # % of the board diagonal
 max_depth_ratio = 2.0
 # Max reprojection RMS of a sample for online gate on new samples, and median sample after a BA
 max_sample_rms = 5.0       # px
-# Std dev of the positions of the board's printed points (in the board plane)
-board_tolerance = 1.0      # % of a square. 0 = flat (15 μm in our setup)
-# Board's points heights, for a board that is not flat (e.g. bent paper)
-board_flatness = 1.0       # % of a square. 0 = flat
 # Std dev around the focal lengths predicted from the lens specs (--focal, --pixel-pitch, board in mm), in %. 0 = no prediction
 lens_tolerance = 2.0       # % of the focal length
 
