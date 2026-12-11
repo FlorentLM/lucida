@@ -136,6 +136,7 @@ def run_bundle_adjustment(
         - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...] (fixed
                                  parameters: their prior covariance, or the placeholder variance)
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
+        - covariance_cameras: Joint covariance of the cameras (poses and intrinsics together)
         - jacobian: Jacobian at the solution (sparse CSR, residuals x parameters of the layout)
         - layout: ParameterLayout of the optimisation vector
         - distortion_diagnostics: Distortion coefficients that ended up close to their bounds
@@ -457,6 +458,8 @@ def run_bundle_adjustment(
 
         if cov_extr_final is not None:
             results['covariance_extrinsics'] = cov_extr_final
+
+        results['covariance_cameras'] = layout.camera_covariance(full_cov, np.asarray(cam_rvecs_opt))
 
     except Exception as e:
         warnings.warn(f"Failed to estimate covariance: {e}")

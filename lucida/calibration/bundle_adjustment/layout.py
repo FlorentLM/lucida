@@ -619,6 +619,27 @@ class ParameterLayout:
 
         return intr, extr
 
+    def camera_covariance(self, cov: np.ndarray, camera_rvecs: np.ndarray) -> np.ndarray:
+        """
+        Camera part of the covariance -> (C * n, C * n), with for each cam:
+            [w, d, fx, fy, cx, cy, distortion] with w, d small camera motions in its own frame
+        """
+
+        n = 10 + self.nb_dist
+        B = np.zeros((self.nb_cams, n, len(cov)))
+        for c in range(self.nb_cams):
+            B[c][6:, self.intrinsics_indices(0 if self.is_shared else c)] = self._to_stored[:, self.intr_free]
+
+        if 'extrinsics' in self:
+            for k, c in enumerate(self.optim_cams):
+                idx = self.extrinsics_indices(k)
+                r = np.asarray(camera_rvecs[c], dtype=np.float64)
+                B[c, :3, idx[:3]] = -right_jacobian(r).T
+                B[c, 3:6, idx[3:]] = -rotation_matrix(r)
+
+        B = B.reshape(self.nb_cams * n, -1)
+        return B @ cov @ B.T
+
 
 def scene_scale(cameras_poses, object_points, object_poses, visibility_mask) -> Optional[float]:
     """

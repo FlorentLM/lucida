@@ -6,6 +6,7 @@ import matplotlib.pyplot as plt
 
 from lucida import CameraRig
 from lucida import visualisation as viz
+from lucida.geometry import largest_std
 from lucida.utils import format_intrinsics_report, format_extrinsics_report, format_lens_report, format_rig_errors
 
 
@@ -49,7 +50,15 @@ def report(
         return {}
 
     visibility = np.isfinite(points2d).all(axis=-1)
-    points3d = rig.triangulate(points2d)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', category=UserWarning)
+        points3d, covariance = rig.triangulate(points2d.reshape(len(rig), -1, 2), return_covariance=True)
+
+    points3d = points3d.reshape(points2d.shape[1:-1] + (3,))
+
+    uncertainty = largest_std(covariance).reshape(points3d.shape[:-1])     # std dev, worst direction
+    known = np.isfinite(uncertainty)
 
     metrics = rig.compute_metrics(
         points2d=points2d,
@@ -67,6 +76,13 @@ def report(
     print(format_rig_errors(rig, per_obs_err))
     print(f"Global MRE: {metrics['mre']:.4f} px")
     print(f"Global STD: {metrics['std']:.4f} px")
+
+    if known.any():
+        print(
+            f"3D uncertainty (std dev in the worst direction): median {np.nanmedian(uncertainty):.3g}, "
+            f"95 % of points below {np.nanpercentile(uncertainty, 95):.3g}"
+            + ("" if 'uncertainty' in rig.stats else " (observations only, calibration uncertainty not known)")
+        )
 
     if np.all(np.isnan(per_point_err)):
         worst, worst_point = None, None
@@ -123,6 +139,15 @@ def report(
         cmap='turbo',
         vmax=5.0
     )
+
+    if known.any():
+        viz.plot_spatial_metric(
+            points3d=points3d,
+            metric_values=uncertainty,
+            metric_name='3D uncertainty (std dev, worst direction)',
+            cmap='turbo',
+            vmax=float(np.nanpercentile(uncertainty, 98))
+        )
 
     if any(cam.intrinsics.has_focus for cam in rig):
         viz.plot_blur(rig)

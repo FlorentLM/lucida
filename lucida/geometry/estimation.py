@@ -513,6 +513,27 @@ def are_collinear(
     return spread[..., 1] <= tolerance * spread[..., 0]
 
 
+def outlier_bounds(
+        values: np.ndarray,
+        method: str = 'iqr',
+        percentile: float = 1.0,
+        iqr_factor: float = 1.5
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Range (low, high) of the values (N, ...) that are not outliers.
+    Method is 'iqr' or 'percentile' (any other: range of all the values).
+    """
+
+    if method == 'iqr':
+        q25, q75 = np.nanpercentile(values, (25, 75), axis=0)
+        return q25 - iqr_factor * (q75 - q25), q75 + iqr_factor * (q75 - q25)
+
+    if method == 'percentile':
+        return tuple(np.nanpercentile(values, (percentile, 100 - percentile), axis=0))
+
+    return np.min(values, axis=0), np.max(values, axis=0)
+
+
 def estimate_volume(
         points3d: np.ndarray,
         errors: Optional[np.ndarray] = None,
@@ -520,11 +541,13 @@ def estimate_volume(
         method: str = 'iqr',
         percentile: float = 1.0,
         iqr_factor: float = 1.5,
-        padding: float = 0.0
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Dict[str, Tuple[float, float]]]:
+        padding: float = 0.0,
+        uncertainty: Optional[np.ndarray] = None,
+        max_uncertainty: Optional[float] = None
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Dict[str, Tuple[float, float]], Optional[float]]:
     """
     Compute a working volume (convex hull) from calibration points.
-    Performs statistical filtering (error + spatial) before computing the hull.
+    Performs statistical filtering (error + uncertainty + spatial) before computing the hull.
 
     Args:
         points3d: (N, 3) 3D points
@@ -534,10 +557,14 @@ def estimate_volume(
         percentile: Percentile to clip (0-100) if method='percentile'
         iqr_factor: Multiplier for IQR if method='iqr'
         padding: Fractional expansion of the hull (e.g. 0.05)
+        uncertainty: (N,) std devs of the points, NaN where unknown (points left out, unless all are unknown)
+        max_uncertainty: Largest std dev allowed. Default: outliers are left out (with 'method')
 
     Returns:
+        vertices: (V, 3) Vertices of the hull
         hull_equations: (F, 4) Array of plane equations [nx, ny, nz, offset], or None if failed
         aabb: Dictionary {'x': (min, max), ...} representing the bounding box of the hull
+        uncertainty: Largest std dev of the points used, or None if unknown
     """
 
     p3d_shape = points3d.shape[:-1]
@@ -559,30 +586,33 @@ def estimate_volume(
     errs = np.asarray(errors)
 
     mask_err = (errs < error_threshold) & np.all(np.isfinite(p3d), axis=-1)
+
+    # Uncertainty filtering (points seen by few cameras, from similar directions...)
+    std = None if uncertainty is None else np.reshape(uncertainty, -1)
+
+    known = np.isfinite(std) if std is not None else np.zeros(1, dtype=bool)
+    if known.any():
+        if max_uncertainty is None:
+            max_uncertainty = outlier_bounds(std[known], method, percentile, iqr_factor)[1]
+        mask_err &= std <= max_uncertainty
+
     valid_p3d = p3d[mask_err]
 
     if len(valid_p3d) < 4:
-        raise ValueError(f"Not enough points ({len(valid_p3d)}) under error threshold ({error_threshold}).")
+        raise ValueError(
+            f"Not enough points ({len(valid_p3d)}) under error threshold ({error_threshold})"
+            + (f" and uncertainty threshold ({max_uncertainty:.3g})." if known.any() else ".")
+        )
 
     # Spatial filtering
-    if method == 'iqr':
-        q25 = np.nanpercentile(valid_p3d, 25, axis=0)
-        q75 = np.nanpercentile(valid_p3d, 75, axis=0)
-        iqr = q75 - q25
-        low = q25 - iqr_factor * iqr
-        high = q75 + iqr_factor * iqr
-    elif method == 'percentile':
-        low = np.nanpercentile(valid_p3d, percentile, axis=0)
-        high = np.nanpercentile(valid_p3d, 100 - percentile, axis=0)
-    else:
-        low = np.min(valid_p3d, axis=0)
-        high = np.max(valid_p3d, axis=0)
-
+    low, high = outlier_bounds(valid_p3d, method, percentile, iqr_factor)
     mask_spatial = np.all((valid_p3d >= low) & (valid_p3d <= high), axis=-1)
+
     inliers = valid_p3d[mask_spatial]
+    largest = float(std[mask_err][mask_spatial].max(initial=0.0)) if known.any() else None
 
     if len(inliers) < 4:
-        raise ValueError("Spatial filtering removed too many points. Cannot compute hull.")
+        raise ValueError('Spatial filtering removed too many points. Cannot compute hull.')
 
     # Convex hull (Scipy / CPU)
     inliers_np = np.asarray(inliers)
@@ -625,7 +655,7 @@ def estimate_volume(
         else:
             aabb = {}
 
-    return vertices, hull_equations, aabb
+    return vertices, hull_equations, aabb, largest
 
 
 def check_hull_inclusion(

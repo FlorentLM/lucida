@@ -29,6 +29,7 @@ from lucida.geometry import (
     project_to_views_multi,
     project_object_to_views,
     triangulate_norm, px_to_norm, estimate_volume, check_hull_inclusion,
+    point_covariance, covariance_factor, pixel_noise, largest_std,
 )
 
 
@@ -1298,6 +1299,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # force sync immediately
         self._ensure_synced()
+        self.set_uncertainty(None)
 
     @synchronized
     def project(
@@ -1362,8 +1364,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             weights: Optional[ArrayLike] = None,
             cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
             undistorted: bool = False,
-            method: str = 'linear'
-    ) -> np.ndarray:
+            method: str = 'linear',
+            use_blur: bool = False,
+            return_covariance: bool = False,
+            noise: Optional[float] = None
+    ) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
         """
         Triangulates 3D points from 2D observations across all cameras.
 
@@ -1375,9 +1380,16 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             undistorted: If True, input is already undistorted pixels
             method: 'linear' (DLT, default), 'rays' (point closest to observation rays: for blobs, markers,
                     body parts) or 'reprojection' (least reprojection error: for sharp image features)
+            use_blur: If True, cameras count less for the points that are out of their focus (multiplies 'weights', if
+                    given). Cameras with unknown focus are not changed
+            return_covariance: Also return the covariances of the points
+            noise: Std dev of the observations (px per axis) where the weight is 1, for return_covariance.
+                   Default: estimated from the reprojection errors of these points, or from those of the calibration
+                   if there are too few points
 
         Returns:
             points3d: Triangulated 3D points in world coordinates (N, 3), or (3,) for a single point
+            covariance: if return_covariance, (N, 3, 3), or (3, 3) for a single point
         """
         self._ensure_synced()
 
@@ -1405,15 +1417,148 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         K = self._K_stack[idx]
 
-        points3d = triangulate_norm(
-            points_norm=pts2d_norm,
-            T_w2c=self._T_stack[idx],
-            weights=weights,
-            focal=np.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1),
-            method=method
+        def solve(w):
+            return triangulate_norm(
+                points_norm=pts2d_norm,
+                T_w2c=self._T_stack[idx],
+                weights=w,
+                focal=np.stack([K[:, 0, 0], K[:, 1, 1]], axis=-1),
+                method=method
+            )
+
+        points3d = solve(weights)
+
+        # The blur depends on the distances of the points: found with a first triangulation
+        if use_blur:
+            cams = [self._cameras[i] for i in idx]
+            if not any(cam.intrinsics.has_focus for cam in cams):
+                raise ValueError("use_blur: the focus of the cameras is not known (found when calibrating the "
+                                 "extrinsics from images of a board).")
+
+            blur_w = np.stack([cam.intrinsics.blur_weights(cam.blur(points3d)) for cam in cams])
+            weights = blur_w if weights is None else weights * blur_w
+            points3d = solve(weights)
+
+        if not return_covariance:
+            return points3d[0] if single_point else points3d
+
+        seen = np.where(np.isfinite(pts2d_norm).all(axis=-1), 1.0 if weights is None else weights, 0.0)
+        if noise is None:
+            uv = self.project(points3d.reshape(-1, 3), cameras=idx, apply_distortion=not undistorted)
+            noise = pixel_noise(points2d.reshape(uv.shape) - uv, seen.reshape(uv.shape[:2]))
+
+        cov = self.point_covariance(points3d, weights=seen, cameras=idx, noise=noise, method=method)
+
+        return (points3d[0], cov[0]) if single_point else (points3d, cov)
+
+    @synchronized
+    def point_covariance(
+            self,
+            points3d: ArrayLike,
+            weights: Optional[ArrayLike] = None,
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None,
+            noise: Optional[float] = None,
+            method: str = 'linear'
+    ) -> np.ndarray:
+        """
+        Uncertainty of triangulated 3D points, from the noise of their observations and from the uncertainty of the
+        calibration.
+
+        This is the uncertainty relative to the rest of the scene: errors of the calibration that move, rotate or scale
+        the whole scene are left out (except if the world is that of known points). Systematic errors (wrong lens
+        model, wrong board size, wrong 2D points) are not known, so not included.
+
+        Args:
+            points3d: World points (..., 3)
+            weights: Optional weights of the observations (C, ...), taken as noise / std dev: 0 or NaN where not seen.
+                     Default: 1 in all the images that the points fall in
+            cameras: Optional, subset of cameras (weights passed only for the subset)
+            noise: Std dev of observations with a weight of 1 (px per axis). Default: that of the calibration
+            method: Triangulation method ('linear', 'rays' or 'reprojection')
+
+        Returns:
+            Covariances (..., 3, 3), in world units squared. NaN for points seen by fewer than 2 cameras
+        """
+        self._ensure_synced()
+
+        idx = self._resolve_subset_indices(cameras)
+        shape = np.shape(points3d)[:-1]
+        X = np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+
+        if weights is None:
+            uv = np.asarray(self.project(X, cameras=idx))
+            size = np.array([self._cameras[i].image_size for i in idx])[:, None, :]
+            w = ((uv >= 0) & (uv < size)).all(axis=-1).astype(np.float64)
+        else:
+            w = np.nan_to_num(np.asarray(self._subset_views(np.asarray(weights), idx, 'weights'), dtype=np.float64))
+            w = w.reshape(len(idx), -1)
+
+        if noise is None:
+            if self.rms is None or not np.isfinite(self.rms):
+                raise ValueError("The noise of the observations is not known (no calibration errors in this rig): "
+                                 "pass 'noise'.")
+            noise = self.rms / np.sqrt(2)
+
+        factor = self.uncertainty_factor(idx)
+        if factor is None:
+            warnings.warn("The uncertainty of this calibration is not known: the uncertainty of the points only "
+                          "includes the noise of the observations.")
+
+        cov = point_covariance(
+            X, self._T_stack[idx], self._K_stack[idx], self._D_stack[idx], self.distortion_model,
+            weights=w, noise=noise, factor=factor, method=method
         )
 
-        return points3d[0] if single_point else points3d
+        return cov.reshape(shape + (3, 3))
+
+    def uncertainty_factor(
+            self,
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None
+    ) -> Optional[np.ndarray]:
+        """
+        Uncertainty of the cameras, as L (C, n, r): their joint covariance is L @ L.T, with L reshaped to (C * n, r).
+        None if not known for all of them.
+        """
+
+        stored = self.stats.get('uncertainty')
+        names = [self._cameras[i].name for i in self._resolve_subset_indices(cameras)]
+        if stored is None or not set(names) <= set(stored['cameras']):
+            return None
+
+        L = np.asarray(stored['factor'], dtype=np.float64)
+        L = L.reshape(len(stored['cameras']), -1, L.shape[-1])
+
+        return L[[stored['cameras'].index(n) for n in names]]
+
+    @mutates
+    def set_uncertainty(self, covariance: Optional[ArrayLike], points3d: Optional[ArrayLike] = None):
+        """
+        Stores the uncertainty of the cameras, to estimate that of triangulated points.
+
+        Args:
+            covariance: Covariance of the parameters of all the cameras (C * n, C * n), or None if unknown.
+                        (n parameters per camera: rotation, translation (in the camera's frame), fx, fy, cx, cy, distortion)
+            points3d: Points of the scene (N, 3). If given, errors that only move, rotate or scale the whole scene are ignored.
+        """
+        self._ensure_synced()
+
+        self.stats.pop('uncertainty', None)
+        if covariance is None or not np.isfinite(covariance).all():
+            return
+
+        L = covariance_factor(
+            covariance=covariance,
+            T_w2c=self._T_stack,
+            K=self._K_stack,
+            D=self._D_stack,
+            distortion_model=self.distortion_model,
+            points3d=points3d
+        )
+
+        self.stats['uncertainty'] = {
+            'cameras': list(self.names),
+            'factor': L.tolist()
+        }
 
     @synchronized
     def undistort(
@@ -1621,14 +1766,15 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             method: str = 'iqr',
             percentile: float = 1.0,
             iqr_factor: float = 1.5,
-            padding: float = 0.05
+            padding: float = 0.05,
+            max_uncertainty: Optional[float] = None
     ):
         """
         Computes and stores the working volume (convex hull) to the rig metadata.
-        Filters outliers based on reprojection error and statistical distribution.
+        Filters outliers based on reprojection error, uncertainty (if points2d are given) and statistical distribution.
 
         Args:
-            points2d: Optional 2D observations (C, N, 2)
+            points2d: Optional 2D observations (C, N, 2), NaN where not seen
             points3d: Optional 3D points (N, 3). If not provided, points2d are triangulated
             weights: Optional weights for triangulation
             errors: Optional error values to use in statistical estimation (otherwise computed, provided points are passed)
@@ -1636,6 +1782,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             method: Statistical method ('iqr' or 'percentile') to clip spatial outliers
             percentile: Percentile to clip (used for 'percentile' method)
             iqr_factor: Multiplier for IQR (used for 'iqr' method)
+            max_uncertainty: Largest std dev of a point to be included, in its worst direction (world units).
+                             Default: points whose std dev is an outlier (with 'method') are left out
         """
 
         self._ensure_synced()
@@ -1656,14 +1804,27 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         else:
             errs = None
 
-        vertices, hull_eqs, aabb = estimate_volume(
+        std = None
+        if points2d is not None:
+            X = np.asarray(p3d).reshape(-1, 3)
+            uv = np.asarray(points2d).reshape(len(self), -1, 2)
+
+            w = np.where(np.isfinite(uv).all(axis=-1), 1.0 if weights is None else np.reshape(weights, uv.shape[:2]), 0.0)
+            noise = pixel_noise(uv - self.project(X), w)
+
+            if noise is not None or self.rms is not None:
+                std = largest_std(self.point_covariance(X, weights=w, noise=noise))
+
+        vertices, hull_eqs, aabb, uncertainty = estimate_volume(
             points3d=p3d,
             errors=errs,
             error_threshold=error_threshold,
             method=method,
             percentile=percentile,
             iqr_factor=iqr_factor,
-            padding=padding
+            padding=padding,
+            uncertainty=std,
+            max_uncertainty=max_uncertainty
         )
 
         self.metadata['working_volume'] = {
@@ -1672,6 +1833,8 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             'padding': float(padding)
         }
 
+        if uncertainty is not None:
+            self.metadata['working_volume']['uncertainty'] = uncertainty
         if vertices is not None:
             self.metadata['working_volume']['vertices'] = vertices.tolist()
         if hull_eqs is not None:

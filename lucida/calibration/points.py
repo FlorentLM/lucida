@@ -7,7 +7,7 @@ from lucida.core.camera_rig import CameraRig
 from lucida.calibration.profiles import Profile
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
 from lucida.calibration.calib_commons import solve_pnp
-from lucida.calibration.covariance import valid_prior
+from lucida.calibration.covariance import valid_prior, rescale_covariance
 from lucida.geometry import (
     reprojection_metrics, undistort_to_norm, invert_transform, triangulate_linear, transform_points, project_to_views
 )
@@ -279,6 +279,12 @@ class PointsCalibrationTool:
             cov_extr_stack=cov_extr_final,
         )
 
+        cov_cameras = results.get('covariance_cameras')
+        if cov_cameras is not None:
+            cov_cameras = rescale_covariance(cov_cameras, C, scale)
+
+        self.rig.set_uncertainty(cov_cameras, None if known_points else X)
+
         if known_points:
             self.rig.metadata['origin'] = 'points'
         else:
@@ -315,6 +321,7 @@ class PointsCalibrationTool:
 
         try:
             self.rig.set_working_volume(
+                points2d=uv_nan[:, X_ok],
                 points3d=X[X_ok],
                 errors=np.asarray(metrics['mre_per_point'])[X_ok],
                 error_threshold=2.5

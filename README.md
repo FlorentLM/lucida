@@ -204,6 +204,56 @@ Other options:
 Board and profile paths are stored relative to the rig folder when they are inside it, so the folder can be moved.
 Several rigs can share one board file by passing the same `--board`.
 
+### Focus and aperture
+
+The extrinsics pass also measures how blurred the board's points are. The lens report then shows where each camera is
+focused:
+
+```
+banana:
+  ...
+  Aperture: f/4.6
+  Focus: 210.3 mm (blur 1.8 px)
+  Sharp: 208.7 to 211.9 mm
+  Board seen: 206.5 to 213.0 mm
+```
+
+Distances are from the camera, in board units. Aperture is given as a diameter, or as an f-number if the rig has the pixel pitch (with the board in mm).
+
+Note: Aperture estimation is approximate. It needs the `edges` corner refinement method (it is the default).
+
+The focus info is saved in the rig file.
+
+```python
+from lucida.visualisation import plot_blur
+
+rig.blur(points3d)                                  # Expected blur (px) of 3D points in each camera
+rig.triangulate(points2d, use_blur=True)            # Make out-of-focus views count less
+plot_blur(rig)                                      # Blur over a slice of the scene
+```
+
+Note: `use_blur` multiplies the `weights` you pass (for example a tracker's confidences). How fast weights drop with blur is
+measured during the calibration. Other points can suffer more or less from blur. You can set the weights yourself (compute them from `rig.blur`) and pass them directly as `weights`.
+
+### 3D uncertainty
+
+```python
+points3d, cov = rig.triangulate(points2d, weights=confidences, return_covariance=True)   # cov: (N, 3, 3)
+std = np.sqrt(np.diagonal(cov, axis1=-2, axis2=-1))     # Along x, y, z (in board units)
+
+rig.point_covariance(points3d)                          # Expected anywhere, without observations
+rig.set_working_volume(points2d, max_uncertainty=0.01)  # Only where the std dev is below 0.01
+```
+
+This combines the noise of the 2D points and the uncertainty of the calibration.
+
+Notes:
+- Weights count as 1 / noise: a point of weight 0.5 is taken to be twice as noisy.
+- The noise at weight 1.0 is estimated from the reprojection errors of the points you pass, or you can set it with `noise=` (in px).
+- The calibration's working volume ommits points with large uncertainty.
+- It is relative to the scene: errors that move, rotate or scale everything together are not counted.
+- It can't account for systematic errors (wrong square size, wrong lens model, mistracked points, etc).
+
 ### `lucida-report`
 
 Prints the intrinsics, extrinsics and reprojection errors, and plots the camera layout, error maps and parameter

@@ -105,7 +105,8 @@ class IOMixin(ABC):
         data = self.to_dict()
 
         special_precisions = {
-            'covariance': 12
+            'covariance': 12,
+            'uncertainty': 16
         }
 
         # Ensure metadata exists and update timestamp

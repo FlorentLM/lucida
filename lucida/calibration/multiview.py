@@ -11,7 +11,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree, connected_components
 from lucida.core.camera_rig import CameraRig
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior
+from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior, rescale_covariance
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
     run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
@@ -800,6 +800,7 @@ class MultiviewCalibrationTool:
 
                 try:
                     self.rig.set_working_volume(
+                        points2d=points2d,
                         points3d=points3d,
                         errors=metrics.get('mre_per_point'),
                         error_threshold=2.5
@@ -1087,6 +1088,10 @@ class MultiviewCalibrationTool:
                 if cov is not None and np.shape(cov)[-1] == 6:
                     S = np.diag([1.0, 1.0, 1.0, scale, scale, scale])    # rvec, tvec
                     refined['covariance_extrinsics'] = S @ np.asarray(cov) @ S
+
+                cov = refined.get('covariance_cameras')
+                if cov is not None:
+                    refined['covariance_cameras'] = rescale_covariance(cov, self._nb_cameras, scale)
 
                 moved = np.linalg.norm(refined['object_points_opt'] - nominal, axis=-1)
                 logger.info(

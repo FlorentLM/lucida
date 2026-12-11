@@ -152,7 +152,7 @@ def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float =
     vals, vecs = vals[order], vecs[:, order]
 
     # Calculate radii (std dev * scale)
-    radii = np.sqrt(vals) * scale
+    radii = np.sqrt(np.maximum(vals, 0.0)) * scale
 
     # Generate unit sphere
     u = np.linspace(0.0, 2.0 * np.pi, 20)
@@ -175,7 +175,7 @@ def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float =
 def draw_covariance(
         rig: CameraRig,
         sigma: float = 3.0,
-        scale: float = 1.0,
+        scale: Optional[float] = 1.0,
         color: str = 'orange',
         alpha: float = 0.2,
         title: Optional[str] = None,
@@ -183,29 +183,44 @@ def draw_covariance(
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
     """
-    Draws uncertainty ellipsoids around camera centers based on their extrinsics covariance.
+    Draws uncertainty ellipsoids around camera centers.
 
     Args:
         sigma: Statistical confidence (1.0 = 68%, 2.0 = 95%, 3.0 = 99.7%)
-        scale: Artificial multiplier to make microscopic errors visible in large scenes.
+        scale: Artificial multiplier to make microscopic errors visible in large scenes. None: automatic
     """
 
     ax = _init_plot(ax)
 
     view_transform = np.asarray(view_transform) if view_transform is not None else np.eye(4)
-    total_scale = sigma * scale
+
+    # Covariance of camera centres in world axes
+    covariances = {}
+    factor = rig.uncertainty_factor()
+    if factor is not None:
+        for cam, L in zip(rig, factor):
+            shift = np.asarray(cam.R_c2w) @ L[3:6]
+            covariances[cam.name] = shift @ shift.T
+    else:
+        for cam in rig:
+            if cam.extrinsics.covariance is not None:
+                # Extrinsics covariance is 6x6 [rx, ry, rz, tx, ty, tz] (c-to-w)
+                covariances[cam.name] = np.asarray(cam.extrinsics.covariance)[3:6, 3:6]
+
+    if scale is None:
+        # Longest ellipsoid: up to 10 % of the distance to the scene (1, 2 or 5 x power of 10)
+        longest = sigma * np.sqrt(max((np.linalg.eigvalsh(c)[-1] for c in covariances.values()), default=0.0))
+        most = 0.1 * float(np.median(rig.depths)) / longest if longest > 0 else 1.0
+        power = 10.0 ** np.floor(np.log10(most))
+        scale = float(power * max(m for m in (1, 2, 5) if m * power <= most * (1 + 1e-9)))
 
     for cam in rig:
-        if cam.extrinsics.covariance is None:
+        if cam.name not in covariances:
             continue
-
-        # Extrinsics covariance is 6x6 [rx, ry, rz, tx, ty, tz]
-        covariance = np.asarray(cam.extrinsics.covariance)
-        pos_cov_world = covariance[3:6, 3:6]
 
         center_world = np.asarray(cam.center)
 
-        X, Y, Z = _generate_ellipsoid(pos_cov_world, center_world, scale=total_scale)
+        X, Y, Z = _generate_ellipsoid(covariances[cam.name], center_world, scale=sigma * scale)
 
         # Transform to mpl viz frame
         sh = X.shape
@@ -746,7 +761,7 @@ def draw_calibration_scene(
     draw_covariance(
         rig,
         sigma=3.0,
-        scale=100.0,
+        scale=None,
         view_transform=T_view,
         ax=ax
     )

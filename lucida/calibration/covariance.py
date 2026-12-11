@@ -105,3 +105,19 @@ def intrinsics_covariance_from_opencv(
         cov[0, 1] = cov[1, 0] = ratio * std[1] ** 2
 
     return cov
+
+
+def rescale_covariance(
+        covariance: np.ndarray,
+        nb_cameras: int,
+        scale: float
+    ) -> np.ndarray:
+    """
+    Joint covariance of the cameras after rescaling the scene (only affects the translations).
+    """
+    n = len(covariance) // nb_cameras
+    S = np.ones((nb_cameras, n))
+    S[:, 3:6] = scale
+    S = S.ravel()
+
+    return S[:, None] * covariance * S
