@@ -4,9 +4,8 @@ import cv2
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.geometry import (
-    project_full, reprojection_metrics, compose_transform_matrix, transform_points, undistort_points
+    project_full, project_object_to_views, reprojection_metrics, compose_transform_matrix, transform_points, undistort_points
 )
-from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 
@@ -66,9 +65,9 @@ class CalibrateCameraResult:
 
     success: bool
 
-    K: Optional[np.ndarray] = None
-    D: Optional[np.ndarray] = None
+    intrinsics: Optional[Intrinsics] = None
     poses: Optional[np.ndarray] = None  # Transform matrices (N, 4, 4)
+    board_points: Optional[np.ndarray] = None   # (N, 3), refined or as given
 
     rms_euclidean: float = np.inf
     rms_per_view: Optional[np.ndarray] = field(default=None, repr=False)
@@ -483,9 +482,10 @@ FOCAL_SEARCH_ABS_SLACK = 0.05                      # absolute RMS slack (px) add
 
 
 def search_focal(
-        object_points: Sequence[ArrayLike],
-        image_points: Sequence[ArrayLike],
+        board_points: ArrayLike,
+        views: Sequence[Detection],
         image_size_wh: Sequence[int],
+        pixel_ratio: float = 1.0,
         max_views: int = 50,
         fovs_deg: Optional[ArrayLike] = None,
         central: float = FOCAL_SEARCH_CENTRAL,
@@ -498,7 +498,8 @@ def search_focal(
     Near-orthographic views only bound the focal from below.
 
     Returns None or a dict:
-        f, rms:         best focal (px) and its RMS
+        f, rms:         best focal (mean of fx and fy, px) and its RMS
+        K:              Camera matrix with this focal (and fx / fy = pixel_ratio)
         f_range:        (min, max) focals within tolerance of the best
         bounded_above:  False if f_range reaches the longest focal tried
         informative:    False if the minimum sits at an end of the grid (-> don't trust 'f')
@@ -506,16 +507,16 @@ def search_focal(
     """
 
     w, h = int(image_size_wh[0]), int(image_size_wh[1])
-    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
-    radius = central * np.hypot(w / 2.0, h / 2.0)
+    cx, cy = (w - 1) / 2.0, pixel_ratio * (h - 1) / 2.0     # (y in units of fx)
+    radius = central * np.hypot(w / 2.0, pixel_ratio * h / 2.0)
 
     central_views = []
     full_views = []
 
-    for obj, img in zip(object_points, image_points):
+    for view in views:
 
-        obj = np.asarray(obj, dtype=np.float64).reshape(-1, 3)
-        img = np.asarray(img, dtype=np.float64).reshape(-1, 2)
+        obj = np.asarray(board_points, dtype=np.float64)
+        img = np.asarray(view.image_points, dtype=np.float64) * (1.0, pixel_ratio)
 
         valid = np.isfinite(img).all(axis=1) & np.isfinite(obj).all(axis=1)
 
@@ -606,13 +607,16 @@ def search_focal(
     if within.size == 0:    # minimum sharper than the grid's spacing
         within = np.array([f_best])
 
+    mean = (1.0 + 1.0 / pixel_ratio) / 2.0
+
     return {
-        'f': f_best,
+        'f': mean * f_best,
+        'K': np.array([[f_best, 0.0, cx], [0.0, f_best / pixel_ratio, cy / pixel_ratio], [0.0, 0.0, 1.0]]),
         'rms': rms_best,
-        'f_range': (float(within.min()), float(within.max())),
+        'f_range': (mean * float(within.min()), mean * float(within.max())),
         'bounded_above': bool(within.max() < focals[-1]),
         'informative': 0 < i < len(focals) - 1,
-        'curve': np.column_stack([focals, rms]),
+        'curve': np.column_stack([mean * focals, rms]),
     }
 
 
@@ -635,75 +639,155 @@ def fixed_intrinsics(fixed: Sequence[str], distortion_model: str) -> set:
         if distortion_model != 'fisheye' and names & set(group):
             names |= set(group)
 
-    return names & {'aspect', 'f', 'cx', 'cy', *coeffs}
+    return names & {'pixel_ratio', 'f', 'cx', 'cy', *coeffs}
+
+
+def refine_camera(
+        intrinsics: Intrinsics,
+        board_points: ArrayLike,
+        views: Sequence[Detection],
+        poses: ArrayLike,
+        rms: float,
+        fixed: Sequence[str] = (),
+        points_std: ArrayLike = 0.0
+    ) -> CalibrateCameraResult:
+    """
+    Bundle adjustment of a single camera.
+    Refines board points and fixes fx / fy with any distortion model.
+
+    Args:
+        intrinsics: Starting intrinsics
+        poses: Starting board poses (one per view)
+        rms: RMS of the starting point (px), which gives the noise
+        fixed: Parameters to skip estimation for
+        points_std: Standard dev of the board's points (scalar or one per axis, 0 = exact)
+    """
+    from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
+    from lucida.calibration.profiles import DistortionBounds
+
+    board_points = np.asarray(board_points)
+    points_std = np.asarray(points_std, dtype=np.float64)
+
+    fixed = fixed_intrinsics(fixed, intrinsics.distortion_model)
+    fixed.add('extrinsics')
+    if not points_std.any():
+        fixed.add('points')
+
+    P = len(views)
+    N = len(board_points)
+
+    observed = np.zeros((1, P, N, 2), dtype=np.float32)
+    visible = np.zeros((1, P, N), dtype=bool)
+
+    for p, view in enumerate(views):
+        visible[0, p] = view.detected_mask
+        observed[0, p, visible[0, p]] = view.detected_points
+
+    noise = max(rms / np.sqrt(2.0), 1e-3)     # px per axis
+
+    _, ba = run_bundle_adjustment(
+        K=intrinsics.K[None],
+        D=intrinsics.D[None],
+        cameras_poses=np.eye(4)[None],
+        object_poses=np.asarray(poses),
+        object_points=board_points,
+        object_points_std=points_std / noise if points_std.any() else None,
+        images_sizes_wh=np.array([intrinsics.image_size], dtype=np.int32),
+        points2d_observed=observed,
+        visibility_mask=visible,
+        distortion_model=intrinsics.distortion_model, fixed=fixed,
+        settings=SolverSettings(edge_weight=1.0, outlier_scale=5.0 * noise),
+        bounds=DistortionBounds(k_radial=10.0, k_higher=10.0, p_tangential=1.0, s_prism=1.0, tilt=1.0),
+        silent=True
+    )
+
+    names = ['f', 'f', 'cx', 'cy', *dist_coeffs_names(intrinsics.distortion_model)]
+    cov = ba.get('covariance_intrinsics')
+    if cov is None and fixed >= set(names):
+        cov = np.eye(len(names))[None] * Intrinsics.placeholder_variance    # Nothing to estimate
+
+    K, D, poses, points = (
+        np.asarray(ba[k], dtype=np.float64)
+            for k in ('K_opt', 'D_opt', 'object_poses_opt', 'object_points_opt')
+    )
+
+    if cov is None or not all(np.isfinite(a).all() for a in (K, D, poses, cov)):
+        return CalibrateCameraResult(success=False, error_message="The bundle adjustment did not converge.")
+
+    std = np.sqrt(np.diagonal(cov[0])).copy()
+    if 'pixel_ratio' in fixed and 'f' not in fixed:
+        std[0] = 0.0    # (as OpenCV)
+
+    reprojected = project_object_to_views(
+        object_points=points,
+        T_w2c=np.eye(4)[None],
+        T_o2w=poses,
+        K=K,
+        D=D,
+        distortion_model=intrinsics.distortion_model
+    )
+
+    sq = np.sum((observed - np.asarray(reprojected))[0] ** 2, axis=-1) * visible[0]
+
+    return CalibrateCameraResult(
+        success=True,
+        intrinsics=Intrinsics(K[0], D[0], intrinsics.image_size, intrinsics.distortion_model),
+        poses=poses,
+        board_points=points,
+        std_devs_intrinsics=std,
+        rms_euclidean=float(np.sqrt(sq.sum() / visible.sum())),
+        rms_per_view=np.sqrt(sq.sum(axis=1) / visible[0].sum(axis=1))
+    )
 
 
 def calibrate_camera(
-        board: Union['ChessBoard', 'CharucoBoard'],
-        image_points_samples: Sequence[np.ndarray],
-        image_points_ids_samples: Sequence[np.ndarray],
-        image_size_wh: Sequence[int],
-        K: Optional[ArrayLike] = None,
-        D: Optional[ArrayLike] = None,
-        distortion_model: Union['DistortionModel', str] = 'standard',
+        intrinsics: Intrinsics,
+        board_points: ArrayLike,
+        views: Sequence[Detection],
         fixed: Sequence[str] = ()
     ) -> CalibrateCameraResult:
     """
     A convenience wrapper for OpenCV's camera calibration functions.
 
-    fixed: what is not estimated (focal length and aspect ratio: only with a guess). OpenCV fixes cx and cy together,
-        and tangential coefficients at 0
+    Args:
+        intrinsics: Optional starting intrinsics (only image size and distortion model are used).
+        board_points: Points of the board (N, 3)
+        views: Detections of the board
+        fixed: Parameters to skip estimation for (focal length and pixel ratio: only with a guess).
+               Note: OpenCV fixes cx and cy together, and tangential coefficients at 0
     """
 
+    d_model = intrinsics.distortion_model
+    img_wh = intrinsics.image_size
+
+    K, D = (intrinsics.K, intrinsics.D) if intrinsics.is_set else (None, None)
+
     # Highest radial orders: fixed too when the fit diverges
-    high_orders = {'standard': {'k3'}}.get(distortion_model, {'k4', 'k5', 'k6'})
-    fixed = fixed_intrinsics(fixed, distortion_model)
-    if K is None or D is None:
-        fixed -= {'aspect', 'f'}
-
-    # OpenCV needs numpy no matter what
-    K = np.asarray(K) if K is not None else None
-    D = np.asarray(D) if D is not None else None
-
-    # Sanitize inputs for calibrateCamera:
-    # Unlike solvePnP, calibrateCamera strictly expects a list of (N, 2) or (N, 1, 2)
-    # The inputs here are assumed to be "cleaned" (no NaNs) based on the ids passed in.
-    clean_points = []
-    clean_ids = []
-
-    for pts in image_points_samples:
-        p = np.asarray(pts)
-        # If it's a batch of 1, squeeze to valid OpenCV view format
-        if p.ndim == 3 and p.shape[0] == 1:
-            p = p[0]
-        clean_points.append(p)
-
-    for ids in image_points_ids_samples:
-        i = np.asarray(ids)
-        if i.ndim == 2 and i.shape[0] == 1:
-            i = i[0]
-        clean_ids.append(i)
+    high_orders = {'standard': {'k3'}}.get(d_model, {'k4', 'k5', 'k6'})
+    fixed = fixed_intrinsics(fixed, d_model)
+    if K is None:
+        fixed -= {'pixel_ratio', 'f'}
 
     # Build calibration flags
     calib_flags = 0
-    if K is not None and D is not None:
+    if K is not None:
         calib_flags |= cv2.CALIB_USE_INTRINSIC_GUESS
-    if distortion_model == 'none':
+    if d_model == 'none':
         calib_flags |= (cv2.CALIB_FIX_K1 | cv2.CALIB_FIX_K2 | cv2.CALIB_FIX_K3 |
                         cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6 |
                         cv2.CALIB_FIX_TANGENT_DIST)
-    elif distortion_model == 'simple':
+    elif d_model == 'simple':
         calib_flags |= (cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_K4 | cv2.CALIB_FIX_K5 | cv2.CALIB_FIX_K6)
-    elif distortion_model in ('rational', 'thinprism', 'tilted'):
+    elif d_model in ('rational', 'thinprism', 'tilted'):
         calib_flags |= cv2.CALIB_RATIONAL_MODEL
-        if distortion_model in ('thinprism', 'tilted'):
+        if d_model in ('thinprism', 'tilted'):
             calib_flags |= cv2.CALIB_THIN_PRISM_MODEL
-        if distortion_model == 'tilted':
+        if d_model == 'tilted':
             calib_flags |= cv2.CALIB_TILTED_MODEL
 
-    if distortion_model != 'fisheye':
+    if d_model != 'fisheye':
         fix_flags = {
-            'aspect': cv2.CALIB_FIX_ASPECT_RATIO, 'f': cv2.CALIB_FIX_FOCAL_LENGTH, 'cx': cv2.CALIB_FIX_PRINCIPAL_POINT,
+            'pixel_ratio': cv2.CALIB_FIX_ASPECT_RATIO, 'f': cv2.CALIB_FIX_FOCAL_LENGTH, 'cx': cv2.CALIB_FIX_PRINCIPAL_POINT,
             'k1': cv2.CALIB_FIX_K1, 'k2': cv2.CALIB_FIX_K2, 'k3': cv2.CALIB_FIX_K3,
             'k4': cv2.CALIB_FIX_K4, 'k5': cv2.CALIB_FIX_K5, 'k6': cv2.CALIB_FIX_K6,
             'p1': cv2.CALIB_FIX_TANGENT_DIST, 's1': cv2.CALIB_FIX_S1_S2_S3_S4, 'tx': cv2.CALIB_FIX_TAUX_TAUY
@@ -711,29 +795,23 @@ def calibrate_camera(
         for name in fixed & fix_flags.keys():
             calib_flags |= fix_flags[name]
 
-    if D is not None and distortion_model != 'fisheye':
-        D = np.pad(D.ravel(), (0, max(0, len(dist_coeffs_names(distortion_model)) - D.size)))
-
     try:
         # calibrateCamera only takes float32
-        board_points = np.asarray(board.object_points, dtype=np.float32)
-        object_points_stack = [board_points[np.asarray(ids, dtype=np.int64).ravel()] for ids in clean_ids]
-        image_points_stack = [np.asarray(p, dtype=np.float32).reshape(-1, 1, 2) for p in clean_points]
+        board_points = np.asarray(board_points, dtype=np.float32)
 
-        for obj, img in zip(object_points_stack, image_points_stack):
-            if len(obj) != len(img):
-                return CalibrateCameraResult(
-                    success=False,
-                    error_message=f"A view has {len(img)} image points for {len(obj)} point ids."
-                )
+        obj_pts_stack = []
+        img_pts_stack = []
 
-        if distortion_model == 'fisheye':
+        for view in views:
+            obj, img = view.get_correspondences(board_points)
+            obj_pts_stack.append(obj)
+            img_pts_stack.append(np.asarray(img, dtype=np.float32).reshape(-1, 1, 2))
+
+        if d_model == 'fisheye':
             # cv2.fisheye has no aspect ratio flag and no std devs
-            guess = K is not None and D is not None
-
             flags = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW
 
-            if guess:
+            if K is not None:
                 flags |= cv2.fisheye.CALIB_USE_INTRINSIC_GUESS
 
             fix_flags = {
@@ -745,11 +823,11 @@ def calibrate_camera(
                 flags |= fix_flags[name]
 
             _, K_new, D_new, rvecs, tvecs = cv2.fisheye.calibrate(
-                objectPoints=[o.reshape(-1, 1, 3).astype(np.float64) for o in object_points_stack],
-                imagePoints=[i.astype(np.float64) for i in image_points_stack],
-                image_size=tuple(int(v) for v in image_size_wh),
-                K=K.astype(np.float64).copy() if guess else None,
-                D=np.resize(D.astype(np.float64).ravel(), 4).reshape(4, 1) if guess else None,
+                objectPoints=[o.reshape(-1, 1, 3).astype(np.float64) for o in obj_pts_stack],
+                imagePoints=[i.astype(np.float64) for i in img_pts_stack],
+                image_size=tuple(int(v) for v in img_wh),
+                K=K.copy() if K is not None else None,
+                D=D.reshape(4, 1).copy() if D is not None else None,
                 flags=flags,
                 criteria=CALIB_CRITERIA
             )
@@ -757,7 +835,7 @@ def calibrate_camera(
             std_intr = None
 
             errors = []
-            for obj, img, r, t in zip(object_points_stack, image_points_stack, rvecs, tvecs):
+            for obj, img, r, t in zip(obj_pts_stack, img_pts_stack, rvecs, tvecs):
                 T = compose_transform_matrix(np.asarray(r.ravel()), np.asarray(t.ravel()))
 
                 reproj = project_full(
@@ -775,27 +853,27 @@ def calibrate_camera(
 
         else:
             # Without a guess OpenCV refuses boards that are not exactly flat so we give it a flat guess
-            if (K is None or D is None) and board_points[:, 2].any():
-                flat = [np.array(o * (1, 1, 0), dtype=np.float32) for o in object_points_stack]
+            if K is None and board_points[:, 2].any():
+                flat = [np.array(o * (1, 1, 0), dtype=np.float32) for o in obj_pts_stack]
 
                 K = cv2.calibrateCamera(
                     objectPoints=flat,
-                    imagePoints=image_points_stack,
-                    imageSize=image_size_wh,
+                    imagePoints=img_pts_stack,
+                    imageSize=img_wh,
                     cameraMatrix=None,
                     distCoeffs=None,
                     flags=calib_flags
                 )[1]
 
-                D = np.zeros(len(dist_coeffs_names(distortion_model)))
+                D = np.zeros(len(dist_coeffs_names(d_model)))
 
                 calib_flags |= cv2.CALIB_USE_INTRINSIC_GUESS
 
             (rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, rms_per_view) = cv2.calibrateCameraExtended(
-                objectPoints=object_points_stack,
-                imagePoints=image_points_stack,
-                imageSize=image_size_wh,
+                objectPoints=obj_pts_stack,
+                imagePoints=img_pts_stack,
+                imageSize=img_wh,
                 cameraMatrix=K.copy() if K is not None else None,
                 distCoeffs=D.copy() if D is not None else None,
                 flags=calib_flags,
@@ -804,15 +882,15 @@ def calibrate_camera(
 
         # OpenCV's output shapes can vary
         D_new = np.asarray(D_new, dtype=np.float64).ravel()
-        if distortion_model != 'fisheye':
-            D_new = D_new[:len(dist_coeffs_names(distortion_model))]
+        if d_model != 'fisheye':
+            D_new = D_new[:len(dist_coeffs_names(d_model))]
 
         std_intr = np.asarray(std_intr, dtype=np.float64).ravel() if std_intr is not None else None
 
         # Check for invalid results
         invalid_vals = not (np.isfinite(K_new).all() and np.isfinite(D_new).all())
         negative_K_vals = (K_new < 0).any()
-        invalid_central_point = (K_new[:2, 2] >= np.array(image_size_wh)).any()  # TODO: This can be legit if roi is a crop
+        invalid_central_point = (K_new[:2, 2] >= np.array(img_wh)).any()  # TODO: This can be legit if roi is a crop
 
         if invalid_vals or negative_K_vals or invalid_central_point:
             return CalibrateCameraResult(
@@ -825,7 +903,7 @@ def calibrate_camera(
 
         # TODO: Use DistortionModel and act accordingly
 
-        if distortion_model != 'fisheye' and len(d_abs) >= 4 and (d_abs[2] > 0.5 or d_abs[3] > 0.5):
+        if d_model != 'fisheye' and len(d_abs) >= 4 and (d_abs[2] > 0.5 or d_abs[3] > 0.5):
             # Tangential distortion should always be small for a well-centered lens
             # so |p1| > 0.5 or |p2| > 0.5 is almost certainly wrong
             # TODO: This is not true if the image has been cropped...
@@ -838,26 +916,18 @@ def calibrate_camera(
                 absurd_distortion = True
                 reason = "Unplausible radial distortion (k1, k2)"
 
-        if not absurd_distortion and distortion_model in ('rational', 'thinprism', 'tilted'):
+        if not absurd_distortion and d_model in ('rational', 'thinprism', 'tilted'):
             # Check higher-order terms for full or rational models
             if len(d_abs) >= 5 and np.any(d_abs[4:8] > 1.5):
                 absurd_distortion = True
                 reason = "Unplausible higher-order distortion (k3-k6)"
 
-        if (absurd_distortion and distortion_model in ('standard', 'rational', 'thinprism', 'tilted')
+        if (absurd_distortion and d_model in ('standard', 'rational', 'thinprism', 'tilted')
                 and not high_orders <= fixed):
             # Retried without the highest radial orders when the fit diverges: k4-k6 for rational, thinprism and
             # tilted (k1-k3 and k4-k6 are numerator and denominator and can cancel out), k3 for standard (views
             # that cover little of the image do not determine it)
-            return calibrate_camera(
-                board=board,
-                image_points_samples=image_points_samples,
-                image_points_ids_samples=image_points_ids_samples,
-                image_size_wh=image_size_wh,
-                K=K, D=D,
-                distortion_model=distortion_model,
-                fixed=fixed | high_orders
-            )
+            return calibrate_camera(intrinsics, board_points, views, fixed=fixed | high_orders)
 
         if absurd_distortion:
             error_message = f"Calibration resulted in invalid distortion: {reason}. Values: {D_new.round(4)}"
@@ -872,7 +942,7 @@ def calibrate_camera(
             std_clean[:min(len(std_intr), nb_intr_coeffs)] = std_intr[:min(len(std_intr), nb_intr_coeffs)]
 
             # Not estimated (OpenCV says 0)
-            names = ['f', 'f', 'cx', 'cy'] + dist_coeffs_names(distortion_model)
+            names = ['f', 'f', 'cx', 'cy'] + dist_coeffs_names(d_model)
             std_clean[[n in fixed for n in names]] = np.sqrt(Intrinsics.placeholder_variance)
 
             std_clean = np.asarray(std_clean)
@@ -885,9 +955,9 @@ def calibrate_camera(
 
         return CalibrateCameraResult(
             success=True,
-            K=K_new.squeeze(),
-            D=D_new,
+            intrinsics=Intrinsics(K_new, D_new, img_wh, d_model),
             poses=poses_stack,
+            board_points=board_points,
             rms_euclidean=float(rms),
             rms_per_view=np.asarray(rms_per_view, dtype=np.float64).ravel(),
             std_devs_intrinsics=std_clean

@@ -933,7 +933,12 @@ class MultiviewCalibrationTool:
 
         model = self.rig.distortion_model
         fixed = set(self.profile.fixed.multiview)
-        start = dict(K=self.rig.K, cameras_poses=self.rig.T_c2w, object_poses=self._ba_object_poses)
+
+        intrinsics = [cam.intrinsics.copy() for cam in self.rig]
+        if not {'f', 'K'} & fixed and self.profile.fix_pixel_ratio(*intrinsics):
+            fixed.add('pixel_ratio')
+
+        start = dict(K=np.stack([i.K for i in intrinsics]), cameras_poses=self.rig.T_c2w, object_poses=self._ba_object_poses)
         img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
 
         # Synthetic prior sigmas (relative to starting focals and camera-to-board distance)
@@ -968,7 +973,7 @@ class MultiviewCalibrationTool:
             synth_extr, synth_intr = synthetic_prior_covariances(
                 nb_cameras=self._nb_cameras,
                 distortion_model=fit_model,
-                fix_aspect_ratio='aspect' in fixed,
+                fix_pixel_ratio='pixel_ratio' in fixed,
                 shared_intrinsics=scenario.shared_intrinsics,
                 sigma_f=sigma_f,
                 sigma_c=sigma_c,

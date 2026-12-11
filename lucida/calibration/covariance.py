@@ -22,7 +22,7 @@ def covariance_to_correlation(cov: np.ndarray) -> np.ndarray:
 def synthetic_prior_covariances(
         nb_cameras: int,
         distortion_model: 'DistortionModel',
-        fix_aspect_ratio: bool,
+        fix_pixel_ratio: bool,
         shared_intrinsics: bool,
         sigma_f: Union[float, np.ndarray],
         sigma_c: Union[float, np.ndarray],
@@ -36,7 +36,7 @@ def synthetic_prior_covariances(
     Args:
         nb_cameras: Number of cameras
         distortion_model: Distortion model
-        fix_aspect_ratio: Whether fx == fy (fx and fy then fully correlated)
+        fix_pixel_ratio: Whether the fx/fy ratio is fixed (fx and fy then fully correlated)
         shared_intrinsics: Whether intrinsics are shared across cameras
         sigma_f: Focal length (px), scalar or one per intrinsics set
         sigma_c: Principal point (px), scalar or one per intrinsics set
@@ -60,7 +60,7 @@ def synthetic_prior_covariances(
     intr_variances = np.concatenate([sigma_f, sigma_c, sigma_d], axis=1) ** 2 + eps
     intrinsics_cov = intr_variances[:, :, None] * np.eye(intr_variances.shape[1])
 
-    if fix_aspect_ratio:
+    if fix_pixel_ratio:
         intrinsics_cov[:, 0, 1] = intrinsics_cov[:, 1, 0] = intrinsics_cov[:, 0, 0]
 
     return extrinsics_cov, intrinsics_cov

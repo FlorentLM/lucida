@@ -4,6 +4,7 @@ Layout of the optimisation vector: blocks, packing and unpacking, scales, bounds
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from numpy.typing import ArrayLike
 from scipy.sparse import csr_matrix, vstack as sparse_vstack
 
 from lucida.core.commons import dist_coeffs_names, EXTRINSICS_NAMES
@@ -33,7 +34,8 @@ class ParameterLayout:
              distortion_model: str,
              fixed: Union[str, Sequence[str]] = (),
              shared_intrinsics: bool = False,
-             silent: bool = False
+             silent: bool = False,
+             pixel_ratio: ArrayLike = 1.0     # fx / fy where it is fixed (scalar, or one per camera)
          ):
 
         fixed = {fixed} if isinstance(fixed, str) else set(fixed)
@@ -51,17 +53,25 @@ class ParameterLayout:
 
         self.dist_names = dist_coeffs_names(distortion_model)
         self.nb_dist = len(self.dist_names)
-        self.k_names = ['f', 'cx', 'cy'] if 'aspect' in fixed else ['fx', 'fy', 'cx', 'cy']
+        self.k_names = ['f', 'cx', 'cy'] if 'pixel_ratio' in fixed else ['fx', 'fy', 'cx', 'cy']
         self.nb_k = len(self.k_names)
 
         self.fixed = self._resolve_fixed(fixed)
         self.k_free = np.array([i for i, n in enumerate(self.k_names) if n not in self.fixed], dtype=np.int64)
         self.d_free = np.array([i for i, n in enumerate(self.dist_names) if n not in self.fixed], dtype=np.int64)
 
-        # BA layout -> stored layout and vice versa
+        # BA layout -> stored layout (per intrinsics set) and vice versa
         n = self.nb_k + self.nb_dist
-        self._to_stored = np.eye(n) if self.nb_k == 4 else np.eye(n)[[0, *range(n)]]
-        self._from_stored = (self._to_stored / self._to_stored.sum(axis=0)).T
+        to_stored = np.eye(n) if self.nb_k == 4 else np.eye(n)[[0, *range(n)]]
+
+        self._from_stored = (to_stored / to_stored.sum(axis=0)).T
+        self._to_stored = np.tile(to_stored, (self.nb_sets, 1, 1))
+
+        if self.nb_k == 3:
+            r = np.broadcast_to(pixel_ratio, nb_cams)
+            scales = 2.0 * np.column_stack([r, np.ones(nb_cams)]) / (1.0 + r)[:, None]    # fx / f, fy / f
+
+            self._to_stored[:, :2, 0] = scales.mean(axis=0) if self.is_shared else scales
 
         sizes = {}
         if len(self.k_free):
@@ -106,7 +116,7 @@ class ParameterLayout:
         all_coeffs = dist_coeffs_names('tilted')
         absent = set(all_coeffs) - set(self.dist_names)
 
-        known = [*groups, 'extrinsics', 'points', 'poses', 'aspect', 'cx', 'cy', *all_coeffs]
+        known = [*groups, 'extrinsics', 'points', 'poses', 'pixel_ratio', 'cx', 'cy', *all_coeffs]
 
         for name in names:
             if name not in known:
@@ -211,7 +221,7 @@ class ParameterLayout:
         None if size does not match distortion model.
         """
         cov = np.asarray(cov, dtype=np.float64)
-        if cov.shape[-1] != len(self._to_stored):
+        if cov.shape[-1] != self._to_stored.shape[1]:
             return None
 
         cov = self._from_stored @ cov @ self._from_stored.T
@@ -223,13 +233,13 @@ class ParameterLayout:
 
     def to_stored(self, cov, prior=None) -> np.ndarray:
         """
-        BA layout -> intrinsics covariance(s) [fx, fy, ...] (fx and fy fully correlated if 'aspect' is fixed).
+        BA layout -> intrinsics covariance(s) [fx, fy, ...] (fx and fy fully correlated if 'pixel_ratio' is fixed).
         """
-        B = self._to_stored[:, self.intr_free]
-        cov = B @ np.asarray(cov, dtype=np.float64) @ B.T
+        B = self._to_stored[:, :, self.intr_free]
+        cov = B @ np.asarray(cov, dtype=np.float64) @ B.swapaxes(-1, -2)
 
-        idx = np.flatnonzero(~B.any(axis=1))    # fixed
-        m = len(B)
+        idx = np.flatnonzero(~B[0].any(axis=1))    # fixed
+        m = B.shape[1]
         if prior is not None and np.shape(prior)[-1] == m:
             prior = np.asarray(prior, dtype=np.float64).reshape(-1, m, m)
             cov[..., idx[:, None], idx] = prior[:, idx[:, None], idx] if len(prior) == len(cov) else prior[0][idx[:, None], idx]
@@ -285,7 +295,8 @@ class ParameterLayout:
             entries = {'f': [(0, 0), (1, 1)], 'fx': [(0, 0)], 'fy': [(1, 1)], 'cx': [(0, 2)], 'cy': [(1, 2)]}
             for col, k in enumerate(self.k_free):
                 for i, j in entries[self.k_names[k]]:
-                    K = K.at[:, i, j].set(block[:, col])
+                    scale = self._to_stored[:, i, 0] if self.k_names[k] == 'f' else 1.0
+                    K = K.at[:, i, j].set(block[:, col] * scale)
 
         if 'D' in self:
             block = x[self.blocks['D']].reshape(-1, len(self.d_free))
@@ -628,7 +639,8 @@ class ParameterLayout:
         n = 10 + self.nb_dist
         B = np.zeros((self.nb_cams, n, len(cov)))
         for c in range(self.nb_cams):
-            B[c][6:, self.intrinsics_indices(0 if self.is_shared else c)] = self._to_stored[:, self.intr_free]
+            s = 0 if self.is_shared else c
+            B[c][6:, self.intrinsics_indices(s)] = self._to_stored[s][:, self.intr_free]
 
         if 'extrinsics' in self:
             for k, c in enumerate(self.optim_cams):

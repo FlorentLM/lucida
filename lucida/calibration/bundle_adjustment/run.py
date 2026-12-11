@@ -109,9 +109,9 @@ def run_bundle_adjustment(
         origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
                         the world frame: fixed 3D points ('points' and 'poses' fixed), or extrinsics priors
         distortion_model: Distortion model type
-        fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'aspect' (fx = fy),
+        fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'pixel_ratio' (fx/fy ratio),
                'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
-               'fx', 'fy'), 'cx', 'cy', 'k1', 'p1', ... E.g. ('poses', 'aspect', 'k4', 'k5', 'k6')
+               'fx', 'fy'), 'cx', 'cy', 'k1', 'p1', ... E.g. ('poses', 'pixel_ratio', 'k4', 'k5', 'k6')
         shared_intrinsics: If True, share intrinsics across cameras
         covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
                                If None, no priors are applied.
@@ -188,7 +188,8 @@ def run_bundle_adjustment(
         distortion_model=distortion_model,
         fixed=fixed,
         shared_intrinsics=shared_intrinsics,
-        silent=silent
+        silent=silent,
+        pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1]
     )
 
     x0 = layout.pack(

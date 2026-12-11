@@ -1,12 +1,18 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 import rtoml
 
 from lucida.core.commons import dist_coeffs_names
 
+if TYPE_CHECKING:
+    from lucida.core.intrinsics import Intrinsics
+
 
 PRESETS_DIR = Path(__file__).parent / 'presets'
+
+# With 'auto' pixel ratio: any ratio that close to 1.0 probably means imperfect board rather than non square pixels
+SQUARE_TOLERANCE = 0.01
 
 
 @dataclass
@@ -97,16 +103,16 @@ class MultiviewSettings:
 class FixedParameters:
     """
     Parameters that are not estimated by any pass (they keep their starting values):
-        'aspect' (fx/fy ratio), 'f', 'cx', 'cy', 'K' (all of these), distortion coefficients ('k3', ...), 'D' (all of them)
+        'f', 'cx', 'cy', 'K' (all of these), distortion coefficients ('k3', ...), 'D' (all of them)
 
     Coefficients that the distortion model does not have are ignored.
     """
 
-    monocular: Tuple[str, ...] = ('aspect',)
-    multiview: Tuple[str, ...] = ('aspect',)
+    monocular: Tuple[str, ...] = ()
+    multiview: Tuple[str, ...] = ()
 
     def __post_init__(self):
-        known = ['aspect', 'f', 'cx', 'cy', 'K', 'D', *dist_coeffs_names('tilted')]
+        known = ['f', 'cx', 'cy', 'K', 'D', *dist_coeffs_names('tilted')]
 
         for name in ('monocular', 'multiview'):
             value = getattr(self, name)
@@ -198,6 +204,12 @@ class Profile:
 
     name: str
 
+    # Pixel aspect ratio (fx / fy):
+    #   number:   Known ratio (1.0 = square)
+    #   'keep':   Keep ratio of the starting intrinsics (free if there are none)
+    #   'free':   Estimated by all passes
+    #   'auto':   Assume square, unless the starting intrinsics or the views clearly aren't
+    pixel_ratio: Union[str, float] = 'auto'
 
     board: BoardSettings = field(default_factory=BoardSettings)
     monocular: MonocularSettings = field(default_factory=MonocularSettings)
@@ -208,6 +220,29 @@ class Profile:
     sanity_checks: SanityChecks = field(default_factory=SanityChecks)
 
     refine: RefineScenarios = field(default_factory=RefineScenarios)
+
+    def __post_init__(self):
+        r = self.pixel_ratio
+        if r not in ('auto', 'keep', 'free') and (isinstance(r, (str, bool)) or not r > 0):
+            raise ValueError(f"pixel_ratio must be 'auto', 'keep', 'free' or a number > 0, got {r!r}")
+
+    def fix_pixel_ratio(self, *intrinsics: 'Intrinsics') -> bool:
+        """
+        Gives starting intrinsics the pixel aspect ratio that the profile wants (in place).
+
+        Returns True if it must then stay fixed, False if it is to be estimated.
+        """
+        setting = self.pixel_ratio
+        if setting == 'free' or (setting == 'keep' and not all(i.is_set for i in intrinsics)):
+            return False
+
+        for i in intrinsics:
+            if setting == 'auto' and abs(i.pixel_ratio - 1.0) < SQUARE_TOLERANCE:
+                i.pixel_ratio = 1.0
+            elif not isinstance(setting, str):
+                i.pixel_ratio = setting
+
+        return True
 
     @staticmethod
     def is_preset(name: str) -> bool:

@@ -571,6 +571,11 @@ class PointsCalibrationTool:
 
             fixed |= {'intrinsics'} if fix_intrinsics else set(self.profile.fixed.multiview)
 
+            intrinsics = [cam.intrinsics.copy() for cam in self.rig]
+            if not {'f', 'K', 'intrinsics'} & fixed and self.profile.fix_pixel_ratio(*intrinsics):
+                fixed.add('pixel_ratio')
+                K = np.stack([i.K for i in intrinsics])
+
             success, results = run_bundle_adjustment(
                 K=K, D=D,
                 cameras_poses=T_c2w,

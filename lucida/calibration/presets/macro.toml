@@ -3,7 +3,10 @@
 
 name = "macro"
 
+# Pixel aspect ratio (fx / fy):
 #   "auto" (square unless clearly not), a number (1.0 = square), "keep" (the starting ratio) or "free" (estimated)
+pixel_ratio = "auto"
+
 # How far the board's points can be from the ideal grid (both passes refine them)
 [board]
 # Std dev of the positions of the printed points (in the board plane)
@@ -35,10 +38,10 @@ max_sample_rms = 5.0       # px
 lens_tolerance = 2.0       # % of the focal length
 
 # Intrinsics that each pass does not estimate (they keep their starting values):
-#   "aspect" (fx/fy ratio), "f", "cx", "cy", "K" (all of these), "k1", "p1", ... or "D" (all the distortion)
+#   "f", "cx", "cy", "K" (all of these), "k1", "p1", ... or "D" (all the distortion)
 [fixed]
-monocular = ["aspect"]
-multiview = ["aspect"]
+monocular = []
+multiview = []
 
 # Optimiser bounds for the distortion coefficients
 [distortion_bounds]

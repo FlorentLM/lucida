@@ -282,8 +282,8 @@ Intrinsics that a profile lists in `[fixed]` are not estimated and keep their st
 
 ```toml
 [fixed]
-monocular = ["aspect"]          # default: keeps the fx/fy ratio
-multiview = ["aspect", "k3"]    # "f", "cx", "cy", "K" (all of these), "k1", "p1", ..., "D" (all the distortion)
+monocular = []          # default
+multiview = ["k3"]      # "f", "cx", "cy", "K" (all of these), "k1", "p1", ..., "D" (all the distortion)
 ```
 
 Note: The intrinsics pass has OpenCV's limits: `cx` and `cy` are fixed together, and fixed tangential coefficients are 0.
