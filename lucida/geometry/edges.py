@@ -1,5 +1,5 @@
 from functools import partial
-from typing import Callable
+from typing import Callable, Tuple
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.jaxconf import jit, lax, jnp as xp
@@ -34,7 +34,7 @@ def edge_corners(
     black, blurred. Levenberg-Marquardt then Newton for the crossing
 
     Returns:
-        (N, 2) corners, (N,) whether each was refined
+        (N, 2) corners, (N,) whether each was refined, (N, 2) blur of the two edges (Gaussian sigma, px)
     """
 
     f32 = xp.float32
@@ -193,7 +193,7 @@ def edge_corners(
     swaps = halves[:, 0] * halves[:, 1] < 0
     ok = ok & swaps[:N] & swaps[N:]
     ok = ok & (xp.linalg.norm(X - corners, axis=-1) <= 0.1 * xp.minimum(su, sv))
-    return X, ok
+    return X, ok, xp.stack([theta[:N, 3], theta[N:, 3]], -1)
 
 
 def grid(points: np.ndarray, rows: int, cols: int, axes: ArrayLike = None):
@@ -228,9 +228,12 @@ def refine(
         points: ArrayLike,      # (N, 2) Corners (NaN where unseen)
         edges: Callable,        # points -> u, v, su, sv (as grid)
         clear: float = 1.0
-    ) -> np.ndarray:
+    ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Run edge_corners twice (bands recentred) on all points (fixed shapes).
+
+    Returns:
+        (N, 2) corners, (N, 2) blur of the two edges (NaN where not refined)
     """
     points = np.asarray(points, np.float32)
 
@@ -247,10 +250,10 @@ def refine(
         band = (min(clear + 0.1, 0.35) + 0.35) * np.median(np.r_[su[sel], sv[sel]]) if sel.any() else 0
         across = 12 if band < 16 else 20 if band < 28 else 32
 
-        X, ok = edge_corners(image, np.where(sel[:, None], P, np.nan), u, v, su, sv,
+        X, ok, blur = edge_corners(image, np.where(sel[:, None], P, np.nan), u, v, su, sv,
                              clear=clear, iters=5 if last else 3, across=across)
         ok = np.asarray(ok) & sel
 
         points = np.where(ok[:, None], np.asarray(X), np.nan if last else points).astype(np.float32)
 
-    return points
+    return points, np.where(ok[:, None], np.asarray(blur), np.nan).astype(np.float32)

@@ -17,7 +17,7 @@ from lucida.calibration.bundle_adjustment import (
     run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
 )
 from lucida.calibration.calib_commons import (
-    solve_pnp, plausible_intrinsics, focal_px, CoverageMonitor, Detection
+    solve_pnp, plausible_intrinsics, fit_focus, fit_blur_noise, focal_px, CoverageMonitor, Detection
 )
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
@@ -53,6 +53,7 @@ class MultiviewSample:
     T_o2c: np.ndarray            # Poses in those cameras (C, 4, 4)
     image_points: np.ndarray     # Dense array of observations (C, N, 2). Missing points are NaN.
     rms: float = np.inf          # RMS against the rig when sample was taken
+    blur: Optional[np.ndarray] = None    # Blur of these points in px (C, N). NaN where unknown
     cells: Optional[np.ndarray] = None   # Coverage grid cells of its points (index across all cameras' grids)
 
     @property
@@ -789,6 +790,9 @@ class MultiviewCalibrationTool:
                     cov_extr_stack=cov_extr_final,
                 )
 
+                self.rig.set_uncertainty(results.get('covariance_cameras'), points3d)
+                self._fit_focus(current_T_w2c, current_obj_poses, metrics['residuals'])
+
                 # Store for diagnostics
                 self._final_residuals = metrics.get('residuals')
                 self._final_parallax = metrics.get('parallax_score')
@@ -834,7 +838,37 @@ class MultiviewCalibrationTool:
 
         return give_up(f"Not enough memory for the bundle adjustment, even with {self._min_samples} samples.")
 
-    def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr) -> Tuple[bool, Dict]:
+    def _fit_focus(self, T_w2c: np.ndarray, T_o2w: np.ndarray, residuals: np.ndarray):
+        """
+        Focus and aperture of each camera, estimated from the blur of the board's points.
+        Also stores the median distance of the board's points.
+        """
+        blurs = []
+        points = np.asarray(self._object_points, dtype=np.float64)
+
+        for c, cam in enumerate(self.rig):
+            T_o2c = np.asarray(T_w2c[c], dtype=np.float64) @ np.asarray(T_o2w, dtype=np.float64)    # (P, 4, 4)
+            depth = points @ T_o2c[:, 2, :3].T + T_o2c[:, 2, 3]      # (N, P)
+
+            focus = fit_focus(depth.T, np.where(self._ba_visibility[c], self._ba_blur[c], np.nan), cam.intrinsics.f)
+
+            cam.intrinsics.stats.pop('board_distance', None)
+            if self._ba_visibility[c].any():
+                cam.intrinsics.stats['board_distance'] = float(np.median(depth.T[self._ba_visibility[c]]))
+
+            cam.intrinsics.stats.pop('focus', None)
+            if focus is not None:
+                cam.intrinsics.stats['focus'] = focus
+
+            blurs.append(cam.intrinsics.blur(depth.T))
+
+        errors = np.where(self._ba_visibility, np.linalg.norm(residuals, axis=-1), np.nan)
+        noise = fit_blur_noise(np.stack(blurs), errors)
+        if noise is not None:
+            for cam in self.rig:
+                if cam.intrinsics.has_focus:
+                    cam.intrinsics.stats['focus']['noise'] = noise
+
     def _init_focals(self) -> Optional[np.ndarray]:
         """
         Set the focals (px) from the lens specs (mm) and magnification (board size in mm).
@@ -1213,11 +1247,14 @@ class MultiviewCalibrationTool:
         T_o2c = np.zeros((n_C, 4, 4), dtype=np.float32)
 
         pts_list = []
+        blur = np.full((n_C, len(self._object_points)), np.nan, dtype=np.float32)
         for i, obs in enumerate(observations):
             frame_indices[i] = obs.frame_idx
             cam_indices[i] = obs.cam_index
             T_o2c[i, :, :] = obs.T_o2c
             pts_list.append(np.asarray(obs.detection.image_points))
+            if obs.detection.blur is not None:
+                blur[i] = np.mean(obs.detection.blur, axis=-1)
 
         image_points = np.stack(pts_list, axis=0)  # (n_C, N, 2)
 
@@ -1225,7 +1262,8 @@ class MultiviewCalibrationTool:
             frame_idx=int(frame_indices[0]),
             cam_indices=cam_indices,
             T_o2c=T_o2c,
-            image_points=image_points
+            image_points=image_points,
+            blur=blur
         )
 
     def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
@@ -1605,6 +1643,7 @@ class MultiviewCalibrationTool:
 
         pts = np.zeros((C, P, N, 2), dtype=np.float32)
         vis = np.zeros((C, P, N), dtype=bool)
+        blur = np.full((C, P, N), np.nan, dtype=np.float32)
         poses = []
 
         for p, sample in enumerate(samples):
@@ -1618,11 +1657,14 @@ class MultiviewCalibrationTool:
 
                 pts[c_idx, p, :, :] = clean_points
                 vis[c_idx, p, :] = mask
+                if sample.blur is not None:
+                    blur[c_idx, p, :] = sample.blur[i]
 
             poses.append(self._sample_object_pose(sample, self.rig.T_c2w)[0])
 
         self._ba_points2d = np.asarray(pts)
         self._ba_visibility = np.asarray(vis)
+        self._ba_blur = blur
         self._ba_object_poses = np.stack(poses)
 
     def reproject(self, cam_id: int) -> Optional[np.ndarray]:

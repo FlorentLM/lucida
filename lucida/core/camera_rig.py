@@ -1344,6 +1344,18 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             )
 
     @synchronized
+    def blur(
+            self,
+            points3d: ArrayLike,
+            cameras: Optional[Union[Sequence[int], Sequence[str]]] = None
+    ) -> np.ndarray:
+        """
+        Expected defocus blur (Gaussian sigma, in px) of world points (..., 3) in each camera: (C, ...).
+        NaN for cameras whose focus is not known, and for points behind them.
+        """
+        return np.stack([self._cameras[i].blur(points3d) for i in self._resolve_subset_indices(cameras)])
+
+    @synchronized
     def triangulate(
             self,
             points2d: ArrayLike,

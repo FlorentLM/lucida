@@ -647,6 +647,14 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         )
 
     @synchronized
+    def blur(self, points3d: ArrayLike) -> np.ndarray:
+        """
+        Expected defocus blur (Gaussian sigma, px) of world points (..., 3).
+        """
+        self._check_updates()
+        return self.intrinsics.blur(np.asarray(points3d) @ self.T[2, :3] + self.T[2, 3])
+
+    @synchronized
     def unproject(self, points2d: ArrayLike, depth: Union[float, ArrayLike], remove_distortion=True) -> np.ndarray:
         """
         Back-projects image points to 3D world space at specific depth.

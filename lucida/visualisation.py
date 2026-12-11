@@ -940,6 +940,199 @@ def plot_intrinsics(
         plt.show()
 
 
+def _label_points(ax, points: np.ndarray, names: Sequence[str], away_from: np.ndarray):
+    """
+    Names next to 2D points, on the side opposite to a position. Those of close points are spread apart.
+    """
+    gap = 0.07 * np.linalg.norm(points - away_from, axis=-1).max()
+
+    for side in (-1, 1):
+        last = -np.inf
+        of_side = np.flatnonzero((points[:, 0] >= away_from[0]) == (side > 0))
+
+        for i in of_side[np.lexsort((-side * points[of_side, 0], points[of_side, 1].round(6)))]:
+            last = max(points[i, 1], last + gap)
+            near = of_side[np.linalg.norm(points[of_side] - points[i], axis=-1) < 2 * gap]
+
+            ax.annotate(names[i], points[i], xytext=(side * np.max(side * points[near, 0]) + side * gap, last), fontsize=9, color=INK,
+                        ha='left' if side > 0 else 'right', va='center',
+                        arrowprops=dict(arrowstyle='-', color='gray', lw=0.5))
+
+
+def plot_blur(
+        rig: 'CameraRig',
+        plane: Optional[str] = None,
+        center: Optional[ArrayLike] = None,
+        size: Optional[float] = None,
+        vmax: Optional[float] = None,
+        resolution: int = 200
+    ):
+    """
+    Expected defocus blur over a slice of the scene, one map per camera, and how many cameras are in focus where.
+    The first panel shows where the slice is in the rig.
+
+    Args:
+        rig: A rig whose focus is known (extrinsics calibrated from images of a board)
+        plane: 'xy', 'xz' or 'yz' (world axes). By default, the slice that the cameras look along the most
+        center: Centre of the slice. Defaults to the middle of the working volume
+        size: Side of the slice. Defaults to 1.5x the working volume
+        vmax: Blur (px) at the end of the colour scale
+        resolution: Points along each side
+
+    In focus: blur below sqrt(2) x the camera's smallest. Grey: not seen by the camera (or unknown focus).
+    """
+
+    sharpest = np.array([cam.intrinsics.stats.get('focus', {}).get('sharpest', np.nan) for cam in rig])
+
+    if np.isnan(sharpest).all():
+        print("Cameras focus is not known (no blur to plot).")
+        return None
+
+    bounds = np.array([rig.subject_bounds()[a] for a in 'xyz'], dtype=np.float64)
+    center = bounds.mean(axis=1) if center is None else np.asarray(center, dtype=np.float64)
+    size = 1.5 * np.ptp(bounds, axis=1).max() if size is None else size
+
+    if plane is not None:
+        axes = np.eye(3)[['xyz'.index(a) for a in plane.lower()]]
+
+        labels = list(plane.upper())
+
+        offset = axes @ center
+
+    else:
+        # Up: towards the cameras. Across: where their directions differ the most
+        forwards = np.asarray(rig.forwards, dtype=np.float64)
+        up = -forwards.mean(axis=0)
+        up = up / np.linalg.norm(up) if np.linalg.norm(up) > 1e-3 else np.linalg.svd(forwards)[2][0]
+
+        spread = forwards - np.outer(forwards @ up, up)
+
+        across = np.linalg.svd(spread)[2][0] if np.linalg.norm(spread) > 1e-3 else np.asarray(rig[0].right)
+        across = across - (across @ up) * up
+
+        axes = np.stack([across / np.linalg.norm(across), up])
+
+        labels = ['Across cameras', 'Towards cameras']
+
+        offset = np.zeros(2)
+
+    s = np.linspace(-0.5, 0.5, resolution) * size
+    X, Y = np.meshgrid(s, s)
+    points = center + X[..., None] * axes[0] + Y[..., None] * axes[1]
+
+    uv = np.asarray(rig.project(points.reshape(-1, 3))).reshape(len(rig), resolution, resolution, 2)
+    w_h = np.asarray(rig.image_size).reshape(-1, 1, 1, 2)
+
+    seen = np.isfinite(uv).all(-1) & (uv >= 0).all(-1) & (uv <= w_h - 1).all(-1)
+    blur = np.where(seen, rig.blur(points), np.nan)
+
+    if not np.isfinite(blur).any():
+        print("No camera sees this slice.")
+        return None
+
+    limits = np.sqrt(2) * sharpest
+    in_focus = (blur < limits[:, None, None]).sum(axis=0)
+    inside = rig.is_inside_volume(points)
+
+    # Colours for working volume
+    inner = blur[:, inside] if np.isfinite(blur[:, inside]).any() else blur
+    vmin = float(np.nanmin(blur))
+    vmax = max(float(np.nanpercentile(inner, 98)), vmin + 1e-3) if vmax is None else vmax
+
+    n = len(rig) + 2
+    square = int(np.ceil(np.sqrt(n)))
+    cols = min((square, square + 1), key=lambda k: -n % k)      # fewest empty panels
+    rows = int(np.ceil(n / cols))
+
+    fig, axs = plt.subplots(rows, cols, figsize=(4.2 * cols, 4.2 * rows), squeeze=False, layout='constrained')
+
+    cmap = MAGNITUDE_CMAP.copy()
+    cmap.set_bad(NO_DATA)
+
+    X, Y = X + offset[0], Y + offset[1]
+    extent = (X[0, 0], X[0, -1], Y[0, 0], Y[-1, 0])
+
+    # Full rig from the side of the slice (straight onto the plane)
+    ax = axs.flat[0]
+    at = (np.asarray(rig.centers, dtype=np.float64) - center) @ axes.T + offset
+
+    aim = np.asarray(rig.forwards, dtype=np.float64) @ axes.T
+    reach = np.linalg.norm(np.asarray(rig.centers) - center, axis=-1, keepdims=True)
+    ends = at + reach * aim
+
+    for cam, p, q, d in zip(rig, at, ends, aim):
+        ax.plot(*np.stack([p, q]).T, color=DIAG_COLOUR, lw=1.0)
+
+        if np.linalg.norm(d) > 0.1:
+            ax.annotate('', xy=p + 0.25 * (q - p), xytext=p, arrowprops=dict(arrowstyle='-|>', color=DIAG_COLOUR, lw=1.0))
+
+        ax.plot(*p, 's', color=DIAG_COLOUR, ms=8, markeredgecolor='white')
+
+    _label_points(ax, at, [cam.name for cam in rig], away_from=offset)
+
+    ax.add_patch(matplotlib.patches.Rectangle((extent[0], extent[2]), size, size, fill=False, edgecolor=INK, lw=1.2))
+    ax.annotate('slice', offset + (0, -0.5 * size), xytext=(0, -3), textcoords='offset points', ha='center', va='top',
+                fontsize=9, color=INK)
+
+    every = np.concatenate([at, ends, offset + 0.5 * size * np.array([[-1, -1], [1, 1]])])
+    mid, half = 0.5 * (every.min(0) + every.max(0)), 0.75 * np.ptp(every, axis=0).max()
+
+    ax.set_xlim(mid[0] - half, mid[0] + half)
+    ax.set_ylim(mid[1] - half, mid[1] + half)
+
+    ax.set_title('Full rig')
+
+    maps = axs.flat[1:n]
+    for c, (cam, ax) in enumerate(zip(rig, maps)):
+
+        im = ax.imshow(blur[c], extent=extent, origin='lower', cmap=cmap, vmin=vmin, vmax=vmax)
+
+        ax.set_title(cam.name if np.isfinite(sharpest[c]) else f'{cam.name} (focus unknown)')
+
+        near = np.nan_to_num(blur[c], nan=np.inf) < limits[c]
+        if near.any() and not near.all():
+            ax.contour(X, Y, near, levels=[0.5], colors=INK, linewidths=1.0)
+
+        # Where camera looks
+        d = axes @ np.asarray(cam.forward, dtype=np.float64)
+        if np.linalg.norm(d) > 0.1:
+            ax.annotate('', xy=offset - 0.28 * size * d, xytext=offset - 0.46 * size * d, zorder=3,
+                        arrowprops=dict(arrowstyle='->', color=INK, lw=1.2))
+
+    ax = maps[-1]
+    steps = ListedColormap(['#ffffff'] + [MAGNITUDE_CMAP(x) for x in np.linspace(0, 1, len(rig))])
+    im_n = ax.imshow(in_focus, extent=extent, origin='lower', cmap=steps, vmin=-0.5, vmax=len(rig) + 0.5)
+    ax.set_title('Cameras in focus')
+
+    for ax in maps:
+        if inside.any() and not inside.all():
+            ax.contour(X, Y, inside, levels=[0.5], colors=INK, linewidths=0.8, linestyles=':')
+
+    for ax in axs.flat[:n]:
+        ax.set_aspect('equal')
+
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
+        ax.tick_params(length=0, colors='gray')
+
+    for ax in axs.flat[n:]:
+        ax.set_visible(False)
+
+    for ax in axs[:, 0]:
+        ax.set_ylabel(labels[1])
+
+    for c in range(cols):
+        axs[(n - 1 - c) // cols, c].set_xlabel(labels[0])
+
+    fig.colorbar(im_n, ax=axs, label='Cameras in focus', ticks=range(len(rig) + 1), fraction=0.03, pad=0.02)
+    fig.colorbar(im, ax=axs, label='Blur (px)', extend='max', fraction=0.03, pad=0.02)
+
+    fig.suptitle('Defocus (solid line: in focus, dotted: working volume, arrow: camera direction)')
+
+    return fig
+
+
 # ──────────────── Metrics and stats ────────────────
 
 

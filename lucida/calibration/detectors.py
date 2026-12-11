@@ -295,6 +295,7 @@ class ChessboardDetector(Detector):
     def _detect(self, frame, K, D, refine_points, **kwargs) -> Detection:
 
         # Downsample image if needed, otherwise chessboard detection is way too slow
+        blur = None
         max_dim = max(frame.shape[:2])
         downsampled = max_dim > self._downsample_size
 
@@ -337,11 +338,11 @@ class ChessboardDetector(Detector):
 
             if refine_points in (True, 'edges'):
                 rows, cols = self._n_inner_size[::-1]
-                chessboard_points = edges.refine(frame, chessboard_points, lambda p: edges.grid(p, rows, cols))
+                chessboard_points, blur = edges.refine(frame, chessboard_points, lambda p: edges.grid(p, rows, cols))
 
         image_points = chessboard_points.reshape(-1, 2).astype(np.float32)
 
-        return Detection(image_points=image_points, valid=True)
+        return Detection(image_points=image_points, valid=True, blur=blur)
 
 
 class TagDetector(Detector):
@@ -489,16 +490,18 @@ class CharucoDetector(TagDetector):
         idx = self._id_lookup_map[ids[keep]]
         image_points[idx[idx >= 0]] = points.reshape(-1, 2)[keep][idx >= 0]
 
+        blur = None
+
         if refine_points == 'subpix':
             image_points = self._subpix(frame, image_points, np.concatenate(markers))
 
         elif refine_points:
             axes = self._axes(image_points, markers, marker_ids)
             rows, cols = self.target.rows - 1, self.target.cols - 1
-            image_points = edges.refine(frame, image_points, lambda p: edges.grid(p, rows, cols, axes),
-                                        clear=self._margin)
+            image_points, blur = edges.refine(frame, image_points, lambda p: edges.grid(p, rows, cols, axes),
+                                              clear=self._margin)
 
-        return Detection(image_points=image_points, valid=True)
+        return Detection(image_points=image_points, valid=True, blur=blur)
 
 
 class AprilGridDetector(TagDetector):
@@ -599,16 +602,17 @@ class AprilGridDetector(TagDetector):
         refined = self._subpix(frame, corners) if refine_points else corners
         image_points[board.tag_corner_ids[tags].ravel()] = refined.reshape(-1, 2)
 
+        blur = None
         if refine_points in (True, 'edges') and board.corner_squares:
             start = image_points.copy()
             start[board.tag_corner_ids[tags].ravel()] = np.where(np.isfinite(refined), refined, corners).reshape(-1, 2)
 
-            fitted = edges.refine(frame, start, self._edges)
+            fitted, blur = edges.refine(frame, start, self._edges)
             image_points = np.where(np.isfinite(fitted), fitted, image_points)
 
         kept = np.isfinite(image_points[board.tag_corner_ids]).all(-1).any(-1).sum()
 
-        return Detection(image_points=image_points, valid=bool(kept >= self._min_tags))
+        return Detection(image_points=image_points, valid=bool(kept >= self._min_tags), blur=blur)
 
 
 class MarkerDetector(TagDetector):

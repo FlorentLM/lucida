@@ -39,6 +39,9 @@ def report(
         viz.draw_calibration_scene(rig=rig, title=f'Calibration Setup ({len(rig)} cameras)')
         plt.show()
 
+        if any(cam.intrinsics.has_focus for cam in rig):
+            viz.plot_blur(rig)
+
         for cam in rig:
             viz.plot_parameter_correlations(cam)
         viz.plot_intrinsics(rig)
@@ -120,6 +123,9 @@ def report(
         cmap='turbo',
         vmax=5.0
     )
+
+    if any(cam.intrinsics.has_focus for cam in rig):
+        viz.plot_blur(rig)
 
     for cam in rig:
         viz.plot_parameter_correlations(cam)

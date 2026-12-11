@@ -15,6 +15,12 @@ from lucida.geometry import (
 )
 
 
+# Blur at which the error of a point is sqrt(2) x the error of a sharp point
+# (for when calibration did not measure it)
+BLUR_NOISE = 4.0
+# TODO: this being in px is not ideal
+
+
 @dataclass
 class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     """
@@ -453,9 +459,61 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     # ──────────────── Methods ────────────────
 
+    @property
+    def has_focus(self) -> bool:
+        """
+        Whether the focus and aperture are known.
+        """
+        return 'aperture' in self.stats.get('focus', {})
+
+    def _scaled_info(self, scale: float) -> Dict[str, Dict[str, Any]]:
+        """
+        Metadata and stats of a resized image: pixel pitch and focus (if any) in the new pixels.
+        """
+        metadata = self.metadata.copy()
+        stats = {}
+
+        if metadata.get('pixel_pitch'):
+            metadata['pixel_pitch'] /= scale
+
+        focus = self.stats.get('focus')
+        if focus:
+            stats['focus'] = {k: v * scale if k in ('sharpest', 'noise') else v for k, v in focus.items()}
+
+        return {'metadata': metadata, 'stats': stats}
+
+    @synchronized
+    def blur(self, depth: ArrayLike) -> np.ndarray:
+        """
+        Expected defocus blur (Gaussian sigma, in px) at distances along the optical axis.
+        NaN if unknown or behind the camera.
+        """
+
+        depth = np.asarray(depth, dtype=np.float64)
+        if not self.has_focus:
+            return np.full(depth.shape, np.nan)
+
+        focus = self.stats['focus']
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            defocus = focus['aperture'] * self.f / 4 * (1 / depth - 1 / focus['distance'])
+            return np.where(depth > 0, np.hypot(focus['sharpest'], defocus), np.nan)
+
+    def blur_weights(self, blur: ArrayLike) -> np.ndarray:
+        """
+        Triangulation weights of points from their blur (px). 1 if unknown (NaN).
+        """
+        blur = np.asarray(blur, dtype=np.float64)
+        noise = self.stats.get('focus', {}).get('noise', BLUR_NOISE)
+
+        return np.where(np.isfinite(blur), 1.0 / np.sqrt(1.0 + (blur / noise) ** 4), 1.0)
+
     @synchronized
     def rescale(self, scale_factor: float) -> 'Intrinsics':
-        """Returns a new Intrinsics scaled by the given factor."""
+        """
+        Returns a new Intrinsics scaled by the given factor.
+        """
+
         if scale_factor == 1.0:
             return self.copy()
 
@@ -472,7 +530,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             D=np.copy(self.D),
             image_size=(new_w, new_h),
             distortion_model=self.distortion_model,
-            metadata=self.metadata.copy()
+            **self._scaled_info(scale_factor)
         )
 
     @synchronized
@@ -496,7 +554,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             D=np.copy(self.D),
             image_size=(target_w, target_h),
             distortion_model=self.distortion_model,
-            metadata=self.metadata.copy()
+            **self._scaled_info(0.5 * (scale_x + scale_y))
         )
 
     @synchronized
