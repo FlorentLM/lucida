@@ -87,48 +87,58 @@ def _bootstrap_rig(args, work_dir, rig_file):
     else:
         cam_names = [input(f'  Name for {p.name}: ').strip() or stem for p, stem in zip(video_paths, stems)]
 
-    given = (args.image_size, args.focal, args.pixel_pitch)
-    if any(v is not None for v in given):
+    image_size = args.image_size
+    lenses = {}
 
-        if any(v is None for v in given):
-            print('[ERROR] --image-size, --focal and --pixel-pitch must all be given together.')
+    if any(v is not None for v in (args.image_size, args.focal, args.pixel_pitch)):
+
+        if args.focal is None or args.pixel_pitch is None:
+            print('[ERROR] A new rig needs both --focal and --pixel-pitch (or none of these and no --image-size).')
             sys.exit(1)
 
-        w, h = (int(v) for v in args.image_size.lower().split('x'))
-
-        intrinsics = Intrinsics.from_specs((w, h), args.focal, pixel_pitch=args.pixel_pitch,
-                                            distortion_model=args.distortion_model)
-        print(f"[INFO] Using shared specs for all cameras: {w}x{h}, {args.focal}mm, "
-              f"{args.pixel_pitch}um, '{args.distortion_model}'")
+        lenses = dict.fromkeys(cam_names, (args.focal, args.pixel_pitch))
+        print(f"[INFO] Using shared specs for all cameras: {args.focal}mm, {args.pixel_pitch}um, "
+              f"'{args.distortion_model}'")
 
     elif args.yes:
-        video_meta = [probe_video(v) for v in video_paths]
-        intrinsics = {name: Intrinsics(image_size=(m['width'], m['height']), distortion_model=args.distortion_model)
-                      for name, m in zip(cam_names, video_meta)}
-
         print("[INFO] No specs given -- starting from an unset guess per camera "
               "(intrinsics calibration will need more samples to converge).")
 
     elif _confirm('Do all cameras share the same lens & sensor?'):
 
-        image_size = tuple(int(v) for v in input("  Image size WxH: ").strip().lower().split('x'))
+        image_size = input("  Image size WxH: ").strip()
 
         focal = float(input("  Focal length (mm): ").strip())
         pixel_pitch = float(input("  Pixel pitch (um): ").strip())
 
-        intrinsics = Intrinsics.from_specs(image_size, focal, pixel_pitch=pixel_pitch,
-                                            distortion_model=args.distortion_model)
+        lenses = dict.fromkeys(cam_names, (focal, pixel_pitch))
 
     else:
-        video_meta = dict(zip(cam_names, (probe_video(v) for v in video_paths)))
-        intrinsics = {}
         for name in cam_names:
             print(f"  Camera '{name}':")
             focal = float(input("    Focal length (mm): ").strip())
             pixel_pitch = float(input("    Pixel pitch (um): ").strip())
-            m = video_meta[name]
-            intrinsics[name] = Intrinsics.from_specs((m['width'], m['height']), focal, pixel_pitch=pixel_pitch,
-                                                      distortion_model=args.distortion_model)
+            lenses[name] = (focal, pixel_pitch)
+
+    if image_size:
+        sizes = dict.fromkeys(cam_names, tuple(int(v) for v in image_size.lower().split('x')))
+    else:
+        video_meta = [probe_video(v) for v in video_paths]
+        sizes = {name: (m['width'], m['height']) for name, m in zip(cam_names, video_meta)}
+
+    intrinsics = {}
+    for name, size in sizes.items():
+        if name in lenses:
+            focal, pixel_pitch = lenses[name]
+
+            intrinsics[name] = Intrinsics.from_specs(
+                size, focal,
+                pixel_pitch=pixel_pitch,
+                distortion_model=args.distortion_model,
+                metadata={'lens_focal': focal}
+            )
+        else:
+            intrinsics[name] = Intrinsics(image_size=size, distortion_model=args.distortion_model)
 
     rig = offline.build_rig(cam_names, intrinsics)
     rig.save(rig_file)
@@ -276,10 +286,12 @@ def main():
 
     new_rig = parser.add_argument_group("new rig (only asked once, when camera_rig.toml doesn't exist)")
     new_rig.add_argument("--names", default=None, help="Comma-separated camera names, one per video (default: ask)")
-    new_rig.add_argument("--image-size", default=None, help="WxH, shared by every camera")
-    new_rig.add_argument("--focal", type=float, default=None, help="Focal length (mm), shared by every camera")
-    new_rig.add_argument("--pixel-pitch", type=float, default=None, help="Sensor pixel pitch (um), shared by every camera")
+    new_rig.add_argument("--image-size", default=None, help="Width x Height, shared by every camera (default: from the videos)")
     new_rig.add_argument("--distortion-model", default="standard")
+
+    lens = parser.add_argument_group("lens (shared by every camera)")
+    lens.add_argument("--focal", type=float, default=None, help="Nominal focal length on the lenses (mm). Used as starting guess.")
+    lens.add_argument("--pixel-pitch", type=float, default=None, help="Sensor pixel pitch (um)")
 
     args = parser.parse_args()
     ensure_printable_output()
@@ -304,6 +316,17 @@ def main():
     board_obj, board_ref = _resolve_board(args, work_dir, existing_board_ref)
     profile, profile_ref = _resolve_profile(args, work_dir, existing_profile_ref)
     refine = False if args.refine == 'none' else args.refine
+
+    for cam in rig:
+        if args.focal is not None:
+            cam.intrinsics.metadata['lens_focal'] = args.focal
+
+        if args.pixel_pitch is not None:
+            cam.intrinsics.metadata['pixel_pitch'] = args.pixel_pitch
+
+    if args.focal is not None and any('pixel_pitch' not in cam.intrinsics.metadata for cam in rig):
+        print('[ERROR] --focal needs --pixel-pitch.')
+        sys.exit(1)
 
     rig.metadata['board'] = board_ref
     rig.metadata['profile'] = profile_ref

@@ -87,6 +87,7 @@ def run_bundle_adjustment(
         shared_intrinsics: bool = False,
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
+        prior_K: Optional[np.ndarray] = None,
         object_points_std: Optional[ArrayLike] = None,
         settings: SolverSettings = SolverSettings(),
         bounds: Optional[DistortionBounds] = None,
@@ -115,6 +116,8 @@ def run_bundle_adjustment(
         covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
                                If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
+        prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to (how close is set by
+                 covariance_intrinsics). Default: the initial ones
         object_points_std: Optional, std dev of the optimised 3D points around their initial values (same units):
                            one value, or one per axis (0 = that coordinate stays fixed, e.g. z for a flat board).
                            For a rigid object (points and poses optimised), this is what defines its frame and its
@@ -250,7 +253,7 @@ def run_bundle_adjustment(
 
     # Prepare prior information from covariances
     prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics,
-                                 object_points, object_points_std)
+                                 object_points, object_points_std, prior_K)
 
     # JIT compilation
     # The layout and fixed data are baked in

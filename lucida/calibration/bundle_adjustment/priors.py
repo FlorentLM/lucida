@@ -33,6 +33,7 @@ class PriorInfo:
             covariance_extrinsics: Optional[np.ndarray] = None,
             object_points: Optional[np.ndarray] = None,
             object_points_std=None,
+            prior_K: Optional[np.ndarray] = None,
             reg: float = 1e-8
         ) -> 'PriorInfo':
         """
@@ -43,6 +44,7 @@ class PriorInfo:
             covariance_extrinsics: (C-1, 6, 6), origin camera excluded (or (C, 6, 6) without origin camera)
             object_points: Initial 3D points (the means), with object_points_std their std dev (same units),
                            one value or one per axis (0 = that coordinate is not optimised)
+            prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to. Default: the initial ones
             reg: Regularisation added to the variances before inverting, relative to each variance
                  (absolute for zero variances)
         """
@@ -73,7 +75,8 @@ class PriorInfo:
         if covariance_intrinsics is not None and layout.intrinsics_dim:
             cov = layout.from_stored(covariance_intrinsics)
 
-            K_init, D_init = initial_params['K'], initial_params['D']
+            K_init = initial_params['K'] if prior_K is None else np.asarray(prior_K)
+            D_init = initial_params['D']
             if layout.is_shared:
                 K_init = np.mean(K_init, axis=0, keepdims=True)
                 D_init = np.mean(D_init, axis=0, keepdims=True)

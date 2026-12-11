@@ -27,6 +27,8 @@ max_sample_rms = 5.0       # px
 board_tolerance = 1.0      # % of a square. 0 = flat (15 μm in our setup)
 # Board's points heights, for a board that is not flat (e.g. bent paper)
 board_flatness = 1.0       # % of a square. 0 = flat
+# Std dev around the focal lengths predicted from the lens specs (--focal, --pixel-pitch, board in mm), in %. 0 = no prediction
+lens_tolerance = 2.0       # % of the focal length
 
 # Intrinsics that each pass does not estimate (they keep their starting values):
 #   "aspect" (fx/fy ratio), "f", "cx", "cy", "K" (all of these), "k1", "p1", ... or "D" (all the distortion)

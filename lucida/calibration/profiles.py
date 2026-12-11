@@ -84,6 +84,9 @@ class MultiviewSettings:
     # Board's points heights, for a board that is not flat (e.g. bent paper)
     board_flatness: float = 0.0    # % of a square. 0 = flat
 
+    # Std dev around the focal lengths predicted from the lens specs (--focal, --pixel-pitch, board in mm)
+    lens_tolerance: float = 0.0    # % of the focal length. 0 = no prediction
+
 
 @dataclass
 class FixedParameters:

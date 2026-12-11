@@ -325,6 +325,43 @@ def solve_pnp(
     return True, T_final, metrics_dict_final
 
 
+def focal_px(
+        object_points: Sequence[ArrayLike],
+        image_points: Sequence[ArrayLike],
+        focal_mm: float,
+        pixel_pitch: float
+    ) -> Optional[float]:
+    """
+    Convert a lens focal from mm to px: focal_mm * (1 + M) / pixel_pitch, M being the magnification of the board.
+
+    Args:
+        object_points: Board points of each view (N, 2 or 3), flat board in mm
+        image_points: Their pixels (N, 2), NaN where unseen
+        focal_mm: Focal length written on the lens
+        pixel_pitch: Pixel pitch in micrometres
+
+    Returns None if no view can be used.
+    """
+
+    scales = []
+    for obj, img in zip(object_points, image_points):
+        img = np.asarray(img, dtype=np.float64)
+        seen = np.isfinite(img).all(axis=-1)
+        if seen.sum() < 6:
+            continue
+
+        # Tilting the board shortens only 1 direction: the other should have the true scale (px / mm)
+        A = np.column_stack([np.asarray(obj, dtype=np.float64)[seen, :2], np.ones(seen.sum())])
+        affine = np.linalg.lstsq(A, img[seen], rcond=None)[0]
+        scales.append(np.linalg.svd(affine[:2], compute_uv=False)[0])
+
+    if not scales:
+        return None
+
+    pitch = pixel_pitch / 1000.0
+    return float(focal_mm * (1.0 + np.median(scales) * pitch) / pitch)
+
+
 CALIB_CRITERIA = (cv2.TERM_CRITERIA_COUNT + cv2.TERM_CRITERIA_EPS, 100, 1e-10)
 
 FOCAL_SEARCH_FOVS = np.geomspace(0.5, 170.0, 60)   # horizontal FOVs tried (degrees)

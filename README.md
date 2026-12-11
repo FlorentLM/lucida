@@ -158,6 +158,20 @@ lucida-calibrate my_rig --rows 6 --cols 5 --square 20 --marker 4 \
     --image-size 1440x1080 --focal 25 --pixel-pitch 3.45 --profile generic
 ```
 
+Note:
+
+- `--focal`: the focal length written on the lens, in mm. Don't add extension rings.
+- `--pixel-pitch`: the size of a sensor pixel, in µm (see the camera's datasheet).
+- `--image-size`: read from the videos if omitted.
+
+On a new rig, `--focal` and `--pixel-pitch` give the initial guess for the focal length, which calibration then refines.
+
+With a very narrow field of view, the calibration board alone can't really determine the focal length well. If the profile
+sets `lens_tolerance` (and when the intrinsics are estimated from scratch), the extrinsics
+pass will keep it near to the value predicted from the lens specs and the apparent size of the board.
+
+Note: For this, all the cameras need their specs, and the board dimensions must be in mm.
+
 Use `--board path/to/board.toml` for a board you already have. Leave out `--marker` for a plain chessboard. The lens
 flags apply to every camera. For mixed lenses, answer the prompts per camera or write the `camera_rig.toml` yourself.
 

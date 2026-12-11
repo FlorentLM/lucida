@@ -1,7 +1,7 @@
 import copy
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Optional, List, Union, Tuple, Any
 import gc
 import numpy as np
@@ -16,7 +16,9 @@ from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
     run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
 )
-from lucida.calibration.calib_commons import solve_pnp, plausible_intrinsics, CoverageMonitor, Detection
+from lucida.calibration.calib_commons import (
+    solve_pnp, plausible_intrinsics, focal_px, CoverageMonitor, Detection
+)
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
@@ -646,13 +648,17 @@ class MultiviewCalibrationTool:
                 self._prepare_ba_data(current_P)
                 rms_start = self._ba_data_rms()
 
-                if prior_extr is None and self._init_poses_from_samples():
+                prior_K = None
+                if prior_intr is None and not {'f', 'K'} & set(self.profile.fixed.multiview):
+                    prior_K = self._init_focals()
+
+                if (prior_extr is None and self._init_poses_from_samples()) or prior_K is not None:
                     self._prepare_ba_data(current_P)
 
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 initial_K = np.array(self.rig.K)    # reference for the plausibility guard
 
-                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr)
+                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr, prior_K)
                 if not success:
                     logger.warning("[BA] The bundle adjustment reported failure/no-convergence.")
 
@@ -757,6 +763,16 @@ class MultiviewCalibrationTool:
                     return give_up(f"Rejected result: median sample reprojection RMS {median_sample_rms:.2f} px is "
                                    f"above max_sample_rms ({self._max_sample_rms:.2f} px).")
 
+                if prior_K is not None:
+                    off = 100 * (np.asarray(current_K)[:, 0, 0] / prior_K[:, 0, 0] - 1)
+                    tolerance = self.profile.multiview.lens_tolerance
+                    level = logging.WARNING if np.abs(off).max() > 3 * tolerance else logging.INFO
+
+                    logger.log(level, "[BA] Focal lengths vs. the lens prediction: " + ', '.join(
+                        f"{self.rig.get_name(i)} {o:+.1f}%" for i, o in enumerate(off))
+                        + (f". More than 3x lens_tolerance ({tolerance:g}%): check the lens focal length, the pixel "
+                           f"pitch, and that the board is in mm." if level == logging.WARNING else "."))
+
                 nb_off = int(np.sum(~(rms_per_sample <= self._max_sample_rms)))
                 logger.info(
                     f"[BA] Reprojection RMS {rms_start:.2f} px -> {rms_final:.2f} px "
@@ -819,9 +835,65 @@ class MultiviewCalibrationTool:
         return give_up(f"Not enough memory for the bundle adjustment, even with {self._min_samples} samples.")
 
     def _run_ba(self, scenario: RefineSettings, label: str, prior_intr, prior_extr) -> Tuple[bool, Dict]:
+    def _init_focals(self) -> Optional[np.ndarray]:
+        """
+        Set the focals (px) from the lens specs (mm) and magnification (board size in mm).
+        """
+
+        if not self.profile.multiview.lens_tolerance > 0:
+            return None
+
+        ratios = []
+        for c, cam in enumerate(self.rig):
+            specs = [cam.intrinsics.metadata.get(k) for k in ('lens_focal', 'pixel_pitch')]
+            views = [s.image_points[i] for s in self._samples_stack for i, idx in enumerate(s.cam_indices) if idx == c]
+
+            f = focal_px([self._object_points] * len(views), views, *specs) if None not in specs else None
+            if f is None:
+                return None
+
+            ratios.append(f / (0.5 * (cam.K[0, 0] + cam.K[1, 1])))
+
+        with self.rig.locked():
+            for cam, ratio in zip(self.rig, ratios):
+                K = np.array(cam.intrinsics.K, dtype=np.float64)
+                K[[0, 1], [0, 1]] *= ratio
+                cam.intrinsics.K = K
+
+        # Same views with another focal length: boards proportionally further away
+        for p, s in enumerate(self._samples_stack):
+            T_o2c = np.array(s.T_o2c)
+            T_o2c[:, 2, 3] *= np.asarray(ratios)[np.asarray(s.cam_indices)]
+            self._samples_stack[p] = replace(s, T_o2c=T_o2c)
+
+        K = np.array(self.rig.K, dtype=np.float64)
+        logger.info("[BA] Focal lengths predicted from the lenses: " + ', '.join(
+            f"{self.rig.get_name(c)} {K[c, 0, 0]:.0f} px" for c in range(self._nb_cameras)) + ".")
+
+        return K
+
+    def _run_ba(self,
+            scenario: RefineSettings,
+            label: str,
+            prior_intr: Optional[np.ndarray],
+            prior_extr: Optional[np.ndarray],
+            prior_K: Optional[np.ndarray] = None
+        ) -> Tuple[bool, Dict]:
         """
         Bundle adjustment for one refine() scenario.
+
+        Args:
+            scenario: Settings of the BA
+            label: Name of the scenario, for the logs
+            prior_intr: Intrinsics covariance (C, dim, dim), None if not trusted
+            prior_extr: Extrinsics covariance (C-1, 6, 6), None if not trusted
+            prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to. Default: the initial ones
+
+        Returns whether it converged, and the results.
         """
+
+        if prior_K is not None:
+            scenario = replace(scenario, shared_intrinsics=False)
 
         model = self.rig.distortion_model
         fixed = set(self.profile.fixed.multiview)
@@ -833,6 +905,9 @@ class MultiviewCalibrationTool:
         depth = scene_scale(start['cameras_poses'], self._object_points, start['object_poses'],
                             self._ba_visibility) or 1.0
         sigma_f = scenario.focal_change / 100 * (K0[:, 0, 0] + K0[:, 1, 1]) / 2
+        if prior_K is not None:
+            sigma_f = self.profile.multiview.lens_tolerance / 100 * (prior_K[:, 0, 0] + prior_K[:, 1, 1]) / 2
+
         sigma_c = scenario.pp_change / 100 * img_sizes_wh.max(axis=1)
         if scenario.shared_intrinsics:
             sigma_f, sigma_c = sigma_f.mean(), sigma_c.mean()
@@ -847,6 +922,7 @@ class MultiviewCalibrationTool:
             object_points=self._object_points,
             origin_cam_idx=self._anchor_cam_idx,
             shared_intrinsics=scenario.shared_intrinsics,
+            prior_K=prior_K,
             bounds=self.profile.distortion_bounds,
         )
 
@@ -1285,6 +1361,7 @@ class MultiviewCalibrationTool:
                 'metadata': copy.deepcopy(self.rig.metadata),
                 'stats': copy.deepcopy(self.rig.stats),
                 'anchor': self._anchor_cam_idx,
+                'samples': list(self._samples_stack),
                 'object_points': self._object_points,
                 'current_object_pose': self._current_object_pose,
                 'object_poses_stack': list(self._object_poses_stack),
@@ -1312,6 +1389,7 @@ class MultiviewCalibrationTool:
             self.rig.stats.update(copy.deepcopy(state['stats']))
 
         self._anchor_cam_idx = state['anchor']
+        self._samples_stack = deque(state['samples'])
         self._object_points = state['object_points']
         self._current_object_pose = state['current_object_pose']
         self._object_poses_stack = deque(state['object_poses_stack'], maxlen=self._object_poses_stack.maxlen)
