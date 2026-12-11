@@ -21,7 +21,7 @@ from lucida.geometry import (triangulate, reprojection_metrics, quaternion_avera
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points, project_to_views,
-                             project_object_to_views, are_collinear)
+                             project_object_to_views, are_collinear, fit_plane, rotation_matrix)
 
 logger = logging.getLogger(__name__)
 
@@ -793,7 +793,7 @@ class MultiviewCalibrationTool:
                 self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
                 # Persist data for this successful refinement
-                if self.profile.multiview.board_tolerance > 0:
+                if self.profile.multiview.board_tolerance > 0 or self.profile.multiview.board_flatness > 0:
                     self.calibration_board.object_points = np.asarray(self._object_points)
                 self._refined_object_poses = current_obj_poses
                 self._final_points2d = points2d
@@ -920,18 +920,20 @@ class MultiviewCalibrationTool:
                 **ba_args(model, self._continue_from(res), label, noise=noise_level(res))
             )
 
-        # A printed board is rarely the ideal grid: refine points in its plane
+        # A printed board is rarely the ideal grid so we refine them
         square = self.calibration_board.square_length
         board_tolerance = self.profile.multiview.board_tolerance / 100 * square
-        if board_tolerance > 0:
+        board_flatness = self.profile.multiview.board_flatness / 100 * square
+
+        if board_tolerance > 0 or board_flatness > 0:
             res = best[1]
             D = np.asarray(res['D_opt'], dtype=np.float64)
             fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
             noise = noise_level(res)
 
             args = ba_args(fit_model, self._continue_from(res), f'{label} (board)', noise=noise)
-                        object_points_std=np.array([board_tolerance, board_tolerance, 0.0]) / noise)
             args.update(fixed=args['fixed'] - {'points'},
+                        object_points_std=np.array([board_tolerance, board_tolerance, board_flatness]) / noise)
             ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
 
             if refined['rms'] < res['rms']:
@@ -946,11 +948,30 @@ class MultiviewCalibrationTool:
 
                 scale = size(nominal) / size(points)
 
-                refined['object_points_opt'] = points * scale
+                points = points * scale
                 for key in ('camera_poses_opt', 'object_poses_opt'):
                     T = np.array(refined[key], dtype=np.float64)
                     T[..., :3, 3] *= scale
                     refined[key] = T
+
+                # Free heights let the board tilt and shift in its own frame
+                # (its mean plane stays at z = 0)
+                if board_flatness > 0:
+                    centroid, normal = fit_plane(points)
+
+                    normal = normal * np.sign(normal[2])
+                    axis = np.cross(normal, (0.0, 0.0, 1.0))
+                    sin = np.linalg.norm(axis)
+
+                    R = rotation_matrix(axis / sin * np.arctan2(sin, normal[2])) if sin > 1e-12 else np.eye(3)
+
+                    move = np.eye(4)
+                    move[:3, :3], move[:3, 3] = R, centroid * (1.0, 1.0, 0.0) - R @ centroid
+
+                    points = transform_points(points, move)
+                    refined['object_poses_opt'] = refined['object_poses_opt'] @ np.linalg.inv(move)
+
+                refined['object_points_opt'] = points
 
                 cov = refined.get('covariance_extrinsics')
                 if cov is not None and np.shape(cov)[-1] == 6:
@@ -961,6 +982,7 @@ class MultiviewCalibrationTool:
                 logger.info(
                     f"[BA] {label}: board points refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a "
                     f"square RMS (max {100 * moved.max() / square:.2f}%, was {100 * (1 / scale - 1):+.3f}%), "
+                    f"{100 * np.abs(points[:, 2]).max() / square:.2f}% off its plane, "
                     f"RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
                 )
                 refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))

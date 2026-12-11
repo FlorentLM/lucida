@@ -75,11 +75,15 @@ class MultiviewSettings:
     # Max depth range between the board and all cameras (both directions)
     max_depth_ratio: float = 2.0
 
-    # Max reprojection RMS of a sample (in px) for online gate on new samples, and median sample after a BA
-    max_sample_rms: float = 5.0
+    # Max reprojection RMS of a sample for online gate on new samples, and median sample after a BA
+    max_sample_rms: float = 5.0     # px
 
-    # Std dev of the positions of the board's printed points, % of a square
-    board_tolerance: float = 1.0
+    # Std dev of the positions of the board's printed points (in the board plane)
+    board_tolerance: float = 1.0    # % of a square
+
+    # Board's points heights, for a board that is not flat (e.g. bent paper)
+    board_flatness: float = 0.0    # % of a square. 0 = flat
+
 
 @dataclass
 class FixedParameters:

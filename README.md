@@ -209,16 +209,33 @@ measure a square with calipers: if it differs from `square_length`, put the meas
 printer can resolve at `--dpi` (default 1200). Each copy is labelled with its dimensions and square size. Cut out the
 one that fits your field of view, and set `square_length` to its printed value (markers scale with it).
 
-Glue it to something flat and rigid: the calibration treats the board as a plane.
+Glue it to something flat and rigid: the calibration treats the board as a plane by default (see below), and a board
+that bends while it is filmed cannot be corrected.
+
+## Fixing intrinsics
+
+Intrinsics that a profile lists in `[fixed]` are not estimated and keep their starting values, for each pass:
+
+```toml
+[fixed]
+monocular = ["aspect"]          # default: keeps the fx/fy ratio
+multiview = ["aspect", "k3"]    # "f", "cx", "cy", "K" (all of these), "k1", "p1", ..., "D" (all the distortion)
+```
+
+Note: The intrinsics pass has OpenCV's limits: `cx` and `cy` are fixed together, and fixed tangential coefficients are 0.
 
 ## Imperfect boards
 
 Printed boards are never exactly the grid in the file. The extrinsics pass refines each board point within the
-board's plane, limited by the profile's tolerance (std dev, in % of a square):
+board's plane, limited by the profile's tolerance (std dev, in % of a square).
+
+`board_tolerance` corrects for printing errors/scale/offsets in the pattern
+`board_flatness` corrects for board twist/bend
 
 ```toml
 [multiview]
 board_tolerance = 1.0    # default (0 treats the board as exact)
+board_flatness = 0.0     # default: flat (1.0 in the macro profile)
 ```
 
 The refined points are saved in the board TOML and used by later calibrations with it. From Python, `tool.refine()`

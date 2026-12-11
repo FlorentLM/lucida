@@ -107,34 +107,72 @@ def _opencv_PnP(
         'iterative': cv2.SOLVEPNP_ITERATIVE,
         'ippe': cv2.SOLVEPNP_IPPE
     }
+    m = mode.lower()
 
-    if mode.lower() == 'iterative':
+    if m == 'iterative':
         try:
-            success, r, t, _ = cv2.solvePnPGeneric(points3d, points2d, K, D, flags=flags[mode.lower()])
+            success, r, t, _ = cv2.solvePnPGeneric(
+                objectPoints=points3d,
+                imagePoints=points2d,
+                cameraMatrix=K,
+                distCoeffs=D,
+                flags=flags[m]
+            )
+
             if success and len(t) > 0:
                 if _in_front(points3d, r[0], t[0]):
                     return r[0], t[0], np.nan
+
         except cv2.error:
             pass
 
-    if mode.lower() in ['sqpnp', 'ippe']:
+    if m in ['sqpnp', 'ippe']:
         try:
-            nb, rvecs, tvecs, errs = cv2.solvePnPGeneric(points3d, points2d, K, D, flags=flags[mode.lower()])
+            # IPPE refuses boards that are not exactly flat: solved for the flat one then refined
+            z = np.abs(points3d[:, 2]).max()
+            extent = np.ptp(points3d[:, :2], axis=0).max()
+            bent = m == 'ippe' and 0 < z < PNP_MAX_BEND * extent
+
+            nb, rvecs, tvecs, errs = cv2.solvePnPGeneric(
+                objectPoints=points3d * (1.0, 1.0, 0.0) if bent else points3d,
+                imagePoints=points2d,
+                cameraMatrix=K,
+                distCoeffs=D,
+                flags=flags[m]
+            )
+
+            if bent:
+                for r, t in zip(rvecs, tvecs):
+                    cv2.solvePnPRefineLM(points3d, points2d, K, D, r, t)    # in place
+
+                errs = [
+                    np.sqrt(np.mean((cv2.projectPoints(points3d, r, t, K, D)[0].reshape(-1, 2) - points2d) ** 2, keepdims=True))[0]
+                        for r, t in zip(rvecs, tvecs)
+                ]
+
             if nb > 0:
-                solutions = [{'rvec': r, 'tvec': t, 'error': e[0]} for r, t, e in zip(rvecs, tvecs, errs)
-                             if _in_front(points3d, r, t)]
+                solutions = [
+                    {'rvec': r, 'tvec': t, 'error': e[0]}
+                        for r, t, e in zip(rvecs, tvecs, errs) if _in_front(points3d, r, t)
+                ]
                 if solutions:
                     solutions.sort(key=lambda x: x['error'])
                     ambiguity = 0.0
+
                     if len(solutions) > 1:
                         e0, e1 = solutions[0]['error'], solutions[1]['error']
                         ambiguity = e0 / e1 if e1 > 0 else 1.0
+
                     return solutions[0]['rvec'], solutions[0]['tvec'], float(ambiguity)
+
         except cv2.error:
             pass
 
     return None, None, np.nan
 
+
+
+PNP_MAX_BEND = 0.05     # Boards with points further from their plane (relative to their size) are not planar
 
 # solve_pnp outliers = reproj error above both:
 PNP_OUTLIER_MIN_PX = 5.0        #  this many px
@@ -589,6 +627,23 @@ def calibrate_camera(
             rms = np.sqrt(np.mean(np.concatenate(errors) ** 2))
 
         else:
+            # Without a guess OpenCV refuses boards that are not exactly flat so we give it a flat guess
+            if (K is None or D is None) and board_points[:, 2].any():
+                flat = [np.array(o * (1, 1, 0), dtype=np.float32) for o in object_points_stack]
+
+                K = cv2.calibrateCamera(
+                    objectPoints=flat,
+                    imagePoints=image_points_stack,
+                    imageSize=image_size_wh,
+                    cameraMatrix=None,
+                    distCoeffs=None,
+                    flags=calib_flags
+                )[1]
+
+                D = np.zeros(len(dist_coeffs_names(distortion_model)))
+
+                calib_flags |= cv2.CALIB_USE_INTRINSIC_GUESS
+
             (rms, K_new, D_new, rvecs, tvecs,
              std_intr, _, rms_per_view) = cv2.calibrateCameraExtended(
                 objectPoints=object_points_stack,
