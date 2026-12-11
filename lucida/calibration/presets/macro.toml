@@ -38,7 +38,7 @@ multiview = ["aspect"]
 
 # Optimiser bounds for the distortion coefficients
 [distortion_bounds]
-k_radial = 0.1       # k1, k2, k3
+k_radial = 1.0       # k1, k2, k3 (tiny field of view: 1 px of barrel in the corners is already k1 = -0.5)
 k_higher = 0.05      # k4, k5, k6
 p_tangential = 0.05  # p1, p2
 s_prism = 0.05       # s1, s2, s3, s4 (thin prism)
