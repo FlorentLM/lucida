@@ -565,9 +565,13 @@ class IntrinsicsAccessorMixin(ABC):
         return self.width / self.height
 
     @synced_property
-    def pixel_aspect_ratio(self) -> Union[float, np.ndarray]:
+    def pixel_ratio(self) -> Union[float, np.ndarray]:
         """Pixel aspect ratio (fx / fy). Square pixels == 1.0."""
         return self.fx / self.fy
+
+    @not_settable
+    def _set_pixel_ratio(self, value):
+        raise AttributeError("pixel_ratio is read-only on this object")
 
     @synced_property
     def principal_point_offset(self) -> Union[float, np.ndarray]:

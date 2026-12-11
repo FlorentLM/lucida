@@ -400,6 +400,12 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         self._K_version += 1
 
     @mutates
+    def _set_pixel_ratio(self, value: float):
+        """Set fx / fy with the same focal length."""
+        fy = 2.0 * float(self.f) / (1.0 + float(value))
+        self._set_f((float(value) * fy, fy))
+
+    @mutates
     def _set_skew(self, value: float):
         """Set skew."""
         self._K[0, 1] = float(value)

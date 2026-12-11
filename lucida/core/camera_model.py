@@ -232,6 +232,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         self._check_updates()
 
     @mutates
+    def _set_pixel_ratio(self, value):
+        self._intrinsics.pixel_ratio = value
+        self._check_updates()
+
+    @mutates
     def _set_skew(self, value):
         self._intrinsics.skew = value
         self._check_updates()
