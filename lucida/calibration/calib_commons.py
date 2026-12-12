@@ -1,11 +1,13 @@
 from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
 from dataclasses import dataclass, field
+import warnings
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.geometry import (
     project_full, project_object_to_views, reprojection_metrics, compose_transform_matrix, transform_points, undistort_points
 )
+from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 
@@ -65,14 +67,12 @@ class CalibrateCameraResult:
 
     success: bool
 
-    intrinsics: Optional[Intrinsics] = None
+    intrinsics: Optional[Intrinsics] = None     # including covariance (except from OpenCV's fisheye)
     poses: Optional[np.ndarray] = None  # Transform matrices (N, 4, 4)
     board_points: Optional[np.ndarray] = None   # (N, 3), refined or as given
 
     rms_euclidean: float = np.inf
     rms_per_view: Optional[np.ndarray] = field(default=None, repr=False)
-
-    std_devs_intrinsics: Optional[np.ndarray] = None
 
     error_message: str = ""
 
@@ -714,10 +714,6 @@ def refine_camera(
     if cov is None or not all(np.isfinite(a).all() for a in (K, D, poses, cov)):
         return CalibrateCameraResult(success=False, error_message="The bundle adjustment did not converge.")
 
-    std = np.sqrt(np.diagonal(cov[0])).copy()
-    if 'pixel_ratio' in fixed and 'f' not in fixed:
-        std[0] = 0.0    # (as OpenCV)
-
     reprojected = project_object_to_views(
         object_points=points,
         T_w2c=np.eye(4)[None],
@@ -731,10 +727,9 @@ def refine_camera(
 
     return CalibrateCameraResult(
         success=True,
-        intrinsics=Intrinsics(K[0], D[0], intrinsics.image_size, intrinsics.distortion_model),
+        intrinsics=Intrinsics(K[0], D[0], intrinsics.image_size, intrinsics.distortion_model, cov[0]),
         poses=poses,
         board_points=points,
-        std_devs_intrinsics=std,
         rms_euclidean=float(np.sqrt(sq.sum() / visible.sum())),
         rms_per_view=np.sqrt(sq.sum(axis=1) / visible[0].sum(axis=1))
     )
@@ -765,8 +760,20 @@ def calibrate_camera(
     # Highest radial orders: fixed too when the fit diverges
     high_orders = {'standard': {'k3'}}.get(d_model, {'k4', 'k5', 'k6'})
     fixed = fixed_intrinsics(fixed, d_model)
+
+    # OpenCV can't fix these
+    ignored = set()
     if K is None:
-        fixed -= {'pixel_ratio', 'f'}
+        ignored |= fixed & {'pixel_ratio', 'f'}
+    if d_model == 'fisheye':
+        ignored |= fixed & {'pixel_ratio'}
+        if 'cx' not in fixed:
+            ignored |= fixed & {'cy'}
+
+    if ignored:
+        reason = 'without starting intrinsics' if K is None else 'with the fisheye model'
+        warnings.warn(f"OpenCV can't fix {', '.join(sorted(ignored))} {reason}: will be estimated.")
+        fixed -= ignored
 
     # Build calibration flags
     calib_flags = 0
@@ -934,7 +941,7 @@ def calibrate_camera(
             return CalibrateCameraResult(success=False, error_message=error_message)
 
         # looks like some OpenCV versions return std vectors of a different size? idk
-        std_clean = None
+        covariance = None
 
         if std_intr is not None:
             nb_intr_coeffs = 4 + len(D_new)  # 4 K coeffs + number of D coeffs
@@ -945,7 +952,7 @@ def calibrate_camera(
             names = ['f', 'f', 'cx', 'cy'] + dist_coeffs_names(d_model)
             std_clean[[n in fixed for n in names]] = np.sqrt(Intrinsics.placeholder_variance)
 
-            std_clean = np.asarray(std_clean)
+            covariance = intrinsics_covariance_from_opencv(std_clean, K_new)
 
         # Package results
         rvecs_xp = np.asarray([r.squeeze() for r in rvecs])
@@ -955,12 +962,11 @@ def calibrate_camera(
 
         return CalibrateCameraResult(
             success=True,
-            intrinsics=Intrinsics(K_new, D_new, img_wh, d_model),
+            intrinsics=Intrinsics(K_new, D_new, img_wh, d_model, covariance),
             poses=poses_stack,
             board_points=board_points,
             rms_euclidean=float(rms),
-            rms_per_view=np.asarray(rms_per_view, dtype=np.float64).ravel(),
-            std_devs_intrinsics=std_clean
+            rms_per_view=np.asarray(rms_per_view, dtype=np.float64).ravel()
         )
 
     except cv2.error as e:

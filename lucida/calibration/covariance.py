@@ -82,8 +82,7 @@ def valid_prior(cov: np.ndarray) -> bool:
 
 def intrinsics_covariance_from_opencv(
         std_devs: np.ndarray,
-        K: Optional[np.ndarray] = None,
-        inflation: float = 1.0
+        K: Optional[np.ndarray] = None
     ) -> np.ndarray:
     """
     Intrinsics covariance [fx, fy, cx, cy, d...] from OpenCV's std devs of a monocular calibration.
@@ -91,12 +90,9 @@ def intrinsics_covariance_from_opencv(
     Args:
         std_devs: Standard deviations [fx, fy, cx, cy, d...]
         K: Camera matrix. Needed with a fixed fx/fy ratio (fx is then fully correlated to fy)
-        inflation: Factor applied to the standard deviations (OpenCV's are too optimistic)
     """
     std = np.asarray(std_devs, dtype=np.float64).ravel()
-    estimated = ~np.isclose(std ** 2, Intrinsics.placeholder_variance)
-    std = std * float(inflation)
-    cov = np.diag(np.where(estimated, std ** 2, Intrinsics.placeholder_variance))
+    cov = np.diag(std ** 2)
 
     if K is not None and len(std) >= 2 and std[0] == 0.0 and std[1] > 0.0:
         K = np.asarray(K, dtype=np.float64)

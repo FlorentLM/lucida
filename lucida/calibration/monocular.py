@@ -12,7 +12,6 @@ from lucida.calibration.calib_commons import (
     refine_camera
 )
 from lucida.core.commons import dist_coeffs_names
-from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
 from lucida.geometry.projective import undistort_to_norm
 
@@ -20,6 +19,7 @@ from lucida.geometry.projective import undistort_to_norm
 DEFAULT_FOV_DEG = 60.0              # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
 MAX_RMS_NOT_SQUARE = 0.8            # For 'auto' pixel ratio: not square pixels must reduce the RMS to this fraction
+MAX_RMS_BOARD = 0.95                # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
 K3_MIN_SIGMAS = 5.0                 # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
@@ -164,13 +164,18 @@ class MonocularCalibrationTool:
         rough_guess = has_guess and guess.covariance is None and guess.rms is None
         points3d = np.asarray(self.calibration_board.object_points)
 
+        if 'f' in fixed and not has_guess:
+            logger.warning(f"[{self.camera.name}] No starting intrinsics: focal length can't stay fixed, will be estimated.")
+
         # In 'auto' pixel ratio OpenCV still estimates fx/fy, to check that the pixels are square
         ratio = None
         if 'f' not in fixed and self.profile.fix_pixel_ratio(guess):
             ratio = float(guess.pixel_ratio)
 
         auto = self.profile.pixel_ratio == 'auto'
-        fixed_fit = fixed | {'pixel_ratio'} if ratio is not None and not auto else fixed
+        fixed_fit = fixed
+        if ratio is not None and not auto and guess.distortion_model != 'fisheye':
+            fixed_fit = fixed | {'pixel_ratio'}     # OpenCV can't for fisheye
 
         # (search is pinhole: on a fisheye OpenCV can't start from it)
         seed = None
@@ -196,7 +201,7 @@ class MonocularCalibrationTool:
 
         starts = []
         if has_guess or seed is None:
-            starts.append((guess, fixed_fit))
+            starts.append((guess, fixed_fit if has_guess else fixed - {'f'}))
 
         if seed is not None:
             start = seed
@@ -216,18 +221,16 @@ class MonocularCalibrationTool:
             # k3 only kept if the views can determine it. Within a few std devs of zero it fits mostly noise
             # so solve again without it.
             # (Note: OpenCV's std devs assume independent pixel noise, hence the high bar)
-            std = res.std_devs_intrinsics
-
-            drop_k3 = bool(
-                res.success and self.camera.distortion_model == 'standard' and 'k3' not in fixed and std is not None
-                and 0 < abs(res.intrinsics.D[4]) < K3_MIN_SIGMAS * float(std[8]))
+            drop_k3 = False
+            if res.success and self.camera.distortion_model == 'standard' and 'k3' not in fixed:
+                k3, k3_std = res.intrinsics.D[4], res.intrinsics.std_err[8]
+                drop_k3 = bool(0 < abs(k3) < K3_MIN_SIGMAS * k3_std)
 
             if drop_k3:
-
                 logger.info(
-                    f"[{self.camera.name}] k3 = {res.intrinsics.D[4]:.2f} +- {float(std[8]):.2f} is not determined by "
+                    f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f} is not determined by "
                     f"the views: solved again without it."
-                    )
+                )
                 res = calibrate_camera(start, points3d, self._samples, fixed=fixed_start | {'k3'})
 
             if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
@@ -239,7 +242,7 @@ class MonocularCalibrationTool:
             board = self.profile.board
             points_std = np.array([board.tolerance, board.tolerance, board.flatness])
 
-            def refine(ratio):
+            def refine(ratio, points_std=points_std):
                 intrinsics = calib_results.intrinsics.copy()
                 kept = fixed | {'k3'} if no_k3 else fixed
 
@@ -264,19 +267,31 @@ class MonocularCalibrationTool:
                 free = refine(None)
 
                 if free.success and free.rms_euclidean < MAX_RMS_NOT_SQUARE * refined.rms_euclidean:
-                    refined = free
+                    refined, ratio = free, None
                     logger.warning(
                         f"[{self.camera.name}] The pixels do not look square: fx / fy = "
                         f"{refined.intrinsics.pixel_ratio:.4f}. If they are, check that the images are not resized, "
                         f"and the size of the board. Set pixel_ratio in the profile to avoid this check."
                     )
 
-            if refined.success:
-                moved = 100 * np.linalg.norm(refined.board_points - points3d, axis=-1) / self.calibration_board.square_length
-                logger.info(
-                    f"[{self.camera.name}] Board points refined by {np.sqrt(np.mean(moved ** 2)):.2f}% of a square RMS "
-                    f"(max {moved.max():.2f}%), RMS {calib_results.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
-                )
+
+            # Only keep board points refined if it's clear (otherwise f and pp compensate for a unseen board distortion)
+            if refined.success and points_std.any():
+                rigid = refine(ratio, points_std=np.zeros(3))
+
+                if rigid.success and not refined.rms_euclidean < MAX_RMS_BOARD * rigid.rms_euclidean:
+                    logger.info(
+                        f"[{self.camera.name}] Discarding board refinement (no clear RMS improvement: "
+                        f"{rigid.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px)."
+                    )
+                    refined = rigid
+
+                else:
+                    moved = 100 * np.linalg.norm(refined.board_points - points3d, axis=-1) / self.calibration_board.square_length
+                    logger.info(
+                        f"[{self.camera.name}] Board points refined by {np.sqrt(np.mean(moved ** 2)):.2f}% of a square RMS "
+                        f"(max {moved.max():.2f}%), RMS {calib_results.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
+                    )
 
             calib_results = refined
 
@@ -326,9 +341,8 @@ class MonocularCalibrationTool:
                 update = False
 
         # Views cant determine the focal length (board too small, not tilted enough?): large std dev
-        std_devs = calib_results.std_devs_intrinsics
-        if update and 'f' not in fixed and checks.max_focal_std > 0 and std_devs is not None and len(std_devs) >= 2:
-            focal_std = 100 * float(np.max(std_devs[:2] / (new.fx, new.fy)))
+        if update and 'f' not in fixed and checks.max_focal_std > 0:
+            focal_std = 100 * float(np.max(new.std_err[:2] / (new.fx, new.fy)))
 
             if not focal_std <= checks.max_focal_std:
                 logger.warning(
@@ -347,13 +361,14 @@ class MonocularCalibrationTool:
                 self.camera.intrinsics.rms = float(calib_results.rms_euclidean)    # over all points
                 self.camera.intrinsics.stats['rms_per_view'] = calib_results.rms_per_view.tolist()
 
-                if self.profile.monocular.std_inflation > 0 and std_devs is not None:
+                # Diagonal (with fx fy together)
+                inflation = self.profile.monocular.std_inflation
+                if inflation > 0:
+                    cov = np.diag(np.diag(new.covariance))
+                    cov[:2, :2] = new.covariance[:2, :2]
+                    scale = np.where(np.diag(cov) != Intrinsics.placeholder_variance, inflation, 1.0)
 
-                    self.camera.intrinsics.covariance = intrinsics_covariance_from_opencv(
-                        std_devs=std_devs,
-                        K=new.K,
-                        inflation=self.profile.monocular.std_inflation
-                    )
+                    self.camera.intrinsics.covariance = cov * np.outer(scale, scale)
                     _ = self.camera.intrinsics.std_err  # trigger std update
 
         # Only in final solve: warning if the model folds over observations (these points cant be undistorted)
