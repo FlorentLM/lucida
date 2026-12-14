@@ -158,11 +158,11 @@ lucida-calibrate my_rig --rows 6 --cols 5 --square 20 --marker 4 \
     --image-size 1440x1080 --focal 25 --pixel-pitch 3.45 --profile generic
 ```
 
-Note:
-
-- `--focal`: the focal length written on the lens, in mm. Don't add extension rings.
-- `--pixel-pitch`: the size of a sensor pixel, in µm (see the camera's datasheet).
-- `--image-size`: read from the videos if omitted.
+> [!NOTE]
+> 
+> - `--focal`: the focal length written on the lens, in mm. Don't add extension rings.
+> - `--pixel-pitch`: the size of a sensor pixel, in µm (see the camera's datasheet).
+> - `--image-size`: read from the videos if omitted.
 
 On a new rig, `--focal` and `--pixel-pitch` give the initial guess for the focal length, which calibration then refines.
 
@@ -170,7 +170,8 @@ With a very narrow field of view, the calibration board alone can't really deter
 sets `lens_tolerance` (and when the intrinsics are estimated from scratch), the extrinsics
 pass will keep it near to the value predicted from the lens specs and the apparent size of the board.
 
-Note: For this, all the cameras need their specs, and the board dimensions must be in mm.
+> [!NOTE]
+> For this, all the cameras need their specs, and the board dimensions must be in mm.
 
 Use `--board path/to/board.toml` for a board you already have. Leave out `--marker` for a plain chessboard. The lens
 flags apply to every camera. For mixed lenses, answer the prompts per camera or write the `camera_rig.toml` yourself.
@@ -232,8 +233,9 @@ rig.triangulate(points2d, use_blur=True)            # Make out-of-focus views co
 plot_blur(rig)                                      # Blur over a slice of the scene
 ```
 
-Note: `use_blur` multiplies the `weights` you pass (for example a tracker's confidences). How fast weights drop with blur is
-measured during the calibration. Other points can suffer more or less from blur. You can set the weights yourself (compute them from `rig.blur`) and pass them directly as `weights`.
+> [!NOTE]
+> `use_blur` multiplies the `weights` you pass (for example a tracker's confidences). How fast weights drop with blur is 
+> measured during the calibration. Other points can suffer more or less from blur. You can set the weights yourself (compute them from `rig.blur`) and pass them directly as `weights`.
 
 ### 3D uncertainty
 
@@ -247,12 +249,13 @@ rig.set_working_volume(points2d, max_uncertainty=0.01)  # Only where the std dev
 
 This combines the noise of the 2D points and the uncertainty of the calibration.
 
-Notes:
-- Weights count as 1 / noise: a point of weight 0.5 is taken to be twice as noisy.
-- The noise at weight 1.0 is estimated from the reprojection errors of the points you pass, or you can set it with `noise=` (in px).
-- The calibration's working volume ommits points with large uncertainty.
-- It is relative to the scene: errors that move, rotate or scale everything together are not counted.
-- It can't account for systematic errors (wrong square size, wrong lens model, mistracked points, etc).
+> [!NOTE]
+>
+> - Weights count as 1 / noise: a point of weight 0.5 is taken to be twice as noisy.
+> - The noise at weight 1.0 is estimated from the reprojection errors of the points you pass, or you can set it with `noise=` (in px).
+> - The calibration's working volume ommits points with large uncertainty.
+> - It is relative to the scene: errors that move, rotate or scale everything together are not counted.
+> - It can't account for systematic errors (wrong square size, wrong lens model, mistracked points, etc).
 
 ### `lucida-report`
 
@@ -286,7 +289,39 @@ monocular = []          # default
 multiview = ["k3"]      # "f", "cx", "cy", "K" (all of these), "k1", "p1", ..., "D" (all the distortion)
 ```
 
-Note: The intrinsics pass has OpenCV's limits: `cx` and `cy` are fixed together, and fixed tangential coefficients are 0.
+> [!NOTE]
+> The intrinsics pass has OpenCV's limits: `cx` and `cy` are fixed together, and fixed tangential coefficients are 0.
+
+## Sharing intrinsics
+
+Cameras with the same lens can share intrinsics in the extrinsics pass.
+
+Examples:
+
+```toml
+[refine.from_scratch]
+shared = [
+    { params = ["lens_focal", "D"] },                               # All cameras share focal length and distotion 
+    { params = ["cx", "cy"], cameras = ["avocado", "coconut"] },    # Only cameras "avocado" and "coconut" share the principal point
+]
+```
+
+> [!NOTE]
+> 
+> - `params` takes the same names as `[fixed]` plus `lens_focal`.
+> - A camera can't share the same parameter twice.
+> - By default nothing is shared.
+
+> [!IMPORTANT]
+> 
+> `lens_focal` is the physical focal length of the lens in mm (the value usually written on the lens).
+>
+> `f` is the focal length in pixels in the model which includes magnification etc:
+>   Two identical lenses focused at different distances have the same `lens_focal` but different `f` (`f` grows with
+>   the magnification, by up to ~30 % at 0.3x).
+>
+> At low magnification the two are almost the same. But in the macro case, sharing `lens_focal` is better than f.
+> Without specs or trusted intrinsics, `lens_focal` falls back to `f` (with a warning).
 
 ## Imperfect boards
 
