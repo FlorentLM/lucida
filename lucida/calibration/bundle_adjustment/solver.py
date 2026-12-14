@@ -85,8 +85,7 @@ class JacobianPattern:
         groups = []
 
         if layout.intrinsics_dim and ('K' in layout or 'D' in layout):
-            idx = np.array([layout.intrinsics_indices(s) for s in range(layout.nb_sets)])
-            groups.append(('', idx[0]) if layout.is_shared else ('c', idx))
+            groups.append(('c', np.array([layout.intrinsics_indices(c) for c in range(C)])))
 
         if 'extrinsics' in layout:
             idx = np.full((C, 6), -1)
@@ -253,7 +252,7 @@ class JacobianPattern:
         g = np.zeros(self.n)
         for (axes, idx, cols), gk in zip(self.groups, gs):
             ok = idx >= 0
-            g[idx[ok]] += gk[ok]
+            np.add.at(g, idx[ok], gk[ok])
 
         # Prior rows
         rows = slice(self.nb_grid, None)

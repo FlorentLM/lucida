@@ -265,13 +265,13 @@ def cost_function(
     # Intrinsics
     if prior_info.intrinsics_srim is not None:
         # Extract current intrinsics as vector matching the mean format
-        current_intr = layout.intrinsics_vector(K[:layout.nb_sets], D[:layout.nb_sets], xp=jnp)
+        current_intr = layout.intrinsics_vector(K, D, xp=jnp)
 
         # Deviation from prior mean
         delta = current_intr - prior_info.intrinsics_mean
 
-        # Apply SRIM: residual = SRIM @ delta for each intrinsics set
-        # intrinsics_srim is (nb_sets, dim, dim), delta is (nb_sets, dim)
+        # Apply SRIM: residual = SRIM @ delta for each camera
+        # intrinsics_srim is (C, dim, dim), delta is (C, dim)
         intr_residuals = jnp.einsum('sij,sj->si', prior_info.intrinsics_srim, delta)
         all_residuals.append(intr_residuals.ravel())
 

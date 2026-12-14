@@ -23,7 +23,6 @@ def synthetic_prior_covariances(
         nb_cameras: int,
         distortion_model: 'DistortionModel',
         fix_pixel_ratio: bool,
-        shared_intrinsics: bool,
         sigma_f: Union[float, np.ndarray],
         sigma_c: Union[float, np.ndarray],
         sigma_d: float,
@@ -37,26 +36,24 @@ def synthetic_prior_covariances(
         nb_cameras: Number of cameras
         distortion_model: Distortion model
         fix_pixel_ratio: Whether the fx/fy ratio is fixed (fx and fy then fully correlated)
-        shared_intrinsics: Whether intrinsics are shared across cameras
-        sigma_f: Focal length (px), scalar or one per intrinsics set
-        sigma_c: Principal point (px), scalar or one per intrinsics set
+        sigma_f: Focal length (px), scalar or one per camera
+        sigma_c: Principal point (px), scalar or one per camera
         sigma_d: Distortion coefficients
         sigma_r: Rotation (radians)
         sigma_t: Translation (scene units)
 
     Returns:
-        Extrinsics covariance (C-1, 6, 6) and intrinsics covariance (nb_sets, dim, dim) [fx, fy, cx, cy, d...]
+        Extrinsics covariance (C-1, 6, 6) and intrinsics covariance (C, dim, dim) [fx, fy, cx, cy, d...]
     """
 
-    nb_intr_sets = 1 if shared_intrinsics else nb_cameras
     eps = 1e-9
 
     extr_variances = np.array([sigma_r] * 3 + [sigma_t] * 3) ** 2 + eps
     extrinsics_cov = np.tile(np.diag(extr_variances), (nb_cameras - 1, 1, 1))
 
-    sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, 2))
-    sigma_c = np.broadcast_to(np.asarray(sigma_c, dtype=np.float64).reshape(-1, 1), (nb_intr_sets, 2))
-    sigma_d = np.full((nb_intr_sets, len(dist_coeffs_names(distortion_model))), sigma_d)
+    sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_cameras, 2))
+    sigma_c = np.broadcast_to(np.asarray(sigma_c, dtype=np.float64).reshape(-1, 1), (nb_cameras, 2))
+    sigma_d = np.full((nb_cameras, len(dist_coeffs_names(distortion_model))), sigma_d)
     intr_variances = np.concatenate([sigma_f, sigma_c, sigma_d], axis=1) ** 2 + eps
     intrinsics_cov = intr_variances[:, :, None] * np.eye(intr_variances.shape[1])
 

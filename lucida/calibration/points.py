@@ -14,6 +14,9 @@ from lucida.geometry import (
 
 logger = logging.getLogger(__name__)
 
+# To check whether every focal length is well determined (std dev %)
+MAX_FOCAL_STD = 1.0
+
 
 class PointsCalibrationTool:
     """
@@ -73,7 +76,9 @@ class PointsCalibrationTool:
             known_distance: Optional, distance between the two 'distance_pair' points: sets the scale
                             (ignored if points3d is given)
             distance_pair: Indices of the two points 'known_distance' apart
-            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. Skipped for unknown points without the prior.
+            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. For unknown points without
+                               the prior, the refined intrinsics are only kept if all their focal lengths are well
+                               determined.
             tolerance: BA convergence tolerance
             max_nfev: BA max function evaluations
             silent: Silence the progress report
@@ -91,12 +96,6 @@ class PointsCalibrationTool:
             raise ValueError("start='current' needs the poses of all the cameras.")
 
         uv, X = self._check_inputs(points2d, points3d, known_distance, distance_pair)
-
-        # Unknown points and no prior: intrinsics drift at lower RMS, so better be skipped
-        if refine_intrinsics and X is None and self._intrinsics_prior() is None:
-            logger.warning("[PointsTool] Not refining intrinsics: the points are unknown and the cameras have no "
-                           "intrinsics covariance to use as a prior (calibrate them on a board first).")
-            refine_intrinsics = False
 
         args = (known_distance, distance_pair, refine_intrinsics, tolerance, max_nfev, silent)
 
@@ -204,6 +203,7 @@ class PointsCalibrationTool:
         if not success:
             return False
 
+        refine_intrinsics = results['intrinsics_refined']
         K, D, T_c2w = (results[k].astype(np.float64) for k in ('K_opt', 'D_opt', 'camera_poses_opt'))
         if not known_points:
             X = results['object_points_opt'].astype(np.float64).reshape(P, N, 3)
@@ -566,7 +566,13 @@ class PointsCalibrationTool:
             stages = {'Points 1/2: extrinsics': True, 'Points 2/2: extrinsics + intrinsics': False}
 
         results = {}
+        fixed_results = None
+
         for title, fix_intrinsics in stages.items():
+
+            if not fix_intrinsics:
+                fixed_results = results
+
             fixed = {'poses', 'points'} if known_points else {'poses'}
 
             fixed |= {'intrinsics'} if fix_intrinsics else set(self.profile.fixed.multiview)
@@ -585,7 +591,6 @@ class PointsCalibrationTool:
                 origin_cam_idx=anchor_idx,
                 distortion_model=self.rig.distortion_model,
                 fixed=fixed,
-                shared_intrinsics=False,
                 covariance_intrinsics=None if fix_intrinsics else prior_intr,
                 settings=SolverSettings(edge_weight=1.0, tolerance=tolerance, max_evaluations=max_nfev),
                 bounds=self.profile.distortion_bounds,
@@ -601,6 +606,23 @@ class PointsCalibrationTool:
         if not (np.isfinite(K).all() and np.isfinite(D).all() and np.isfinite(T_c2w).all()):
             logger.error("[PointsTool] Bundle adjustment produced invalid values. Rig unchanged.")
             return False, results
+
+        results['intrinsics_refined'] = refine_intrinsics
+
+        # Unknown points and no prior: intrinsics can drift at a lower RMS, their std should show it
+        if refine_intrinsics and prior_intr is None and not known_points:
+
+            cov = results.get('covariance_intrinsics')
+            f_std = 100 * np.sqrt(np.asarray(cov)[:, 0, 0]) / K[:, 0, 0] if cov is not None else np.full(C, np.inf)
+
+            if not np.all(f_std <= MAX_FOCAL_STD):
+                logger.warning(
+                    f"[PointsTool] Intrinsics not refined: without a prior, the points can't determine the focal "
+                    f"lengths (std dev " + ', '.join(f"'{cam.name}' {s:.1f}%" for cam, s in zip(self.rig, f_std))
+                    + f", max {MAX_FOCAL_STD:g}%). Points with more depth, or intrinsics with a covariance (from a "
+                    f"calibration board) would help."
+                )
+                results = {**fixed_results, 'intrinsics_refined': False}
 
         return True, results
 

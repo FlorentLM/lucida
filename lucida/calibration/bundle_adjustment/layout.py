@@ -33,9 +33,10 @@ class ParameterLayout:
              origin_cam_idx: Optional[int],
              distortion_model: str,
              fixed: Union[str, Sequence[str]] = (),
-             shared_intrinsics: bool = False,
+             shared: Sequence[Tuple[Sequence[str], Optional[Sequence[int]]]] = (),  # (parameters, cameras or None: all)
              silent: bool = False,
-             pixel_ratio: ArrayLike = 1.0     # fx / fy where it is fixed (scalar, or one per camera)
+             pixel_ratio: ArrayLike = 1.0,    # fx / fy where it is fixed (scalar, or one per camera)
+             focals: Optional[ArrayLike] = None          # (C,) Starting focals (= the ratios kept by 'lens_focal')
          ):
 
         fixed = {fixed} if isinstance(fixed, str) else set(fixed)
@@ -48,8 +49,6 @@ class ParameterLayout:
         self.silent = silent
 
         self.optim_cams = tuple(c for c in range(nb_cams) if origin_cam_idx is None or c != origin_cam_idx)
-        self.is_shared = shared_intrinsics and nb_cams > 1
-        self.nb_sets = 1 if self.is_shared else nb_cams
 
         self.dist_names = dist_coeffs_names(distortion_model)
         self.nb_dist = len(self.dist_names)
@@ -60,24 +59,77 @@ class ParameterLayout:
         self.k_free = np.array([i for i, n in enumerate(self.k_names) if n not in self.fixed], dtype=np.int64)
         self.d_free = np.array([i for i, n in enumerate(self.dist_names) if n not in self.fixed], dtype=np.int64)
 
-        # BA layout -> stored layout (per intrinsics set) and vice versa
+        # BA layout -> stored layout (per camera) and vice versa
         n = self.nb_k + self.nb_dist
         to_stored = np.eye(n) if self.nb_k == 4 else np.eye(n)[[0, *range(n)]]
 
         self._from_stored = (to_stored / to_stored.sum(axis=0)).T
-        self._to_stored = np.tile(to_stored, (self.nb_sets, 1, 1))
+        self._to_stored = np.tile(to_stored, (nb_cams, 1, 1))
 
         if self.nb_k == 3:
             r = np.broadcast_to(pixel_ratio, nb_cams)
-            scales = 2.0 * np.column_stack([r, np.ones(nb_cams)]) / (1.0 + r)[:, None]    # fx / f, fy / f
+            self._to_stored[:, :2, 0] = 2.0 * np.column_stack([r, np.ones(nb_cams)]) / (1.0 + r)[:, None]  # fx/f, fy/f
 
-            self._to_stored[:, :2, 0] = scales.mean(axis=0) if self.is_shared else scales
+        # Shared parameters: owner[c, j] = the camera whose slot camera c uses for its free intrinsic j
+        names = [(self.k_names + self.dist_names)[i] for i in self.intr_free]
+        f_names = self.k_names[:-2]
+
+        self.owner = np.tile(np.arange(nb_cams)[:, None], (1, len(names)))
+
+        taken = np.zeros(self.owner.shape, dtype=bool)
+        ratios = np.ones(nb_cams)
+
+        for params, cams in shared:
+            params = {params} if isinstance(params, str) else set(params)
+
+            cams = np.arange(nb_cams) if cams is None else np.unique(np.asarray(cams, dtype=np.int64))
+
+            resolved = self._resolve_fixed(params - {'lens_focal'}) | (set(f_names) if 'lens_focal' in params else set())
+
+            if resolved - set(self.k_names + self.dist_names):
+                raise ValueError(f"Only intrinsics can be shared, got {sorted(params)}.")
+
+            cols = [j for j, name in enumerate(names) if name in resolved]
+
+            if len(cams) < 2 or not cols:
+                continue
+
+            if taken[np.ix_(cams, cols)].any():
+                raise ValueError(f"A camera shares {sorted(params)} twice (cameras {cams.tolist()}).")
+
+            taken[np.ix_(cams, cols)] = True
+            self.owner[np.ix_(cams, cols)] = cams[0]
+
+            if 'lens_focal' in params and any(names[j] in f_names for j in cols):
+                f = np.asarray(focals, dtype=np.float64)[cams]
+                ratios[cams] = f / f.mean()
+
+        # 'lens_focal': BA focal = stored focal / ratio (stored -> BA layout per camera)
+        self.focal_ratios = None
+
+        if np.any(ratios != 1.0):
+            self.focal_ratios = ratios
+
+            f_cols = list(range(len(f_names)))
+
+            self._to_stored[:, :, f_cols] *= ratios[:, None, None]
+            self._from_stored = np.tile(self._from_stored, (nb_cams, 1, 1))
+            self._from_stored[:, f_cols] /= ratios[:, None, None]
+
+        # Slots in x: per camera in order, new one for each parameter not shared with an earlier camera
+        nk = len(self.k_free)
+        index = np.zeros(self.owner.shape, dtype=np.int64)
 
         sizes = {}
-        if len(self.k_free):
-            sizes['K'] = len(self.k_free) * self.nb_sets
-        if len(self.d_free):
-            sizes['D'] = len(self.d_free) * self.nb_sets
+        for block, cols in (('K', range(nk)), ('D', range(nk, len(names)))):
+            slots = {}
+
+            for c in range(nb_cams):
+                for j in cols:
+                    index[c, j] = slots.setdefault((self.owner[c, j], j), len(slots))
+
+            if slots:
+                sizes[block] = len(slots)
 
         if 'extrinsics' not in self.fixed:
             sizes['extrinsics'] = 6 * len(self.optim_cams)
@@ -98,6 +150,9 @@ class ParameterLayout:
             self.blocks[name] = slice(offset, offset + size)
             offset += size
         self.size = offset
+
+        self._k_index = index[:, :nk] + (self.blocks['K'].start if 'K' in self.blocks else 0)
+        self._d_index = index[:, nk:] + (self.blocks['D'].start if 'D' in self.blocks else 0)
 
     def _resolve_fixed(self, names: set) -> frozenset:
         """
@@ -136,7 +191,7 @@ class ParameterLayout:
         """
         return (
             self.nb_cams, self.nb_frames, self.nb_points, self.size, self.origin_cam_idx, self.distortion_model,
-            self.fixed, self.is_shared, tuple((k, b.start, b.stop) for k, b in self.blocks.items())
+            self.fixed, tuple((k, b.start, b.stop) for k, b in self.blocks.items()), self.owner.tobytes()
         )
 
     def __contains__(self, block: str) -> bool:
@@ -144,7 +199,7 @@ class ParameterLayout:
 
     @property
     def intrinsics_dim(self) -> int:
-        """Size of one intrinsics set: its free parameters."""
+        """Free intrinsics of one camera."""
         return len(self.k_free) + len(self.d_free)
 
     @property
@@ -154,14 +209,9 @@ class ParameterLayout:
 
     # Index helpers
 
-    def intrinsics_indices(self, s: int) -> List[int]:
-        """Indices in x of intrinsics set s ([K, D])."""
-        idx = []
-        for name, n in (('K', len(self.k_free)), ('D', len(self.d_free))):
-            if name in self:
-                start = self.blocks[name].start + s * n
-                idx.extend(range(start, start + n))
-        return idx
+    def intrinsics_indices(self, c: int) -> List[int]:
+        """Indices in x of camera c's free intrinsics ([K, D])."""
+        return [int(i) for i in self._k_index[c]] + [int(i) for i in self._d_index[c]]
 
     def extrinsics_indices(self, i: int) -> List[int]:
         """Indices in x of the i-th optimised camera's [rvec, tvec]."""
@@ -180,9 +230,16 @@ class ParameterLayout:
         intr_names = [(self.k_names + self.dist_names)[i] for i in self.intr_free]
         out = [None] * self.size
 
-        for s, entity in enumerate(['Shared'] if self.is_shared else cams):
-            for i, name in zip(self.intrinsics_indices(s), intr_names):
-                out[i] = ('Cameras', entity, name)
+        users = {}
+
+        for c in range(self.nb_cams):
+
+            for i, name in zip(self.intrinsics_indices(c), intr_names):
+                users.setdefault(i, (name, []))[1].append(cams[c])
+
+        for i, (name, members) in users.items():
+            entity = members[0] if len(members) == 1 else 'Shared' if len(members) == self.nb_cams else '+'.join(members)
+            out[i] = ('Cameras', entity, name)
 
         if 'extrinsics' in self:
             for k, c in enumerate(self.optim_cams):
@@ -206,12 +263,15 @@ class ParameterLayout:
     # Packing / unpacking
 
     def intrinsics_vector(self, K, D, xp=np):
-        """Free intrinsics of each set (C, intrinsics_dim). NumPy or JAX."""
+        """Free intrinsics of each camera (C, intrinsics_dim). NumPy or JAX."""
 
         stored = xp.concatenate([
             xp.column_stack([K[:, 0, 0], K[:, 1, 1], K[:, 0, 2], K[:, 1, 2]]),
             D[:, :self.nb_dist]
         ], axis=-1)
+
+        if self._from_stored.ndim == 3:     # per camera
+            return xp.einsum('sn,sbn->sb', stored, xp.asarray(self._from_stored[:, self.intr_free]))
 
         return stored @ self._from_stored[self.intr_free].T
 
@@ -224,7 +284,8 @@ class ParameterLayout:
         if cov.shape[-1] != self._to_stored.shape[1]:
             return None
 
-        cov = self._from_stored @ cov @ self._from_stored.T
+        cov = self._from_stored @ cov @ self._from_stored.swapaxes(-1, -2)
+
         free = self.intr_free
         if len(free) == cov.shape[-1]:
             return cov
@@ -235,14 +296,21 @@ class ParameterLayout:
         """
         BA layout -> intrinsics covariance(s) [fx, fy, ...] (fx and fy fully correlated if 'pixel_ratio' is fixed).
         """
+
         B = self._to_stored[:, :, self.intr_free]
         cov = B @ np.asarray(cov, dtype=np.float64) @ B.swapaxes(-1, -2)
 
         idx = np.flatnonzero(~B[0].any(axis=1))    # fixed
         m = B.shape[1]
+
         if prior is not None and np.shape(prior)[-1] == m:
             prior = np.asarray(prior, dtype=np.float64).reshape(-1, m, m)
-            cov[..., idx[:, None], idx] = prior[:, idx[:, None], idx] if len(prior) == len(cov) else prior[0][idx[:, None], idx]
+
+            if len(prior) == len(cov):
+                cov[..., idx[:, None], idx] = prior[:, idx[:, None], idx]
+            else:
+                cov[..., idx[:, None], idx] = prior[0][idx[:, None], idx]
+
         else:
             cov[..., idx, idx] = Intrinsics.placeholder_variance
 
@@ -257,10 +325,13 @@ class ParameterLayout:
 
         if 'K' in self or 'D' in self:
             intr = self.intrinsics_vector(K, D)
+
             for name, cols in (('K', slice(0, len(self.k_free))), ('D', slice(len(self.k_free), None))):
-                if name in self:
-                    block = intr[:, cols]
-                    parts.append(np.mean(block, axis=0) if self.is_shared else block.ravel())
+
+                if name in self:    # Shared parameters: mean of n cameras
+                    k = (self._k_index if name == 'K' else self._d_index) - self.blocks[name].start
+                    mean = np.bincount(k.ravel(), weights=intr[:, cols].ravel()) / np.bincount(k.ravel())
+                    parts.append(mean)
 
         if 'extrinsics' in self:
             optim_cams = list(self.optim_cams)
@@ -288,21 +359,22 @@ class ParameterLayout:
         D = fixed_params['D']  # (C, nb_dist_coeffs)
 
         if 'K' in self:
-            block = x[self.blocks['K']].reshape(-1, len(self.k_free))  # (sets, free params)
-            if self.is_shared:
-                block = jnp.tile(block, (C, 1))
+            block = x[self._k_index]    # (C, free params)
 
             entries = {'f': [(0, 0), (1, 1)], 'fx': [(0, 0)], 'fy': [(1, 1)], 'cx': [(0, 2)], 'cy': [(1, 2)]}
             for col, k in enumerate(self.k_free):
                 for i, j in entries[self.k_names[k]]:
-                    scale = self._to_stored[:, i, 0] if self.k_names[k] == 'f' else 1.0
+                    name = self.k_names[k]
+                    if name == 'f':
+                        scale = self._to_stored[:, i, 0]
+                    elif name in ('fx', 'fy') and self.focal_ratios is not None:
+                        scale = self._to_stored[:, i, k]
+                    else:
+                        scale = 1.0
                     K = K.at[:, i, j].set(block[:, col] * scale)
 
         if 'D' in self:
-            block = x[self.blocks['D']].reshape(-1, len(self.d_free))
-            if self.is_shared:
-                block = jnp.tile(block, (C, 1))
-            D = D.at[:, self.d_free].set(block)
+            D = D.at[:, self.d_free].set(x[self._d_index])
 
         camera_rvecs = fixed_params['camera_rvecs']
         camera_tvecs = fixed_params['camera_tvecs']
@@ -340,19 +412,18 @@ class ParameterLayout:
         if 'K' in self:
             K_init = initial_params.get('K', None)
 
-            nk = len(self.k_free)
-            for i in range(self.nb_sets):
-                cam_idx = 0 if self.is_shared else i
+            for i in reversed(range(self.nb_cams)):     # Shared: first camera's
+                w, h = images_sizes_wh[i]
 
-                w, h = images_sizes_wh[cam_idx]
+                f_val = (K_init[i, 0, 0] + K_init[i, 1, 1]) / 2.0 if K_init is not None else 0.0
 
-                offset = self.blocks['K'].start + i * nk
+                if self.focal_ratios is not None:
+                    f_val = f_val / self.focal_ratios[i]
 
-                f_val = (K_init[cam_idx, 0, 0] + K_init[cam_idx, 1, 1]) / 2.0 if K_init is not None else 0.0
                 f_scale = max(float(f_val), 0.1 * max(w, h))
 
                 per_param = [f_scale] * (self.nb_k - 2) + [w, h]
-                scales[offset:offset + nk] = np.asarray(per_param, dtype=np.float64)[self.k_free]
+                scales[self._k_index[i]] = np.asarray(per_param, dtype=np.float64)[self.k_free]
 
         if 'extrinsics' in self:
             nb_optim_cams = len(self.optim_cams)
@@ -381,17 +452,14 @@ class ParameterLayout:
 
         if 'K' in self:
 
-            nk = len(self.k_free)
-            for i in range(self.nb_sets):
-                offset = self.blocks['K'].start + i * nk
-
-                w, h = images_sizes_wh[0 if self.is_shared else i]
+            for i in reversed(range(self.nb_cams)):     # Shared: first camera's
+                w, h = images_sizes_wh[i]
 
                 nb_f = self.nb_k - 2
                 lo, hi = [10.0] * nb_f + [-w, -h], [100000.0] * nb_f + [2 * w, 2 * h]
 
-                lb[offset:offset + nk] = np.asarray(lo, dtype=np.float64)[self.k_free]
-                ub[offset:offset + nk] = np.asarray(hi, dtype=np.float64)[self.k_free]
+                lb[self._k_index[i]] = np.asarray(lo, dtype=np.float64)[self.k_free]
+                ub[self._k_index[i]] = np.asarray(hi, dtype=np.float64)[self.k_free]
 
         if 'D' in self:
 
@@ -409,10 +477,10 @@ class ParameterLayout:
                 }
                 per_coeff = [by_name[n] for n in self.dist_names]
 
-            bound = np.tile(np.asarray(per_coeff, dtype=np.float64)[self.d_free], self.nb_sets)
+            bound = np.asarray(per_coeff, dtype=np.float64)[self.d_free]
 
-            lb[self.blocks['D']] = -bound
-            ub[self.blocks['D']] = bound
+            lb[self._d_index] = -bound
+            ub[self._d_index] = bound
 
         return lb, ub
 
@@ -459,7 +527,7 @@ class ParameterLayout:
         values = [np.ones(self.size)]
 
         for c in range(self.nb_cams):
-            f_cols = np.array(self.intrinsics_indices(0 if self.is_shared else c))[f_free]
+            f_cols = np.array(self.intrinsics_indices(c))[f_free]
 
             if c in extr:
                 axis, centre = np.asarray(rotation_matrix(x[extr[c][:3]]))[:, 2], x[extr[c][3:]]
@@ -529,11 +597,9 @@ class ParameterLayout:
             obs_cols.append((np.asarray(first_cols)[:, None] + np.arange(width)[None, :]).ravel())
 
         # Camera intrinsics
-        intr_set_idx = np.zeros(nb_obs, dtype=np.int64) if self.is_shared else c_idx
-
-        for name, n in (('K', len(self.k_free)), ('D', len(self.d_free))):
-            if name in self:
-                depends(obs, self.blocks[name].start + intr_set_idx * n, n)
+        for index in (self._k_index, self._d_index):
+            obs_rows.append(np.repeat(obs, index.shape[1]))
+            obs_cols.append(index[c_idx].ravel())
 
         # Camera extrinsics
         if 'extrinsics' in self:
@@ -569,20 +635,25 @@ class ParameterLayout:
 
         if prior_info.extrinsics_srim is not None and 'extrinsics' in self:
             nb_optim_cams = len(optim_cam_indices)
+
             S.resize(curr_row + 6 * nb_optim_cams, self.size)
             for i in range(nb_optim_cams):
                 S[curr_row + 6 * i:curr_row + 6 * i + 6, self.extrinsics_indices(i)] = True
+
             curr_row += 6 * nb_optim_cams
 
         if prior_info.intrinsics_srim is not None:
             dim = self.intrinsics_dim
-            S.resize(curr_row + self.nb_sets * dim, self.size)
-            for s in range(self.nb_sets):
-                S[curr_row + s * dim:curr_row + (s + 1) * dim, self.intrinsics_indices(s)] = True
-            curr_row += self.nb_sets * dim
+
+            S.resize(curr_row + self.nb_cams * dim, self.size)
+            for c in range(self.nb_cams):
+                S[curr_row + c * dim:curr_row + (c + 1) * dim, self.intrinsics_indices(c)] = True
+
+            curr_row += self.nb_cams * dim
 
         if prior_info.points_mean is not None:
             b = self.blocks['object_points']
+
             S.resize(curr_row + b.stop - b.start, self.size)
             S[curr_row + np.arange(b.stop - b.start), np.arange(b.start, b.stop)] = True
 
@@ -610,7 +681,7 @@ class ParameterLayout:
 
     def split_covariance(self, camera_cov: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """
-        Camera part of the covariance -> per-set intrinsics (sets, dim, dim) and per-camera extrinsics (C-1, 6, 6)
+        Camera part of the covariance -> per-camera intrinsics (C, dim, dim) and per-camera extrinsics (C-1, 6, 6)
         (or (C, 6, 6) without origin camera), or None.
         """
 
@@ -623,10 +694,11 @@ class ParameterLayout:
 
         intr = None
         if 'K' in self or 'D' in self:
-            intr = np.zeros((self.nb_sets, self.intrinsics_dim, self.intrinsics_dim))
-            for s in range(self.nb_sets):
-                idx = self.intrinsics_indices(s)
-                intr[s] = camera_cov[np.ix_(idx, idx)]
+            intr = np.zeros((self.nb_cams, self.intrinsics_dim, self.intrinsics_dim))
+
+            for c in range(self.nb_cams):
+                idx = self.intrinsics_indices(c)
+                intr[c] = camera_cov[np.ix_(idx, idx)]
 
         return intr, extr
 
@@ -638,14 +710,17 @@ class ParameterLayout:
 
         n = 10 + self.nb_dist
         B = np.zeros((self.nb_cams, n, len(cov)))
+
         for c in range(self.nb_cams):
-            s = 0 if self.is_shared else c
-            B[c][6:, self.intrinsics_indices(s)] = self._to_stored[s][:, self.intr_free]
+            B[c][6:, self.intrinsics_indices(c)] = self._to_stored[c][:, self.intr_free]
 
         if 'extrinsics' in self:
             for k, c in enumerate(self.optim_cams):
+
                 idx = self.extrinsics_indices(k)
+
                 r = np.asarray(camera_rvecs[c], dtype=np.float64)
+
                 B[c, :3, idx[:3]] = -right_jacobian(r).T
                 B[c, 3:6, idx[3:]] = -rotation_matrix(r)
 

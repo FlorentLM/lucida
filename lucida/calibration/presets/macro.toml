@@ -63,12 +63,16 @@ max_focal_std = 0        # disabled: a board alone never pins the focal length a
 #   rotation_change: Degrees                  position_change: % of typical camera-to-board distance
 #   distortion_change: Coefficient values     outlier_scale: Cauchy loss scale in px (default 2.5)
 #   edge_weight: weight at the image corners (1 = uniform), edge_falloff: weight falloff exponent (default 2)
+#   shared: Intrinsics shared by more than one camera: [{ params = [...], cameras = ["name", ...] }, ...]
+#           "f", "cx", "cy" or "K",
+#           "k1", "p1", ... or "D",
+#           or "lens_focal" (same lens focal length in mm)
 
 # No priors (std_inflation = 0)
 # Shared intrinsics: at high magnification the views can't separate focal lengths from distortion
 [refine.from_scratch]
 label = "From scratch"
-shared_intrinsics = true
+shared = [{ params = ["lens_focal", "D"] }]
 edge_weight = 0.5
 edge_falloff = 4
 outlier_scale = 5.0         # For 1 px of noise. Rough start (tolerates large residuals)
@@ -81,7 +85,7 @@ solver_tolerance = 1e-6     # Tighter than the default (1e-5)
 
 [refine.trusted_intrinsics]  # With intrinsics prior
 label = "Pose estimation"
-shared_intrinsics = false
+shared = [{ params = ["lens_focal"] }]
 edge_weight = 0.5          # Prevents runaway if the prior is weak
 edge_falloff = 4
 focal_change = 0.003
@@ -93,7 +97,7 @@ solver_tolerance = 1e-6
 
 [refine.trusted_all]         # With intrinsics and extrinsics priors
 label = "Refinement"
-shared_intrinsics = false
+shared = [{ params = ["lens_focal"] }]
 edge_weight = 1.0           # uniform weights (we have real covariance)
 outlier_scale = 5.0
 focal_change = 0.003

@@ -84,7 +84,7 @@ def run_bundle_adjustment(
         origin_cam_idx: Optional[int] = 0,
         distortion_model: 'DistortionModel' = 'standard',
         fixed: Union[str, Sequence[str]] = (),
-        shared_intrinsics: bool = False,
+        shared: Sequence[Tuple[Sequence[str], Optional[Sequence[int]]]] = (),
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
         prior_K: Optional[np.ndarray] = None,
@@ -112,8 +112,11 @@ def run_bundle_adjustment(
         fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'pixel_ratio' (fx/fy ratio),
                'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
                'fx', 'fy'), 'cx', 'cy', 'k1', 'p1', ... E.g. ('poses', 'pixel_ratio', 'k4', 'k5', 'k6')
-        shared_intrinsics: If True, share intrinsics across cameras
-        covariance_intrinsics: Optional intrinsics covariance (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
+        shared: Intrinsics shared by more than one camera, as (parameters, camera indices) pairs (None = all cameras)
+                    Parameters: 'f', 'fx', 'fy', 'cx', 'cy', 'K', 'D', 'intrinsics', single distortion coefficients,
+                    or 'lens_focal' (same lens focal length).
+                    Each shared intrinsics prior counts 1/n.
+        covariance_intrinsics: Optional intrinsics covariance (C, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
                                If None, no priors are applied.
         covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
         prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to (how close is set by
@@ -187,7 +190,8 @@ def run_bundle_adjustment(
         origin_cam_idx=origin_cam_idx,
         distortion_model=distortion_model,
         fixed=fixed,
-        shared_intrinsics=shared_intrinsics,
+        shared=shared,
+        focals=(np.asarray(K)[:, 0, 0] + np.asarray(K)[:, 1, 1]) / 2,
         silent=silent,
         pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1]
     )

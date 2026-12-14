@@ -72,7 +72,7 @@ def covariance_from_jacobian(
 
     Returns:
         camera_covariance: Covariance of the camera parameters (the [K, D, extrinsics] part of the vector)
-        covariance_intrinsics: Optional per-set intrinsics covariance (nb_sets, dim, dim), or None
+        covariance_intrinsics: Optional per-camera intrinsics covariance (C, dim, dim), or None
         covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6) (or (C, 6, 6) without
                                origin camera), or None
     """

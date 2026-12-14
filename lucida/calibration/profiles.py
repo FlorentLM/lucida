@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
 import rtoml
 
 from lucida.core.commons import dist_coeffs_names
@@ -33,7 +33,10 @@ class RefineSettings:
     # Cauchy loss scale for 1 px of noise: residuals above it count as outliers
     # (rough start scenarios generally need more than this default)
     outlier_scale: float = 2.5
-    shared_intrinsics: bool = False
+
+    # Intrinsics shared by more than one camera: [{ params = [...], cameras = [names] }, ...]
+    #   'f', 'cx', 'cy', 'K', distortion coefficients ('k1', ...), 'D', and 'lens_focal' (same lens focal length in mm)
+    shared: Tuple[Dict, ...] = ()
 
     # Solver params
     solver_max_evaluations: int = 500
@@ -49,6 +52,30 @@ class RefineSettings:
             raise ValueError(f"edge_falloff must be > 0, got {self.edge_falloff}")
         if not self.outlier_scale > 0.0:
             raise ValueError(f"outlier_scale must be > 0, got {self.outlier_scale}")
+
+        known = ['lens_focal', 'f', 'cx', 'cy', 'K', 'D', *dist_coeffs_names('tilted')]
+
+        entries = []
+
+        for entry in self.shared:
+            if not isinstance(entry, dict) or 'params' not in entry or set(entry) - {'params', 'cameras'}:
+                raise ValueError(
+                    f"shared: each entry is {{ params = [...], cameras = [...] }} (cameras optional), got {entry!r}"
+                )
+
+            params = (entry['params'],) if isinstance(entry['params'], str) else tuple(entry['params'])
+
+            unknown = [n for n in params if n not in known]
+            if unknown:
+                raise ValueError(f"shared: unknown parameter(s) {unknown} (expected some of {known})")
+
+            cameras = entry.get('cameras')
+            entries.append(dict(
+                params=params,
+                cameras=None if cameras is None else tuple(str(c) for c in cameras)
+            ))
+
+        self.shared = tuple(entries)
 
 
 @dataclass

@@ -18,8 +18,8 @@ class PriorInfo:
     Priors as residuals SRIM @ (x - mean), with the square root information matrix SRIM (SRIM.T @ SRIM = inv(cov)):
     ||SRIM @ (x - mean)||^2 = (x - mean)^T @ inv(cov) @ (x - mean). None where there is no prior.
     """
-    intrinsics_srim: Optional[jnp.ndarray] = None   # (nb_intr_sets, dim, dim), BA layout
-    intrinsics_mean: Optional[jnp.ndarray] = None   # (nb_intr_sets, dim)
+    intrinsics_srim: Optional[jnp.ndarray] = None   # (C, dim, dim), BA layout
+    intrinsics_mean: Optional[jnp.ndarray] = None   # (C, dim)
     extrinsics_srim: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6, 6), origin camera excluded
     extrinsics_mean: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6), [rvec, tvec]
     points_mean: Optional[jnp.ndarray] = None       # (nb_points_to_optim, 3)
@@ -40,7 +40,8 @@ class PriorInfo:
         Args:
             layout: Layout of the optimisation vector
             initial_params: Initial parameter values (the means)
-            covariance_intrinsics: (sets, dim, dim) in the stored layout [fx, fy, cx, cy, d...]
+            covariance_intrinsics: (C, dim, dim) in the stored layout [fx, fy, cx, cy, d...] (or (1, dim, dim) for all).
+                                    On a parameter shared by n cameras, each camera's prior is 1/n
             covariance_extrinsics: (C-1, 6, 6), origin camera excluded (or (C, 6, 6) without origin camera)
             object_points: Initial 3D points (the means), with object_points_std their std dev (same units),
                            one value or one per axis (0 = that coordinate is not optimised)
@@ -73,15 +74,17 @@ class PriorInfo:
             ], axis=-1)
 
         if covariance_intrinsics is not None and layout.intrinsics_dim:
-            cov = layout.from_stored(covariance_intrinsics)
+            cov = np.asarray(covariance_intrinsics, dtype=np.float64)
+            cov = layout.from_stored(np.broadcast_to(cov, (layout.nb_cams,) + cov.shape[-2:]))
 
             K_init = initial_params['K'] if prior_K is None else np.asarray(prior_K)
-            D_init = initial_params['D']
-            if layout.is_shared:
-                K_init = np.mean(K_init, axis=0, keepdims=True)
-                D_init = np.mean(D_init, axis=0, keepdims=True)
 
-            mean = layout.intrinsics_vector(K_init, D_init)
+            mean = layout.intrinsics_vector(K_init, initial_params['D'])
+
+            if cov is not None:     # Shared
+                idx = np.array([layout.intrinsics_indices(c) for c in range(layout.nb_cams)])
+                n = np.sqrt(np.bincount(idx.ravel(), minlength=layout.size)[idx])
+                cov = cov * n[:, :, None] * n[:, None, :]
 
             if cov is None:
                 warnings.warn(f"[BA] Ignoring intrinsics prior: its size {np.shape(covariance_intrinsics)} does not match "

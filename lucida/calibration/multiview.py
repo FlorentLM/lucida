@@ -531,7 +531,7 @@ class MultiviewCalibrationTool:
         """
         Extracts existing covariance matrices from the Rig to use as priors.
         Returns:
-            cov_intr: (nb_sets, dim, dim)
+            cov_intr: (C, dim, dim)
             cov_extr: (C - 1, 6, 6) -> origin excluded
         """
 
@@ -553,7 +553,6 @@ class MultiviewCalibrationTool:
             prior_cov_extr = np.stack(extr_covs)
 
         # Intrinsics
-        # TODO: Shared intrinsics?? Need to average
         intr_covs = []
         has_intr_prior = True
 
@@ -928,9 +927,6 @@ class MultiviewCalibrationTool:
         Returns whether it converged, and the results.
         """
 
-        if prior_K is not None:
-            scenario = replace(scenario, shared_intrinsics=False)
-
         model = self.rig.distortion_model
         fixed = set(self.profile.fixed.multiview)
 
@@ -950,8 +946,30 @@ class MultiviewCalibrationTool:
             sigma_f = self.profile.multiview.lens_tolerance / 100 * (prior_K[:, 0, 0] + prior_K[:, 1, 1]) / 2
 
         sigma_c = scenario.pp_change / 100 * img_sizes_wh.max(axis=1)
-        if scenario.shared_intrinsics:
-            sigma_f, sigma_c = sigma_f.mean(), sigma_c.mean()
+
+        # Shared intrinsics: camera names -> indices
+        names = [self.rig.get_name(c) for c in range(self._nb_cameras)]
+        shared = []
+
+        for entry in scenario.shared:
+            unknown = [n for n in entry['cameras'] or () if n not in names]
+
+            if unknown:
+                raise ValueError(f"[refine] shared: no camera {unknown} in the rig ({names}).")
+
+            params = entry['params']
+
+            if 'lens_focal' in params and prior_K is None and prior_intr is None:
+                params = tuple('f' if n == 'lens_focal' else n for n in params)
+
+                logger.warning(
+                    f"[BA] {label}: No lens specs or trusted intrinsics: "
+                    f"cameras sharing 'lens_focal' get the same f in px."
+                )
+
+            shared.append((params, None if entry['cameras'] is None else [names.index(n) for n in entry['cameras']]))
+
+            logger.info(f"[BA] {label}: {', '.join(entry['cameras'] or ['all cameras'])} share {', '.join(params)}.")
 
         tolerance = scenario.solver_tolerance if scenario.solver_tolerance is not None else DEFAULT_TOLERANCE
 
@@ -962,7 +980,7 @@ class MultiviewCalibrationTool:
             visibility_mask=self._ba_visibility,
             object_points=self._object_points,
             origin_cam_idx=self._anchor_cam_idx,
-            shared_intrinsics=scenario.shared_intrinsics,
+            shared=shared,
             prior_K=prior_K,
             bounds=self.profile.distortion_bounds,
         )
@@ -974,7 +992,6 @@ class MultiviewCalibrationTool:
                 nb_cameras=self._nb_cameras,
                 distortion_model=fit_model,
                 fix_pixel_ratio='pixel_ratio' in fixed,
-                shared_intrinsics=scenario.shared_intrinsics,
                 sigma_f=sigma_f,
                 sigma_c=sigma_c,
                 sigma_d=scenario.distortion_change,
