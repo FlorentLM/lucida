@@ -40,7 +40,7 @@ lens_tolerance = 2.0       # % of the focal length
 # Intrinsics that each pass does not estimate (they keep their starting values):
 #   "f", "cx", "cy", "K" (all of these), "k1", "p1", ... or "D" (all the distortion)
 [fixed]
-monocular = []
+monocular = ["cx", "cy", "D"]
 multiview = []
 
 # Optimiser bounds for the distortion coefficients
