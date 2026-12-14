@@ -11,7 +11,7 @@ from scipy.sparse import (
 )
 from scipy.sparse.linalg import splu
 
-from lucida.jaxconf import jax, jnp, jit
+from lucida.jaxconf import jax, jnp, jit, enable_x64
 
 
 
@@ -174,7 +174,7 @@ class JacobianPattern:
         self.rest_entry_rows = self.nb_grid + np.repeat(np.arange(rest.shape[0]), np.diff(rest.indptr))
         self.rest_entry_colors = colors[rest.indices]
 
-        with jax.enable_x64(True):
+        with enable_x64(True):
             self._indices = (jnp.asarray(self.gather), jnp.asarray(self.rows), tuple(jnp.asarray(k) for k in keeps))
 
         self._grid_fn = None
@@ -242,7 +242,7 @@ class JacobianPattern:
         g = Js^T W f, H = Js^T W Js with Js = J diag(scale)
         """
 
-        with jax.enable_x64(True):
+        with enable_x64(True):
             if self._grid_fn is None:
                 self._grid_fn = jit(self._grid)
 
