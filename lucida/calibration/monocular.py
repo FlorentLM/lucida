@@ -9,7 +9,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.calib_commons import (
     solve_pnp, calibrate_camera, fixed_intrinsics, plausible_intrinsics, CoverageMonitor, Detection, search_focal,
-    refine_camera
+    refine_camera, focal_px
 )
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
@@ -164,6 +164,19 @@ class MonocularCalibrationTool:
         rough_guess = has_guess and guess.covariance is None and guess.rms is None
         points3d = np.asarray(self.calibration_board.object_points)
 
+        # Guess from specs (focal / pixel pitch) is at infinity, f in px at magn M is (1 + M) times longer
+        spec_f = self._spec_focal() if 'f' not in fixed else None
+
+        if spec_f is not None and rough_guess and abs(spec_f / float(guess.f) - 1.0) > 1e-3:
+            logger.info(
+                f"[{self.camera.name}] Lens specs at the board's magnification: f = {spec_f:.0f} px "
+                f"(was {float(guess.f):.0f} px)."
+            )
+            with self.camera.intrinsics.locked():
+                self.camera.intrinsics.f *= spec_f / float(guess.f)
+
+            guess = self.camera.intrinsics.copy()
+
         if 'f' in fixed and not has_guess:
             logger.warning(f"[{self.camera.name}] No starting intrinsics: focal length can't stay fixed, will be estimated.")
 
@@ -302,11 +315,13 @@ class MonocularCalibrationTool:
         new = calib_results.intrinsics
         update = True
         first = not self.camera.intrinsics.is_set or np.isinf(self.intrinsics_rmse_per_view).any()
-        logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
 
         checks = self.profile.sanity_checks
 
         reference = self._initial_intrinsics if self._initial_intrinsics.is_set else seed
+        if spec_f is not None:
+            reference = self._initial_intrinsics.copy()
+            reference.f *= spec_f / float(reference.f)
 
         if update and reference is None and self.camera.distortion_model != 'fisheye':
             # Nothing to compare with -> use at least a FOV that the polynomial models can represent
@@ -331,7 +346,8 @@ class MonocularCalibrationTool:
             )
 
             if not is_plausible:
-                ref_name = 'reference' if self._initial_intrinsics.is_set else 'focal search'
+                ref_name = ('lens specs at this magnification' if spec_f is not None
+                            else 'reference' if self._initial_intrinsics.is_set else 'focal search')
 
                 logger.warning(
                     f"[{self.camera.name}] Rejected new intrinsics: implausible vs. {ref_name} "
@@ -352,6 +368,7 @@ class MonocularCalibrationTool:
                 update = False
 
         if update:
+            logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
             self.last_result_accepted = True
 
             with self.camera.intrinsics.locked():
@@ -456,6 +473,22 @@ class MonocularCalibrationTool:
         proj_points = self.camera.project(self._points3d)   # so these are just the object points
 
         return proj_points
+
+    def _spec_focal(self) -> Optional[float]:
+        """
+        Focal length in px predicted from lens specs and magnification of the board in the buffered views.
+        """
+        start = self._initial_intrinsics
+
+        if not start.is_set or start.rms is not None or start.covariance is not None:
+            return None
+
+        lens, pitch = start.metadata.get('lens_focal'), start.metadata.get('pixel_pitch')
+        if lens is None or pitch is None or not self._samples:
+            return None
+
+        return focal_px([self._points3d] * len(self._samples), [s.image_points for s in self._samples],
+                        float(lens), float(pitch))
 
     def check_focal_guess(self) -> Optional[str]:
         """

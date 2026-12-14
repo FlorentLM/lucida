@@ -1714,6 +1714,33 @@ class MultiviewCalibrationTool:
 
         return proj_points
 
+    def rescale_focal(self, cam: Union[str, int], ratio: float):
+        """
+        Focal length of a camera changed by 'ratio' (new / old) while samples were collected,
+        rescale to keep the stored board poses consistent.
+        """
+
+        c = self.rig.get_index(cam)
+
+        ratio = float(ratio)
+        if not np.isfinite(ratio) or ratio <= 0:
+            raise ValueError(f"Invalid focal ratio: {ratio}")
+
+        for p, s in enumerate(self._samples_stack):
+            mask = np.asarray(s.cam_indices) == c
+
+            if mask.any():
+                T_o2c = np.array(s.T_o2c)
+                T_o2c[mask, 2, 3] *= ratio
+                self._samples_stack[p] = replace(s, T_o2c=T_o2c)
+
+        for frame, obs in self._detection_buffer[c].items():
+            T_o2c = np.array(obs.T_o2c)
+            T_o2c[2, 3] *= ratio
+            self._detection_buffer[c][frame] = replace(obs, T_o2c=T_o2c)
+
+        self._pending_positions.pop(c, None)
+
     def clear_samples(self):
         for m in self.coverage_monitors:
             m.reset()
@@ -1733,6 +1760,11 @@ class MultiviewCalibrationTool:
     @property
     def max_samples(self):
         return self._max_samples
+
+    @property
+    def anchor_index(self) -> Optional[int]:
+        """Index of the camera the online estimation is anchored on (None until the first multi-camera frame)."""
+        return self._anchor_cam_idx
 
     @property
     def positioned_mask(self) -> np.ndarray:
