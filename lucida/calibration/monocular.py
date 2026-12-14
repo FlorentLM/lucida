@@ -19,7 +19,7 @@ from lucida.geometry.projective import undistort_to_norm
 DEFAULT_FOV_DEG = 60.0              # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
 MAX_RMS_NOT_SQUARE = 0.8            # For 'auto' pixel ratio: not square pixels must reduce the RMS to this fraction
-MAX_RMS_BOARD = 0.95                # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
+MAX_RMS_BOARD = 0.9                 # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
 K3_MIN_SIGMAS = 5.0                 # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
