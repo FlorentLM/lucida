@@ -208,8 +208,8 @@ class MultiviewCalibrationTool:
             cam_idx: int,
             frame_idx: int,
             detection: Union[Detection, np.ndarray],
-            min_area: float = 0.1,  # % of weighted image area
             pose: Optional[Tuple[np.ndarray, float]] = None
+            min_area: Optional[float] = None    # % of weighted image area
         ) -> bool:
         """
         Registers a detection for a specific camera and frame.
@@ -274,7 +274,7 @@ class MultiviewCalibrationTool:
             pnp_rms=rms
         )
 
-        self._min_new_area = min_area  # TODO: having to set this here is not ideal
+        self._min_new_area = min_area if min_area is not None else self.profile.multiview.min_area
 
         self._flush_frames()
 

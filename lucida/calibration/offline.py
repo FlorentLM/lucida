@@ -224,7 +224,7 @@ def calibrate_intrinsics(
         board: Board,
         videos: Sequence[Union[str, Path]],
         min_samples: Optional[int] = None,
-        min_coverage: float = 60.0,
+        min_coverage: Optional[float] = None,
         step: int = 1,
         stabilize: int = 500,
         profile: Optional[Profile] = None,
@@ -239,7 +239,7 @@ def calibrate_intrinsics(
     gained coverage for 'stabilize' frames (or the videos end). Each camera is then solved once (on all its views).
 
     Args:
-        min_samples: Overrides the profile's [monocular] min_samples
+        min_samples, min_coverage: Override the profile's corresponding [monocular] settings
         refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
         on_progress(frame_idx, cams): if given, is called periodically with one
                                         dict per camera: {name, state ('collecting'/'covered'), coverage}.
@@ -248,6 +248,8 @@ def calibrate_intrinsics(
 
     tools = [MonocularCalibrationTool(cam, board, min_samples=min_samples, profile=profile) for cam in rig]
     detector = board.get_detector()
+    if min_coverage is None:
+        min_coverage = tools[0].profile.monocular.min_coverage
 
     covered = np.zeros(len(rig), dtype=bool)        # enough views and coverage for the solve
     best_coverage = np.zeros(len(rig))
@@ -339,7 +341,7 @@ def calibrate_extrinsics(
         videos: Sequence[Union[str, Path]],
         anchor: Optional[Union[str, int]] = None,
         min_samples: Optional[int] = None,
-        min_coverage: float = 60.0,
+        min_coverage: Optional[float] = None,
         step: int = 1,
         profile: Optional[Profile] = None,
         trust_intrinsics: Optional[bool] = None,
@@ -354,7 +356,7 @@ def calibrate_extrinsics(
     and all cameras have reached min_coverage.
 
     Args:
-        min_samples: Overrides the profile's [multiview] min_samples
+        min_samples, min_coverage: Override the profile's corresponding [multiview] settings
         refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
         trust_intrinsics: Use the current intrinsics as a prior instead of re-estimating them from scratch.
                           By default, they are trusted if all cameras have an intrinsics covariance.
@@ -370,6 +372,8 @@ def calibrate_extrinsics(
 
     tool = MultiviewCalibrationTool(rig, board, anchor_cam=anchor, min_samples=min_samples, profile=profile)
     detector = board.get_detector()
+    if min_coverage is None:
+        min_coverage = tool.profile.multiview.min_coverage
     min_shared = int(tool.profile.multiview.min_shared_samples) if len(rig) > 1 else 0
 
     with MultiVideoCapture(videos) as reader:

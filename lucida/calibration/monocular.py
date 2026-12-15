@@ -88,7 +88,7 @@ class MonocularCalibrationTool:
     def register_detection(
             self,
             detection: Union[Detection, np.ndarray],
-            min_area: float = 0.1   # % of weighted image area
+            min_area: Optional[float] = None    # % of weighted image area
     ) -> bool:
         """
        Attempts to add a new detection to the calibration stack.
@@ -100,7 +100,7 @@ class MonocularCalibrationTool:
         if isinstance(detection, np.ndarray):
             detection = Detection(detection)
 
-        self._min_new_area = min_area
+        self._min_new_area = min_area if min_area is not None else self.profile.monocular.min_area
 
         if detection.nb_detected < self._min_pts:
             self._pose_valid = False

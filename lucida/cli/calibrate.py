@@ -268,9 +268,10 @@ def main():
     parser.add_argument("--step", type=int, default=1, help="Process every Nth frame")
     parser.add_argument("--samples", type=int, default=None,
                          help="Min samples required (overrides the profile's [monocular] and [multiview] min_samples)")
-    parser.add_argument("--coverage", type=float, default=70.0, help="Min frame coverage percent (extrinsics pass)")
-    parser.add_argument("--mono-coverage", type=float, default=60.0,
-                        help="Min frame coverage percent before a camera refines its intrinsics (intrinsics pass). ")
+    parser.add_argument("--coverage", type=float, default=None,
+                        help="Min frame coverage percent for the extrinsics pass (overrides the profile's [multiview] min_coverage)")
+    parser.add_argument("--mono-coverage", type=float, default=None,
+                        help="Min frame coverage percent for the intrinsics pass (overrides the profile's [monocular] min_coverage)")
     parser.add_argument("--yes", action="store_true", help="Never prompt, take the best inferable default")
     parser.add_argument("--refine", choices=["edges", "subpix", "none"], default="edges",
                         help="Corner refinement: edges (fit of the squares' edges, most accurate but slowest), subpix "

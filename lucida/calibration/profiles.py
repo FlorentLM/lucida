@@ -95,6 +95,8 @@ class MonocularSettings:
 
     min_samples: int = 15
     max_samples: int = 100
+    min_coverage: float = 60.0      # % of the image to cover before solving
+    min_area: float = 0.1           # % of the image a view must add to be kept
 
     # Store std devs x this factor (used as the intrinsics covariance in multiview tool)
     std_inflation: float = 3.0   # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
@@ -109,6 +111,8 @@ class MultiviewSettings:
 
     min_samples: int = 100
     max_samples: int = 300
+    min_coverage: float = 70.0      # % of each image to cover before refining
+    min_area: float = 0.1           # % of an image a sample must add to be kept
     min_shared_samples: int = 50    # Min samples shared by linked cameras (0 disables)
     protected_links: int = 10       # A full buffer keeps the samples of camera pairs sharing this many or fewer
 
@@ -155,7 +159,7 @@ class FixedParameters:
 class DistortionBounds:
     """Optimiser bounds for the distortion coefficients."""
 
-    k_radial: float = 0.1       # k1, k2, k3
+    k_radial: float = 1.0       # k1, k2, k3
     k_higher: float = 0.05      # k4, k5, k6
     p_tangential: float = 0.05  # p1, p2
     s_prism: float = 0.05       # s1, s2, s3, s4 (thin prism)
