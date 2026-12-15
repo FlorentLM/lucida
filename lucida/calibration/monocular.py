@@ -73,6 +73,7 @@ class MonocularCalibrationTool:
         self.last_result_accepted: bool = False
         self.last_focal_search: Optional[dict] = None
         self._seed: Optional[Intrinsics] = None     # From the focal search
+        self._seed_range = (0.0, np.inf)            # Focals the search can't tell apart
 
         # Deques to store all samples
         self._samples: deque = deque()      # Detections
@@ -208,6 +209,7 @@ class MonocularCalibrationTool:
 
                 if r is not None and r['informative']:
                     self._seed = Intrinsics(K=r['K'], image_size=guess.image_size, distortion_model=guess.distortion_model)
+                    self._seed_range = r['f_range']
                     logger.info(
                         f"[{self.camera.name}] No starting intrinsics: starting from focal search, f = {r['f']:.0f} px."
                     )
@@ -321,6 +323,16 @@ class MonocularCalibrationTool:
         checks = self.profile.sanity_checks
 
         reference = self._initial_intrinsics if self._initial_intrinsics.is_set else seed
+
+        # The search can't tell apart focals in a range that's too wide, so not a ref
+        lo, hi = self._seed_range
+        if reference is seed and seed is not None and not hi <= lo * checks.max_focal_ratio ** 2:
+            logger.info(
+                f"[{self.camera.name}] Focal search too vague to check against ({lo:.0f} to {hi:.0f} px): "
+                f"field of view check only."
+            )
+            reference = None
+
         if spec_f is not None:
             reference = self._initial_intrinsics.copy()
             reference.f *= spec_f / float(reference.f)
