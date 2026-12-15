@@ -193,10 +193,13 @@ class MultiviewCalibrationTool:
             cam_idx: int,
             frame_idx: int,
             detection: Union[Detection, np.ndarray],
-            min_area: float = 0.1   # % of weighted image area
+            min_area: float = 0.1,  # % of weighted image area
+            pose: Optional[Tuple[np.ndarray, float]] = None
         ) -> bool:
         """
         Registers a detection for a specific camera and frame.
+
+        pose: (T_o2c, rms in px) already solved for this detection, PnP of step 1 then skipped
 
         Behaviour:
             1. Solves PnP for this single view to verify geometry.
@@ -227,17 +230,21 @@ class MultiviewCalibrationTool:
         if are_collinear(np.asarray(object_points_subset).reshape(-1, 3)):
             return False
 
-        pose_success, T_o2c, errors_dict = solve_pnp(
-            points3d=object_points_subset,
-            points2d=image_points_subset,
-            K=cam.K,
-            D=cam.D,
-            refine_method='VVS',
-            distortion_model=cam.distortion_model
-        )
+        if pose is None:
+            pose_success, T_o2c, errors_dict = solve_pnp(
+                points3d=object_points_subset,
+                points2d=image_points_subset,
+                K=cam.K,
+                D=cam.D,
+                refine_method='VVS',
+                distortion_model=cam.distortion_model
+            )
 
-        if not pose_success:
-            return False
+            if not pose_success:
+                return False
+            rms = float(errors_dict['rms_euclidean'])
+        else:
+            T_o2c, rms = np.asarray(pose[0], dtype=np.float64), float(pose[1])
 
         self._current_frame_indices[cam_idx] = frame_idx
 
@@ -247,7 +254,7 @@ class MultiviewCalibrationTool:
             cam_index=cam_idx,
             T_o2c=T_o2c,
             detection=detection,
-            pnp_rms=float(errors_dict['rms_euclidean'])
+            pnp_rms=rms
         )
 
         self._min_new_area = min_area  # TODO: having to set this here is not ideal

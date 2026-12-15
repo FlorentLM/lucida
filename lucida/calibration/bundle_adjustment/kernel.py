@@ -265,7 +265,7 @@ def cost_function(
     # Intrinsics
     if prior_info.intrinsics_srim is not None:
         # Extract current intrinsics as vector matching the mean format
-        current_intr = layout.intrinsics_vector(K, D, xp=jnp)
+        current_intr = layout.intrinsics_vector(K, D, xp=jnp, from_stored=fixed_params.get('from_stored'))
 
         # Deviation from prior mean
         delta = current_intr - prior_info.intrinsics_mean

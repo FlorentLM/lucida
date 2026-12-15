@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, Optional
 import numpy as np
 
-from lucida.jaxconf import jnp
+from lucida.jaxconf import jax, jnp
 
 if TYPE_CHECKING:
     from .layout import ParameterLayout
@@ -98,3 +98,16 @@ class PriorInfo:
             prior.points_std = jnp.array(np.broadcast_to(np.asarray(object_points_std, dtype=np.float64), (3,)))
 
         return prior
+
+
+jax.tree_util.register_dataclass(
+    PriorInfo, meta_fields=[],
+    data_fields=[
+        'intrinsics_srim',
+        'intrinsics_mean',
+        'extrinsics_srim',
+        'extrinsics_mean',
+        'points_mean',
+        'points_std'
+    ]
+)

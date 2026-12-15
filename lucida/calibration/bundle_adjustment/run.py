@@ -41,6 +41,42 @@ MAX_UNINVERTIBLE_OBSERVED = 0.01
 # Jacobian patterns of the last layouts (successive BAs can share one)
 _patterns: Dict[tuple, JacobianPattern] = {}
 
+# Compiled cost and Jacobian per layout structure: data are arguments so a BA of the same
+# structure can reuse instead of recompiling
+_compiled: Dict[tuple, dict] = {}
+
+
+def _functions(layout: ParameterLayout, sparse: bool) -> dict:
+
+    key = (layout.trace_key, sparse)
+    fns = _compiled.get(key)
+
+    if fns is None:
+        # (x, fixed_params, image_points, points_weights, prior_info)
+        cost = lambda x, f, uv, w, prior: cost_function(x, f, uv, w, layout=layout, prior_info=prior)
+        fns = {'cost': jit(cost)}
+
+        if sparse:
+            quiet = copy.copy(layout)
+            quiet.silent = True     # Skip printing the Jacobian passes
+            cost_quiet = lambda x, f, uv, w, prior: cost_function(x, f, uv, w, layout=quiet, prior_info=prior)
+
+            @jit
+            def compressed_jac(x, seeds, *args):
+                return jax.vmap(lambda v: jax.jvp(lambda y: cost_quiet(y, *args), (x,), (v,))[1])(seeds)
+
+            fns['jac'] = compressed_jac
+
+        else:
+            fns['jac'] = jit(jax.jacfwd(cost))
+
+        if len(_compiled) >= 8:
+            _compiled.pop(next(iter(_compiled)))
+
+        _compiled[key] = fns
+
+    return fns
+
 
 @dataclass(frozen=True)
 class SolverSettings:
@@ -254,26 +290,20 @@ def run_bundle_adjustment(
         'object_points': jnp.array(object_points) if object_points is not None else None,
         # Depth barrier: points closer than 1% of the typical distance are pushed away
         'near_plane': 0.01 * depth,
-        'depth_weight': 1e5 / depth
+        'depth_weight': 1e5 / depth,
+        **{k: jnp.array(v) for k, v in layout.arrays().items()}
     }
 
     # Prepare prior information from covariances
     prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics,
                                  object_points, object_points_std, prior_K)
 
-    # JIT compilation
-    # The layout and fixed data are baked in
-    cost_fn = partial(cost_function,
-                      fixed_params=fixed_params,
-                      image_points=img_pts_jax,
-                      points_weights=points_weights_jax,
-                      prior_info=prior_info)
-
-    cost_fn_jitted = jit(partial(cost_fn, layout=layout))
+    # Compiled once per layout structure, data is passed in
+    data = (fixed_params, img_pts_jax, points_weights_jax, prior_info)
 
     # Scipy wrappers (they bridge the NumPy -> JAX -> NumPy merry-go-round)
     def fun_wrapped(x):
-        return np.array(cost_fn_jitted(x), dtype=np.float64)
+        return np.array(fns['cost'](x, *data), dtype=np.float64)
 
     # Cauchy loss is for the reprojection residuals. The depth barrier and the priors
     # keep their full weight.
@@ -291,6 +321,8 @@ def run_bundle_adjustment(
     nb_params = layout.size
     use_sparse = settings.jacobian_mode == 'sparse' or (settings.jacobian_mode == 'auto' and (
             nb_residuals * nb_params ** 2 > DENSE_SOLVE_COST_LIMIT or nb_residuals * nb_params > SPARSE_JACOBIAN_THRESHOLD))
+
+    fns = _functions(layout, use_sparse)
 
     if use_sparse:
         # One forward pass (JVP) per colour
@@ -317,22 +349,12 @@ def run_bundle_adjustment(
         seeds_np[colors, np.arange(layout.size)] = 1.0
         seeds = jnp.array(seeds_np)
 
-        quiet = copy.copy(layout)
-        quiet.silent = True     # skip printing the Jacobian passes
-        cost_fn_jac = partial(cost_fn, layout=quiet)
-
-        @jit
-        def compressed_jac(x):
-            return jax.vmap(lambda v: jax.jvp(cost_fn_jac, (x,), (v,))[1])(seeds)  # (nb_colors, nb_residuals)
-
-        def jac_wrapped(x):
-            return CompressedJacobian(pattern, np.asarray(compressed_jac(jnp.asarray(x, dtype=jnp.float32))))
+        def jac_wrapped(x):     # (nb_colors, nb_residuals)
+            return CompressedJacobian(pattern, np.asarray(fns['jac'](jnp.asarray(x, dtype=jnp.float32), seeds, *data)))
 
     else:
-        jac_fn_jitted = jit(jax.jacfwd(partial(cost_fn, layout=layout)))
-
         def jac_wrapped(x):
-            return np.array(jac_fn_jitted(x))
+            return np.array(fns['jac'](x, *data))
 
     # Setup pretty progress report
     def status_formatter(match):

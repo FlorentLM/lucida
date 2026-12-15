@@ -194,6 +194,18 @@ class ParameterLayout:
             self.fixed, tuple((k, b.start, b.stop) for k, b in self.blocks.items()), self.owner.tobytes()
         )
 
+    @property
+    def trace_key(self) -> tuple:
+        """
+        Everything the traced cost depends on (compiled cost is reused for an equal key).
+        Arrays that change with the data (to_stored, from_stored: pixel ratio, focal ratios) are arguments.
+        """
+        return self.key + (tuple(self.k_names), self.silent, self.focal_ratios is None, self._from_stored.ndim)
+
+    def arrays(self) -> dict:
+        """The layout's data-dependent arrays."""
+        return {'to_stored': self._to_stored, 'from_stored': self._from_stored}
+
     def __contains__(self, block: str) -> bool:
         return block in self.blocks
 
@@ -262,18 +274,20 @@ class ParameterLayout:
 
     # Packing / unpacking
 
-    def intrinsics_vector(self, K, D, xp=np):
+    def intrinsics_vector(self, K, D, xp=np, from_stored=None):
         """Free intrinsics of each camera (C, intrinsics_dim). NumPy or JAX."""
+
+        from_stored = self._from_stored if from_stored is None else from_stored
 
         stored = xp.concatenate([
             xp.column_stack([K[:, 0, 0], K[:, 1, 1], K[:, 0, 2], K[:, 1, 2]]),
             D[:, :self.nb_dist]
         ], axis=-1)
 
-        if self._from_stored.ndim == 3:     # per camera
-            return xp.einsum('sn,sbn->sb', stored, xp.asarray(self._from_stored[:, self.intr_free]))
+        if from_stored.ndim == 3:     # per camera
+            return xp.einsum('sn,sbn->sb', stored, xp.asarray(from_stored[:, self.intr_free]))
 
-        return stored @ self._from_stored[self.intr_free].T
+        return stored @ from_stored[self.intr_free].T
 
     def from_stored(self, cov) -> Optional[np.ndarray]:
         """
@@ -354,6 +368,7 @@ class ParameterLayout:
         """x -> K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs (JAX, in the cost)."""
 
         C, P = self.nb_cams, self.nb_frames
+        to_stored = fixed_params.get('to_stored', self._to_stored)
 
         K = fixed_params['K']  # (C, 3, 3)
         D = fixed_params['D']  # (C, nb_dist_coeffs)
@@ -366,9 +381,9 @@ class ParameterLayout:
                 for i, j in entries[self.k_names[k]]:
                     name = self.k_names[k]
                     if name == 'f':
-                        scale = self._to_stored[:, i, 0]
+                        scale = to_stored[:, i, 0]
                     elif name in ('fx', 'fy') and self.focal_ratios is not None:
-                        scale = self._to_stored[:, i, k]
+                        scale = to_stored[:, i, k]
                     else:
                         scale = 1.0
                     K = K.at[:, i, j].set(block[:, col] * scale)
