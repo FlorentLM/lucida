@@ -121,7 +121,11 @@ class ChessBoard(Versioned):
 
     @object_points.setter
     @mutates
-    def object_points(self, points: ArrayLike):
+    def object_points(self, points: Optional[ArrayLike]):
+        """None: restore ideal grid."""
+        if points is None:
+            self._object_points = self._grid_points
+            return
 
         points = np.asarray(points, dtype=np.float32)
         if points.shape != (self._N, 3) or not np.isfinite(points).all():
@@ -133,6 +137,13 @@ class ChessBoard(Versioned):
     def is_grid(self) -> bool:
         """False if the inner points were measured or refined (i.e. not the ideal grid)."""
         return self._object_points is self._grid_points
+
+    def same_pattern(self, other) -> bool:
+        """Whether it is the same board (apart from measured or refined points)."""
+        mine, theirs = self.to_dict(), other.to_dict()
+        mine.pop('points', None)
+        theirs.pop('points', None)
+        return mine == theirs
 
     @property
     def corner_points(self) -> np.ndarray:
@@ -419,7 +430,11 @@ class AprilGrid(Versioned):
 
     @object_points.setter
     @mutates
-    def object_points(self, points: ArrayLike):
+    def object_points(self, points: Optional[ArrayLike]):
+        """None: restore ideal grid."""
+        if points is None:
+            self._object_points = self._grid_points
+            return
 
         points = np.asarray(points, dtype=np.float32)
         if points.shape != (self._N, 3) or not np.isfinite(points).all():
@@ -430,6 +445,13 @@ class AprilGrid(Versioned):
     @property
     def is_grid(self) -> bool:
         return self._object_points is self._grid_points
+
+    def same_pattern(self, other) -> bool:
+        """Whether it is the same board (apart from measured or refined points)."""
+        mine, theirs = self.to_dict(), other.to_dict()
+        mine.pop('points', None)
+        theirs.pop('points', None)
+        return mine == theirs
 
     @property
     def corner_points(self) -> np.ndarray:
