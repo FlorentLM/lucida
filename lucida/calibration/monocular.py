@@ -310,7 +310,10 @@ class MonocularCalibrationTool:
                         f"(max {moved.max():.2f}%), RMS {calib_results.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
                     )
 
-            calib_results = refined
+            if refined.success:
+                calib_results = refined
+            else:
+                logger.warning(f"[{self.camera.name}] Refinement failed ({refined.error_message}): keeping OpenCV's solution.")
 
         if not calib_results.success:
             logger.warning(f"[{self.camera.name}] Intrinsics calibration failed: {calib_results.error_message}")
