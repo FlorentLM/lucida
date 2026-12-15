@@ -1,18 +1,20 @@
 import logging
 from collections import deque
-from typing import Union, Optional, Sequence
+from typing import Union, Optional, Sequence, List
 import numpy as np
+from numpy.typing import ArrayLike
 
 from lucida.core.camera_model import CameraModel
 from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
-from lucida.calibration.calib_commons import (
-    solve_pnp, calibrate_camera, fixed_intrinsics, plausible_intrinsics, CoverageMonitor, Detection, search_focal,
-    refine_camera, focal_px
+from lucida.calibration.detectors import Detection
+from lucida.calibration.pnp import solve_pnp
+from lucida.calibration.coverage import CoverageMonitor
+from lucida.calibration.intrinsics import (
+    calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px, MAX_FOLD
 )
 from lucida.core.commons import dist_coeffs_names
-from lucida.calibration.bundle_adjustment import MAX_UNINVERTIBLE_OBSERVED
 from lucida.geometry.projective import undistort_to_norm
 
 
@@ -405,7 +407,7 @@ class MonocularCalibrationTool:
 
                 folded = float(np.mean(~np.isfinite(norm).all(axis=-1)))
 
-                if folded > MAX_UNINVERTIBLE_OBSERVED:
+                if folded > MAX_FOLD:
                     logger.warning(
                         f"[{self.camera.name}] The distortion model folds over some observations "
                         f"({100 * folded:.1f}% of detected points can't be undistorted). "

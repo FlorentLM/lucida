@@ -6,7 +6,7 @@ import numpy as np
 from lucida.core.camera_rig import CameraRig
 from lucida.calibration.profiles import Profile
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
-from lucida.calibration.calib_commons import solve_pnp
+from lucida.calibration.pnp import solve_pnp
 from lucida.calibration.covariance import valid_prior, rescale_covariance
 from lucida.geometry import (
     reprojection_metrics, undistort_to_norm, invert_transform, triangulate_linear, transform_points, project_to_views

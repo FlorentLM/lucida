@@ -16,6 +16,7 @@ from alive_progress import alive_bar
 from lucida.core.commons import dist_coeffs_names
 from lucida.utils.general import CallbackOutputStream
 from lucida.calibration.profiles import DistortionBounds
+from lucida.calibration.intrinsics import MAX_FOLD
 from lucida.geometry import compose_transform_matrix, decompose_transform_matrix
 from lucida.geometry.projective import uninvertible_image_fraction, undistort_to_norm
 from jax.typing import ArrayLike
@@ -34,9 +35,6 @@ DEFAULT_TOLERANCE = 1e-5
 
 SPARSE_JACOBIAN_THRESHOLD = 2.5e8  # Size of J (2.5e8 float32 = 1 GB)
 DENSE_SOLVE_COST_LIMIT = 5e8       # jacobian_mode='auto' goes sparse above this
-
-# Fraction of points allowed beyond the distortion model's fold (these points can't be undistorted)
-MAX_UNINVERTIBLE_OBSERVED = 0.01
 
 # Jacobian patterns of the last layouts (successive BAs can share one)
 _patterns: Dict[tuple, JacobianPattern] = {}
@@ -522,7 +520,7 @@ def run_bundle_adjustment(
 
         results['uninvertible_points_fraction'] = observed
 
-        folded = [f"cam {i}: {100 * f:.1f}%" for i, f in enumerate(observed) if f > MAX_UNINVERTIBLE_OBSERVED]
+        folded = [f"cam {i}: {100 * f:.1f}%" for i, f in enumerate(observed) if f > MAX_FOLD]
         if folded:
             warnings.warn(
                 f"[BA] The distortion model folds over some observations ({', '.join(folded)} of "

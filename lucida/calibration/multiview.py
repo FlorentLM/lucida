@@ -16,14 +16,16 @@ from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
     run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
 )
-from lucida.calibration.calib_commons import (
-    solve_pnp, plausible_intrinsics, fit_focus, fit_blur_noise, focal_px, CoverageMonitor, Detection
-)
+from lucida.calibration.detectors import Detection
+from lucida.calibration.pnp import solve_pnp
+from lucida.calibration.focus import fit_focus, fit_blur_noise
+from lucida.calibration.coverage import CoverageMonitor
+from lucida.calibration.intrinsics import plausible_intrinsics, normalize_board, focal_px
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points, project_to_views,
-                             project_object_to_views, are_collinear, fit_plane, rotation_matrix)
+                             project_object_to_views, are_collinear)
 
 logger = logging.getLogger(__name__)
 
@@ -1080,38 +1082,15 @@ class MultiviewCalibrationTool:
             if refined['rms'] < res['rms']:
                 # Board size is weakly constrained (a larger board further away looks the same),
                 # so refined points drift in size with the samples.
-                # -> whole scene is scaled so that the board is as large as it was given
+                # -> whole scene is scaled and leveled with the board
                 nominal = np.asarray(self._object_points, dtype=np.float64)
-                points = np.asarray(refined['object_points_opt'], dtype=np.float64)
+                points, scale, move = normalize_board(refined['object_points_opt'], nominal, level=board_flatness > 0)
 
-                def size(p):
-                    return np.sqrt(np.mean(np.sum((p - p.mean(axis=0)) ** 2, axis=-1)))
-
-                scale = size(nominal) / size(points)
-
-                points = points * scale
                 for key in ('camera_poses_opt', 'object_poses_opt'):
                     T = np.array(refined[key], dtype=np.float64)
                     T[..., :3, 3] *= scale
                     refined[key] = T
-
-                # Free heights let the board tilt and shift in its own frame
-                # (its mean plane stays at z = 0)
-                if board_flatness > 0:
-                    centroid, normal = fit_plane(points)
-
-                    normal = normal * np.sign(normal[2])
-                    axis = np.cross(normal, (0.0, 0.0, 1.0))
-                    sin = np.linalg.norm(axis)
-
-                    R = rotation_matrix(axis / sin * np.arctan2(sin, normal[2])) if sin > 1e-12 else np.eye(3)
-
-                    move = np.eye(4)
-                    move[:3, :3], move[:3, 3] = R, centroid * (1.0, 1.0, 0.0) - R @ centroid
-
-                    points = transform_points(points, move)
-                    refined['object_poses_opt'] = refined['object_poses_opt'] @ np.linalg.inv(move)
-
+                refined['object_poses_opt'] = refined['object_poses_opt'] @ np.linalg.inv(move)
                 refined['object_points_opt'] = points
 
                 cov = refined.get('covariance_extrinsics')

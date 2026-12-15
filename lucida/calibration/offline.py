@@ -9,7 +9,7 @@ import numpy as np
 
 from lucida import CameraRig, CameraModel, Extrinsics, Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.monocular import MonocularCalibrationTool
+from lucida.calibration.monocular import MonocularCalibrationTool, MAX_RMS_BOARD
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.profiles import Profile
 from lucida.utils import MultiVideoCapture, match_strings, probe_video
@@ -305,15 +305,15 @@ def calibrate_intrinsics(
         intr = rig[i].intrinsics
         from_video = tool.last_result_accepted
 
-        # Nothing usable from the video and nothing to start from: a rough estimate (untrusted). A camera that
-        # already has intrinsics, even a bare guess from lens specs, keeps them: the extrinsics pass recovers from a
-        # rough guess, and an estimate from views that did not determine the model can be further off than it
+        # Nothing usable from the video and nothing to start from: rough estimate (untrusted)
         if not from_video and not intr.is_set and tool.profile.monocular.fallback:
             used = tool.fallback_intrinsics(allow_default=True)
+
             if used is not None:
                 logger.warning(f"[calibrate_intrinsics] {rig[i].name}: no intrinsics from the video, using a "
                                f"fallback estimate ({used}).")
-        # A bare starting guess (lens specs: no covariance, no rms) is checked against the board views
+
+        # A rough starting guess (lens specs: no covariance, no rms) is checked against the board views
         elif (not from_video and intr.is_set and intr.covariance is None and intr.rms is None
                 and not {'f', 'K'} & set(tool.profile.fixed.monocular)):
             tool.check_focal_guess()
@@ -321,10 +321,13 @@ def calibrate_intrinsics(
 
         if not ok[i] or not from_video:
             if rig[i].intrinsics.is_set:
-                logger.warning(f"[calibrate_intrinsics] No intrinsics from the video for camera '{rig[i].name}': "
-                               f"the extrinsics pass will start from its current (untrusted) intrinsics.")
+                logger.warning(
+                    f"[calibrate_intrinsics] No intrinsics from the video for camera '{rig[i].name}': "
+                    f"the extrinsics pass will start from its current (untrusted) intrinsics."
+                )
             else:
                 logger.error(f"[calibrate_intrinsics] No intrinsics for camera '{rig[i].name}'.")
+
             ok[i] = False
 
     return bool(np.all(ok))

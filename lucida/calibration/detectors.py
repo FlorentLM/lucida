@@ -1,9 +1,9 @@
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Tuple, Optional, Union
 import cv2
 import numpy as np
 from numpy.typing import ArrayLike
-from lucida.calibration.calib_commons import Detection
 from lucida.geometry import (
     edges, align_homography, homogenize, dehomogenize, undistort_points, norm_to_px, px_to_norm, apply_distortion
 )
@@ -12,6 +12,47 @@ if TYPE_CHECKING:
     from lucida.calibration.boards import CharucoBoard, ChessBoard, AprilGrid, Markers
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class Detection:
+    image_points: np.ndarray  # (N, 2) with NaN for undetected points
+    valid: bool = True
+    blur: Optional[np.ndarray] = None   # (N, 2) blur of the two edges through each point (Gaussian sigma in px)
+
+    @property
+    def detected_mask(self) -> np.ndarray:
+        """Boolean mask of which points were detected."""
+        return ~np.isnan(self.image_points).any(axis=1)
+
+    @property
+    def detected_points(self) -> np.ndarray:
+        """Only the points that were actually detected."""
+        return self.image_points[self.detected_mask]
+
+    @property
+    def detected_ids(self) -> np.ndarray:
+        """Indices of detected points."""
+        return np.where(self.detected_mask)[0]
+
+    @property
+    def nb_detected(self) -> int:
+        """Count of valid (non-NaN) points."""
+        if self.image_points is None:
+            return 0
+        return np.sum(self.detected_mask)
+
+    def get_correspondences(self, object_points_3d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Get matching (3D, 2D) pairs for PnP/Calibration.
+        """
+        if len(object_points_3d) != len(self.image_points):
+            raise ValueError(
+                f"Shape mismatch: Board has {len(object_points_3d)} pts, "
+                f"Detection has {len(self.image_points)}"
+            )
+        ids = self.detected_ids
+        return object_points_3d[ids], self.detected_points
 
 
 def saddle(image: np.ndarray, x: float, y: float, radius: int, iters: int = 5) -> Optional[Tuple[float, float]]:

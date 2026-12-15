@@ -6,7 +6,9 @@ from .boards import ChessBoard, CharucoBoard, AprilGrid, Markers
 from .detectors import Detector, ChessboardDetector, CharucoDetector, AprilGridDetector, MarkerDetector
 from .bundle_adjustment import run_bundle_adjustment, SolverSettings
 from .covariance import synthetic_prior_covariances
-from .calib_commons import solve_pnp, calibrate_camera, Detection
+from .detectors import Detection
+from .pnp import solve_pnp
+from .intrinsics import calibrate_camera
 from . import offline, diagnostics
 from .offline import init_session, calibrate_intrinsics, calibrate_extrinsics
 from .diagnostics import report
