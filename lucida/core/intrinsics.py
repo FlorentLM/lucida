@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 from lucida.core.commons import DistortionModel, dist_coeffs_names, SensorConverter
-from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, synchronized, IOMixin
+from lucida.core.mixins import IntrinsicsAccessorMixin, Versioned, mutates, new_version, synchronized, IOMixin
 from numpy.typing import ArrayLike
 from lucida.geometry import (
     undistort_points,
@@ -47,6 +47,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
 
     _K_version: int = field(init=False, repr=False, default=0)
     _D_version: int = field(init=False, repr=False, default=0)
+    _seen = None    # Content of K and D at last check
 
     # Covariance matrix for [fx, fy, cx, cy, k1, k2, p1, p2, ...]
     # (size depends on the distortion model)
@@ -88,6 +89,25 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         self.metadata = metadata if metadata is not None else {}
 
         self._touch()
+
+    def _find_edits(self):
+        if self._seen is not None and self._seen != (self._K.tobytes(), self._D.tobytes()):
+            self._mark_arrays()
+            self._touch()
+
+    def _mark_arrays(self):
+        if not hasattr(self, '_D'):
+            return  # still in __init__
+
+        K, D = self._K.tobytes(), self._D.tobytes()
+        K_seen, D_seen = self._seen or (None, None)
+
+        if K != K_seen:
+            self._K_version = new_version()
+        if D != D_seen:
+            self._D_version = new_version()
+
+        self._seen = K, D
 
     @synchronized
     def __repr__(self) -> str:
@@ -283,14 +303,13 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     def K(self, value: Optional[ArrayLike]):
         if value is None:
             value = self._default_K.copy()
-        arr = np.asarray(value, dtype=np.float64)
+        arr = np.array(value, dtype=np.float64)
         if arr.shape != (3, 3):
             if arr.size == 9:
                 arr = arr.reshape(3, 3)
             else:
                 raise ValueError(f"Camera matrix K must be 3x3, got {arr.shape}")
         self._K = arr
-        self._K_version += 1
 
     @property
     @synchronized
@@ -301,7 +320,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     @mutates
     def D(self, value: Optional[ArrayLike]):
         self._D = self._conform_dist_coeffs(self._model, value)
-        self._D_version += 1
 
     @property
     @synchronized
@@ -335,7 +353,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             if hasattr(self, '_D'):
                 # re-conform the coefficients
                 self._D = self._conform_dist_coeffs(self._model, self._D)
-                self._D_version += 1
 
                 # Re-conform covariance to preserve overlap (fx, fy, cx, cy and common coeffs)
                 if self._covariance is not None:
@@ -366,13 +383,11 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     def _set_fx(self, value: float):
         """Set fx."""
         self._K[0, 0] = float(value)
-        self._K_version += 1
 
     @mutates
     def _set_fy(self, value: float):
         """Set fy."""
         self._K[1, 1] = float(value)
-        self._K_version += 1
 
     @mutates
     def _set_f(self, value: Union[float, int, Sequence[float], ArrayLike]):
@@ -397,7 +412,6 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
             raise ValueError(f"Focal length must be 1 or 2 values, got {val.size}")
         self._K[0, 0] = new_fx
         self._K[1, 1] = new_fy
-        self._K_version += 1
 
     @mutates
     def _set_pixel_ratio(self, value: float):
@@ -409,19 +423,16 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
     def _set_skew(self, value: float):
         """Set skew."""
         self._K[0, 1] = float(value)
-        self._K_version += 1
 
     @mutates
     def _set_cx(self, value: float):
         """Set cx."""
         self._K[0, 2] = float(value)
-        self._K_version += 1
 
     @mutates
     def _set_cy(self, value: float):
         """Set cy."""
         self._K[1, 2] = float(value)
-        self._K_version += 1
 
     @mutates
     def _set_c(self, value: Sequence[float]):
@@ -600,6 +611,7 @@ class Intrinsics(Versioned, IOMixin, IntrinsicsAccessorMixin):
         if image.shape[:2] != (h, w):
             raise ValueError(f"Image is {image.shape[1]}x{image.shape[0]}, the intrinsics are for {w}x{h}.")
 
+        self._find_edits()
         key = (self._K_version, self._D_version, self._image_size, self._model)
 
         if self._remap_key != key:

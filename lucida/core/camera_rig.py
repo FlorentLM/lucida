@@ -4,7 +4,7 @@ import warnings
 from collections import Counter
 import numpy as np
 
-from lucida.core.mixins import CameraMixin, Versioned, mutates, synchronized, IOMixin, synced_property
+from lucida.core.mixins import CameraMixin, Versioned, mutates, read_only, synchronized, IOMixin, synced_property
 from numpy.typing import ArrayLike
 from lucida.core.camera_model import CameraModel
 from lucida.core.extrinsics import Extrinsics
@@ -51,7 +51,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     _iti: Dict[int, int] = field(init=False, repr=False)
 
     # Version tracking for lazy sync
-    _camera_versions: List[Tuple[int, int, int, int, int]] = field(init=False, repr=False)  # (intrinsics_id, K_ver, D_ver, extrinsics_id, T_ver)
+    _camera_versions: List[Tuple[int, int, int]] = field(init=False, repr=False)  # (K_ver, D_ver, T_ver)
 
     _K_stack: np.ndarray = field(init=False, repr=False)
     _T_stack: np.ndarray = field(init=False, repr=False)
@@ -122,6 +122,11 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
     def _before_read(self):
         self._ensure_synced()
+
+    @property
+    @synchronized
+    def version(self) -> int:
+        return max([self._version, *(cam.version for cam in self._cameras)])
 
     @synchronized
     def __repr__(self) -> str:
@@ -405,25 +410,19 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Note: Caller must hold self._lock.
         """
         for i, cam in enumerate(self._cameras):
-            intr = cam.intrinsics
-            extr = cam.extrinsics
+            with cam.lock:
+                cam._check_updates()
+                K_ver, D_ver, T_ver = cam._last_K_ver, cam._last_D_ver, cam._last_T_ver
 
-            K_ver = intr._K_version
-            D_ver = intr._D_version
-            T_ver = extr._version
+            old_K_ver, old_D_ver, old_T_ver = self._camera_versions[i]
 
-            old_intr_id, old_K_ver, old_D_ver, old_extr_id, old_T_ver = self._camera_versions[i]
-
-            intr_replaced = id(intr) != old_intr_id
-            extr_replaced = id(extr) != old_extr_id
-
-            K_changed = intr_replaced or K_ver != old_K_ver
-            D_changed = intr_replaced or D_ver != old_D_ver
-            T_changed = extr_replaced or T_ver != old_T_ver
+            K_changed = K_ver != old_K_ver
+            D_changed = D_ver != old_D_ver
+            T_changed = T_ver != old_T_ver
 
             if K_changed or D_changed or T_changed:
                 self._update_camera_index(i, K_changed, D_changed, T_changed)
-                self._camera_versions[i] = (id(cam.intrinsics), K_ver, D_ver, id(cam.extrinsics), T_ver)
+                self._camera_versions[i] = K_ver, D_ver, T_ver
 
     def _update_camera_index(self, idx: int, K_changed: bool, D_changed: bool, T_changed: bool):
         """
@@ -476,8 +475,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             raise ValueError("Duplicate camera instances detected.")
 
         self._camera_versions = [
-            (id(c.intrinsics), c.intrinsics._K_version, c.intrinsics._D_version,
-             id(c.extrinsics), c.extrinsics._version)
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
           for c in self._cameras
         ]
 
@@ -497,8 +495,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         # Re-capture versions after stack property access (which might trigger updates)
         self._camera_versions = [
-            (id(c.intrinsics), c.intrinsics._K_version, c.intrinsics._D_version,
-             id(c.extrinsics), c.extrinsics._version)
+            (c.intrinsics._K_version, c.intrinsics._D_version, c.extrinsics._version)
             for c in self._cameras
         ]
 
@@ -752,8 +749,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self._iti[id(camera)] = new_idx
 
         self._camera_versions.append(
-            (id(camera.intrinsics), camera.intrinsics._K_version, camera.intrinsics._D_version,
-             id(camera.extrinsics), camera.extrinsics._version)
+            (camera.intrinsics._K_version, camera.intrinsics._D_version, camera.extrinsics._version)
         )
 
         self._K_stack = np.concatenate([self._K_stack, camera.K[None, ...]], axis=0)
@@ -818,27 +814,27 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
     @synced_property
     def K(self) -> np.ndarray:
         """Returns stacked K matrices: shape (N, 3, 3)"""
-        return self._K_stack
+        return read_only(self._K_stack)
 
     @synced_property
     def T(self) -> np.ndarray:
         """Returns stacked T matrices: shape (N, 4, 4)"""
-        return self._T_stack
+        return read_only(self._T_stack)
 
     @synced_property
     def T_c2w(self) -> np.ndarray:
         """Returns stacked c2w matrices (N, 4, 4)."""
-        return self._T_c2w_stack
+        return read_only(self._T_c2w_stack)
 
     @synced_property
     def P(self) -> np.ndarray:
         """Returns stacked P matrices (N, 3, 4)"""
-        return self._P_stack
+        return read_only(self._P_stack)
 
     @synced_property
     def D(self) -> np.ndarray:
         """Returns stacked D vectors: shape (N, M)"""
-        return self._D_stack
+        return read_only(self._D_stack)
 
     @synced_property
     def image_size(self) -> np.ndarray:
@@ -896,7 +892,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         """
 
         if self._enable_F_cache:
-            return self._F_matrix_cache
+            return read_only(self._F_matrix_cache)
 
         # If cache is disabled, users probably shouldn't be asking for the *whole* tensor...
         warnings.warn("Computing full F-matrix tensor for large rig. This may be slow. It will not be kept in cache.")

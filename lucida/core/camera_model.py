@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 from typing import Dict, Any, Optional, Tuple, Union
 
-from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates, synced_property
+from lucida.core.mixins import CameraMixin, Versioned, synchronized, IOMixin, mutates, read_only, synced_property
 from numpy.typing import ArrayLike
 from lucida.core.commons import CoordinateSystem, ExtrinsicsConvention, systems_axes_desc, DistortionModel
 from lucida.core.intrinsics import Intrinsics
@@ -68,6 +68,11 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     def _before_read(self):
         self._check_updates()
+
+    @property
+    @synchronized
+    def version(self) -> int:
+        return max(self._version, self._intrinsics.version, self._extrinsics.version)
 
     @synchronized
     def __repr__(self) -> str:
@@ -137,6 +142,10 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         Internal maintenance: Checks if child objects have changed since the
         last time this model was synced.
         """
+        for part in (self._intrinsics, self._extrinsics):
+            with part.lock:
+                part._find_edits()
+
         K_changed = self._intrinsics._K_version != self._last_K_ver
         D_changed = self._intrinsics._D_version != self._last_D_ver
         T_changed = self._extrinsics._version != self._last_T_ver
@@ -187,7 +196,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
 
     @synced_property
     def P(self) -> np.ndarray:
-        return self._P
+        return read_only(self._P)
 
     # ──────────────── Setter delegations for intrinsics properties ────────────────
 

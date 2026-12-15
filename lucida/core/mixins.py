@@ -1,5 +1,6 @@
 import datetime
 import functools
+import itertools
 import threading
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
@@ -14,6 +15,9 @@ from lucida.core.commons import CoordinateSystem, coordinate_systems, Extrinsics
 
 # Versioning mixin
 
+new_version = itertools.count(1).__next__
+
+
 class Versioned:
     """Mixin to track state changes with thread-safe access."""
 
@@ -23,11 +27,18 @@ class Versioned:
         super().__init_subclass__(**kwargs)
 
     def _touch(self):
-        self._version += 1
+        self._version = new_version()
+
+    def _find_edits(self):
+        """Detect arrays modified in place since last call. (locked)"""
+
+    def _mark_arrays(self):
+        """Called after each change (locked): mark current content of the arrays as known."""
 
     @property
     def version(self) -> int:
         with self.lock: # using property to ensure creation
+            self._find_edits()
             return self._version
 
     @property
@@ -51,9 +62,10 @@ def mutates(func):
     @functools.wraps(func)
     def wrapper(self, *args, **kwargs):
         with self.lock:
+            self._find_edits()
             result = func(self, *args, **kwargs)
-            if isinstance(self, Versioned):
-                self._touch()
+            self._mark_arrays()
+            self._touch()
             return result
 
     return wrapper
@@ -68,6 +80,13 @@ def synchronized(func):
             return func(self, *args, **kwargs)
 
     return wrapper
+
+
+def read_only(array: np.ndarray) -> np.ndarray:
+    """For arrays computed from others: writing into them would change nothing else, so it raises an error."""
+    view = array.view()
+    view.flags.writeable = False
+    return view
 
 
 def not_settable(func):
@@ -689,7 +708,7 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @synced_property
     def rvec(self) -> np.ndarray:
-        return rotation_vector(self.R)
+        return read_only(rotation_vector(self.R))
 
     @not_settable
     def _set_rvec(self, value):
@@ -704,10 +723,11 @@ class ExtrinsicsAccessorMixin(ABC):
         Uses internal cache if available, otherwise computes inverse.
         """
         if hasattr(self, '_T_c2w'):
-            return self._T_c2w
+            self._find_edits()
+            return read_only(self._T_c2w)
         if hasattr(self, '_T_c2w_stack'):
-            return self._T_c2w_stack
-        return invert_transform(self.T)
+            return read_only(self._T_c2w_stack)
+        return read_only(invert_transform(self.T))
 
     @not_settable
     def _set_T_c2w(self, value):
@@ -741,7 +761,7 @@ class ExtrinsicsAccessorMixin(ABC):
 
     @synced_property
     def rvec_c2w(self) -> np.ndarray:
-        return rotation_vector(self.R_c2w)
+        return read_only(rotation_vector(self.R_c2w))
 
     @not_settable
     def _set_rvec_c2w(self, value):
@@ -792,7 +812,7 @@ class ExtrinsicsAccessorMixin(ABC):
     @synced_property
     def up(self) -> np.ndarray:
         """The camera's up axis (negative local Y) in world coordinates."""
-        return -self.T[..., 1, :3]
+        return read_only(-self.T[..., 1, :3])
 
     @not_settable
     def _set_up(self, value):

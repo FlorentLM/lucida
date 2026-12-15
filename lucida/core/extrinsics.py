@@ -30,6 +30,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     _T: np.ndarray = field(init=False, repr=False)
     _T_c2w: np.ndarray = field(init=False, repr=False)
+    _seen = None    # Content of T at last check
 
     # Uncertainty matrix: 6x6 corresponding to [rx, ry, rz, tx, ty, tz] (camera-to-world)
     covariance: Optional[np.ndarray] = None
@@ -60,7 +61,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         t_input = t if t is not None else tvec
 
         if T is not None:
-            T_arr = np.asarray(T, dtype=np.float64)
+            T_arr = np.array(T, dtype=np.float64)
             if T_arr.shape != (4, 4):
                 raise ValueError(f"Transform matrix T must be 4x4, got {T_arr.shape}")
             T_mat = T_arr
@@ -92,7 +93,18 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
         else:
             self._T = T_mat
             self._T_c2w = invert_transform(T_mat)
+
+        self._mark_arrays()
         self._touch()
+
+    def _find_edits(self):
+        if self._seen is not None and self._seen != self._T.tobytes():
+            self._T_c2w = invert_transform(self._T)
+            self._mark_arrays()
+            self._touch()
+
+    def _mark_arrays(self):
+        self._seen = self._T.tobytes()
 
     @synchronized
     def __repr__(self) -> str:
@@ -407,7 +419,7 @@ class Extrinsics(Versioned, IOMixin, ExtrinsicsAccessorMixin):
 
     @synchronized
     def inverse(self) -> 'Extrinsics':
-        return Extrinsics(T=self._T_c2w, convention='w2c', metadata=self.metadata.copy())
+        return Extrinsics(T=self.T_c2w, convention='w2c', metadata=self.metadata.copy())
 
     @synchronized
     def to_coordinate_system(self, target: CoordinateSystem) -> 'Extrinsics':
