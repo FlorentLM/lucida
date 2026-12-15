@@ -9,6 +9,7 @@ from scipy.sparse.csgraph import minimum_spanning_tree, connected_components
 
 
 from lucida.core.camera_rig import CameraRig
+from lucida.core.extrinsics import Extrinsics
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior, rescale_covariance
@@ -62,6 +63,10 @@ class MultiviewSample:
     def visibility_mask(self) -> np.ndarray:
         """Boolean mask (C, N) where True indicates a valid point."""
         return ~np.isnan(self.image_points).any(axis=-1)
+
+
+# Relative focal length change above which a camera is repositioned
+MAX_FOCAL_JUMP = 0.05
 
 
 class MultiviewCalibrationTool:
@@ -158,6 +163,11 @@ class MultiviewCalibrationTool:
         self._volume_of_trust = None
         self._max_sample_rms = settings.max_sample_rms
 
+        self.keep_poses = False     # Only place cameras that have no pose
+
+        self._f_seen: Dict[int, float] = {}     # Focal lengths the samples agree with
+        self._follow_focals()
+
     def __repr__(self) -> str:
         refined = "Refined" if self._is_refined else "Online"
         return f"<{self.__class__.__name__} ({refined}, {len(self.rig)} cameras, samples={self.sample_count}/{self.max_samples})>"
@@ -170,7 +180,10 @@ class MultiviewCalibrationTool:
             return
 
         # This transforms the cameras and the working_volume AABB in metadata
+        unplaced = [cam for cam, placed in zip(self.rig, self.positioned_mask) if not placed]
         T_old2new = self.rig.set_origin(new_origin_cam, return_transform=True)
+        for cam in unplaced:
+            cam.extrinsics = Extrinsics()
 
         self._anchor_cam_idx = new_orig_idx
 
@@ -217,6 +230,8 @@ class MultiviewCalibrationTool:
             It only means it is a valid candidate waiting for a stereo match.
         """
         # TODO: Maybe the register_detection methods (this one and the monocular one) should return more info than a bool
+
+        self._follow_focals()
 
         if isinstance(detection, np.ndarray):
             detection = Detection(detection)
@@ -466,15 +481,13 @@ class MultiviewCalibrationTool:
 
         self._current_object_pose = T_o2w  # current object pose is updated in all cases
 
-        if not should_add:
-            return
-
-        self._object_poses_stack.append(T_o2w)  # only added to the stack if novel enough
-
         with self.rig.locked():
             for i, cam_idx in enumerate(active_indices):
                 if cam_idx == self._anchor_cam_idx:
                     continue  # dont update origin
+
+                if is_known[i] and (self.keep_poses or not should_add):
+                    continue
 
                 if not depth_plausible[i]:
                     logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': inconsistent distance to the board.")
@@ -482,6 +495,10 @@ class MultiviewCalibrationTool:
 
                 self._commit_camera_position(cam_idx, T_c2w_detected[i], positioned_cams[cam_idx])
 
+        if not should_add:
+            return
+
+        self._object_poses_stack.append(T_o2w)  # only added to the stack if novel enough
         self._store_sample(sample)
 
     def _store_sample(self, sample: MultiviewSample):
@@ -588,6 +605,8 @@ class MultiviewCalibrationTool:
         Returns:
             True if the result was kept. Otherwise the rig, the board (and the tool) are left unchanged.
         """
+
+        self._follow_focals()
 
         if not np.all(self.positioned_mask):
             logger.error("[BA] Not all cameras are positioned yet.")
@@ -842,6 +861,7 @@ class MultiviewCalibrationTool:
                     self._final_points2d = points2d
 
                     self._is_refined = True
+                    self.keep_poses = True
 
                     # Intrinsics now refined: focal search range no longer describes them
                     for cam in self.rig:
@@ -1482,10 +1502,7 @@ class MultiviewCalibrationTool:
         self._pending_positions = dict(state['pending_positions'])
 
         if moved:
-            # These are in the previous world frame
-            self._current_object_pose = None
-            self._object_poses_stack.clear()
-            self._pending_positions.clear()
+            self._forget_poses()    # (in the previous world frame)
 
     @staticmethod
     def _strict_rms(observed, reprojected, visible) -> float:
@@ -1739,6 +1756,47 @@ class MultiviewCalibrationTool:
 
         return proj_points
 
+    def _follow_focals(self):
+        """Adapt the samples and camera poses to focal lengths that changed."""
+
+        with self.rig.locked():
+            for c, cam in enumerate(self.rig):
+                if not cam.intrinsics.is_set:
+                    continue
+
+                ratio = cam.f / self._f_seen.setdefault(c, cam.f)
+                if abs(ratio - 1) < 1e-4:
+                    continue
+
+                logger.info(f"[MultiviewTool] '{cam.name}': focal length x {ratio:.3f}, samples rescaled.")
+                self.rescale_focal(c, ratio)
+
+                if abs(ratio - 1) < MAX_FOCAL_JUMP or self.keep_poses:
+                    continue
+
+                if c == self._anchor_cam_idx:
+                    self._forget_poses()
+                    moved = [other for other in self.rig if other is not cam]
+                else:
+                    moved = [cam]
+
+                for other in moved:
+                    other.extrinsics = Extrinsics()
+
+    def _forget_poses(self):
+        self._current_object_pose = None
+        self._object_poses_stack.clear()
+        self._pending_positions.clear()
+
+    def resync(self, anchor_cam: Optional[Union[int, str]] = None):
+        """After the rig or the board's points changed (e.g. loaded): keeps the samples and the new poses."""
+        self.keep_poses = True
+        self._is_refined = False
+        self._anchor_cam_idx = self.rig.get_index(anchor_cam) if anchor_cam is not None else None
+        self._object_points = np.asarray(self.calibration_board.object_points, dtype=np.float32)
+        self._forget_poses()
+        self._follow_focals()
+
     def rescale_focal(self, cam: Union[str, int], ratio: float):
         """
         Focal length of a camera changed by 'ratio' (new / old) while samples were collected,
@@ -1765,6 +1823,8 @@ class MultiviewCalibrationTool:
             self._detection_buffer[c][frame] = replace(obs, T_o2c=T_o2c)
 
         self._pending_positions.pop(c, None)
+        if c in self._f_seen:
+            self._f_seen[c] *= ratio
 
     def clear_samples(self):
         for m in self.coverage_monitors:
