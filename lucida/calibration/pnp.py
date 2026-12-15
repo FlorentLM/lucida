@@ -199,7 +199,7 @@ def solve_pnp(
 
         # (NaN for points that don't project)
         T = compose_transform_matrix(rvec.squeeze(), tvec.squeeze())
-        proj = project_full(points_world=obj, T=T, K=K, D=D_pnp, distortion_model=model)
+        proj = project_full(points_world=obj, T_w2c=T, K=K, D=D_pnp, distortion_model=model)
         errors = np.linalg.norm(np.asarray(proj) - img, axis=-1)
 
         reference = errors[inliers & np.isfinite(errors)]
