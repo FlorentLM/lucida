@@ -643,14 +643,19 @@ class MultiviewCalibrationTool:
 
         current_P = len(self._samples_stack)
 
+        versions = None     # v of the cameras once ready for BA
+
         def give_up(message: str) -> bool:
             logger.error(f"[BA] {message} Rig unchanged.")
-            self._restore_state(snapshot)
+            self._restore_state(snapshot, versions)
             return False
 
         # try loop to avoid crashes on low memory
         while current_P >= self._min_samples:
             try:
+                if versions is not None and self._versions() != versions:
+                    return give_up("The rig was modified during the bundle adjustment.")
+
                 self._restore_state(snapshot)
                 self.rebase_to_anchor(best_anchor_idx)
 
@@ -664,6 +669,8 @@ class MultiviewCalibrationTool:
 
                 if (prior_extr is None and self._init_poses_from_samples()) or prior_K is not None:
                     self._prepare_ba_data(current_P)
+
+                versions = self._versions()
 
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 initial_K = np.array(self.rig.K)    # reference for the plausibility guard
@@ -790,54 +797,60 @@ class MultiviewCalibrationTool:
                     f"above max_sample_rms)."
                 )
 
-                self._apply_results(
-                    K_stack=current_K,
-                    D_stack=current_D,
-                    T_c2w_stack=current_T_c2w,
-                    metrics=metrics,
-                    cov_intr_stack=cov_intr_final,
-                    cov_extr_stack=cov_extr_final,
-                )
 
-                self.rig.set_uncertainty(results.get('covariance_cameras'), points3d)
-                self._fit_focus(current_T_w2c, current_obj_poses, metrics['residuals'])
+                with self.rig.locked():
 
-                # Store for diagnostics
-                self._final_residuals = metrics.get('residuals')
-                self._final_parallax = metrics.get('parallax_score')
-                self._final_points3d = points3d
+                    if self._versions() != versions:
+                        return give_up("The rig was modified during the bundle adjustment: result discarded.")
 
-                try:
-                    self.rig.set_working_volume(
-                        points2d=points2d,
-                        points3d=points3d,
-                        errors=metrics.get('mre_per_point'),
-                        error_threshold=2.5
+                    self._apply_results(
+                        K_stack=current_K,
+                        D_stack=current_D,
+                        T_c2w_stack=current_T_c2w,
+                        metrics=metrics,
+                        cov_intr_stack=cov_intr_final,
+                        cov_extr_stack=cov_extr_final,
                     )
-                except ValueError as e:
-                    logger.warning(f"[BA] Could not estimate the working volume: {e}")
 
-                # Normalise: move from 'mathematical anchor' to 'logical origin'
-                self.rig.set_origin()
-                self._anchor_cam_idx = None  # no more temporary anchor
-                self.rig.metadata['refinement_anchor'] = ba_anchor_name
+                    self.rig.set_uncertainty(results.get('covariance_cameras'), points3d)
+                    self._fit_focus(current_T_w2c, current_obj_poses, metrics['residuals'])
 
-                # Persist data for this successful refinement
-                if self.profile.board.tolerance > 0 or self.profile.board.flatness > 0:
-                    self.calibration_board.object_points = np.asarray(self._object_points)
-                self._refined_object_poses = current_obj_poses
-                self._final_points2d = points2d
+                    # Store for diagnostics
+                    self._final_residuals = metrics.get('residuals')
+                    self._final_parallax = metrics.get('parallax_score')
+                    self._final_points3d = points3d
 
-                self._is_refined = True
+                    try:
+                        self.rig.set_working_volume(
+                            points2d=points2d,
+                            points3d=points3d,
+                            errors=metrics.get('mre_per_point'),
+                            error_threshold=2.5
+                        )
+                    except ValueError as e:
+                        logger.warning(f"[BA] Could not estimate the working volume: {e}")
 
-                # Intrinsics now refined: focal search range no longer describes them
-                for cam in self.rig:
-                    cam.intrinsics.stats.pop('focal_range_min', None)
-                    cam.intrinsics.stats.pop('focal_range_max', None)
+                    # Normalise: move from 'mathematical anchor' to 'logical origin'
+                    self.rig.set_origin()
+                    self._anchor_cam_idx = None  # no more temporary anchor
+                    self.rig.metadata['refinement_anchor'] = ba_anchor_name
 
-                self.clear_samples()
+                    # Persist data for this successful refinement
+                    if self.profile.board.tolerance > 0 or self.profile.board.flatness > 0:
+                        self.calibration_board.object_points = np.asarray(self._object_points)
+                    self._refined_object_poses = current_obj_poses
+                    self._final_points2d = points2d
 
-                return True
+                    self._is_refined = True
+
+                    # Intrinsics now refined: focal search range no longer describes them
+                    for cam in self.rig:
+                        cam.intrinsics.stats.pop('focal_range_min', None)
+                        cam.intrinsics.stats.pop('focal_range_max', None)
+
+                    self.clear_samples()
+
+                    return True
 
             except MemoryError:
                 gc.collect()
@@ -1421,24 +1434,44 @@ class MultiviewCalibrationTool:
                 'pending_positions': dict(self._pending_positions),
             }
 
-    def _restore_state(self, state: Dict[str, Any]):
+    def _versions(self) -> List[Tuple[int, int]]:
+        with self.rig.locked():
+            return [(cam.intrinsics.version, cam.extrinsics.version) for cam in self.rig]
+
+    def _restore_state(self, state: Dict[str, Any], versions: Optional[List[Tuple[int, int]]] = None):
+        """
+        if versions given, intrinsics and extrinsics modified since (by something else) are left as they are.
+        """
 
         with self.rig.locked():
 
-            for cam, saved in zip(self.rig, state['cameras']):
-                cam.intrinsics.K = saved['K']
-                cam.intrinsics.D = saved['D']
-                cam.intrinsics.covariance = saved['cov_intr']
-                cam.intrinsics.stats = copy.deepcopy(saved['stats_intr'])
-                cam.extrinsics.T_c2w = saved['T_c2w']
-                cam.extrinsics.covariance = saved['cov_extr']
-                cam.extrinsics.stats = copy.deepcopy(saved['stats_extr'])
+            current = self._versions()
+            if versions is None:
+                versions = current
+
+            moved = False   # whether something else moved cameras
+
+            for cam, saved, (intr, extr), (intr_now, extr_now) in zip(self.rig, state['cameras'], versions, current):
+                if intr_now == intr:
+                    cam.intrinsics.K = saved['K']
+                    cam.intrinsics.D = saved['D']
+                    cam.intrinsics.covariance = saved['cov_intr']
+                    cam.intrinsics.stats = copy.deepcopy(saved['stats_intr'])
+
+                if extr_now == extr:
+                    cam.extrinsics.T_c2w = saved['T_c2w']
+                    cam.extrinsics.covariance = saved['cov_extr']
+                    cam.extrinsics.stats = copy.deepcopy(saved['stats_extr'])
+                else:
+                    moved = True
+
                 cam._stats = copy.deepcopy(saved['stats_model'])
 
-            self.rig.metadata.clear()
-            self.rig.metadata.update(copy.deepcopy(state['metadata']))
-            self.rig.stats.clear()
-            self.rig.stats.update(copy.deepcopy(state['stats']))
+            if not moved:
+                self.rig.metadata.clear()
+                self.rig.metadata.update(copy.deepcopy(state['metadata']))
+                self.rig.stats.clear()
+                self.rig.stats.update(copy.deepcopy(state['stats']))
 
         self._anchor_cam_idx = state['anchor']
         self._samples_stack = deque(state['samples'])
@@ -1447,6 +1480,12 @@ class MultiviewCalibrationTool:
         self._object_poses_stack = deque(state['object_poses_stack'], maxlen=self._object_poses_stack.maxlen)
         self._refined_object_poses = state['refined_object_poses']
         self._pending_positions = dict(state['pending_positions'])
+
+        if moved:
+            # These are in the previous world frame
+            self._current_object_pose = None
+            self._object_poses_stack.clear()
+            self._pending_positions.clear()
 
     @staticmethod
     def _strict_rms(observed, reprojected, visible) -> float:

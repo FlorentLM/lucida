@@ -4,9 +4,10 @@ import cv2
 import numpy as np
 import rtoml
 from numpy.typing import ArrayLike
+from lucida.core.mixins import Versioned, mutates
 
 
-class ChessBoard:
+class ChessBoard(Versioned):
 
     def __init__(self,
         rows: int,
@@ -42,6 +43,8 @@ class ChessBoard:
         self._corners = np.array([
             [0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]
         ], dtype=np.float32) * [self.cols, self.rows, 0] * self.square_length
+
+        self._touch()
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
@@ -117,6 +120,7 @@ class ChessBoard:
         return self._object_points
 
     @object_points.setter
+    @mutates
     def object_points(self, points: ArrayLike):
 
         points = np.asarray(points, dtype=np.float32)
@@ -304,7 +308,7 @@ class CharucoBoard(ChessBoard):
         )
 
 
-class AprilGrid:
+class AprilGrid(Versioned):
     """
     A grid of AprilTags (tag_spacing x tag_size apart), with small black squares at each junction of
     tag corners.
@@ -389,6 +393,8 @@ class AprilGrid:
         self._height_world = float(rows * tag_size + (rows - 1) * tag_spacing * tag_size)
         self._diagonal_world = float(np.hypot(self._width_world, self._height_world))
 
+        self._touch()
+
     def __repr__(self) -> str:
         return (
             f"<{self.__class__.__name__} {self.rows}x{self.cols} tags {self.family}"
@@ -412,6 +418,7 @@ class AprilGrid:
         return self._object_points
 
     @object_points.setter
+    @mutates
     def object_points(self, points: ArrayLike):
 
         points = np.asarray(points, dtype=np.float32)

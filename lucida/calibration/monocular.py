@@ -71,6 +71,7 @@ class MonocularCalibrationTool:
         self._pose_valid: bool = False
 
         self.last_result_accepted: bool = False
+        self.last_result_outdated: bool = False     # Discarded: intrinsics were modified during the solve
         self.last_focal_search: Optional[dict] = None
         self._seed: Optional[Intrinsics] = None     # From the focal search
         self._seed_range = (0.0, np.inf)            # Focals the search can't tell apart
@@ -137,6 +138,17 @@ class MonocularCalibrationTool:
 
         return False
 
+    def _outdated(self, version: int) -> bool:
+        """
+        Whether something else (another thread) modified the intrinsics since 'version'
+        """
+        self.last_result_outdated = self.camera.intrinsics.version != version
+
+        if self.last_result_outdated:
+            logger.warning(f"[{self.camera.name}] Intrinsics were modified during the solve: result discarded.")
+
+        return self.last_result_outdated
+
     def compute_intrinsics(self, fixed: Optional[Sequence[str]] = None, keep_samples: bool = False) -> bool:
         """
         Runs the calibration optimisation using accumulated samples.
@@ -150,6 +162,7 @@ class MonocularCalibrationTool:
         """
 
         self.last_result_accepted = False
+        self.last_result_outdated = False
 
         if fixed is None:
             fixed = self.profile.fixed.monocular
@@ -162,23 +175,25 @@ class MonocularCalibrationTool:
         # A guess (lens specs, never calibrated) is not necessarily in the right basin, so focal search
         # is tried too and the fit with the lowest RMS is kept (same views so the two RMS compare)
 
-        guess = self.camera.intrinsics.copy()
-        has_guess = guess.is_set
-        rough_guess = has_guess and guess.covariance is None and guess.rms is None
         points3d = np.asarray(self.board_points)
 
         # Guess from specs (focal / pixel pitch) is at infinity, f in px at magn M is (1 + M) times longer
         spec_f = self._spec_focal() if 'f' not in fixed else None
 
-        if spec_f is not None and rough_guess and abs(spec_f / float(guess.f) - 1.0) > 1e-3:
-            logger.info(
-                f"[{self.camera.name}] Lens specs at the board's magnification: f = {spec_f:.0f} px "
-                f"(was {float(guess.f):.0f} px)."
-            )
-            with self.camera.locked(), self.camera.intrinsics.locked():
-                self.camera.intrinsics.f *= spec_f / float(guess.f)
-
+        with self.camera.locked(), self.camera.intrinsics.locked():
             guess = self.camera.intrinsics.copy()
+            has_guess = guess.is_set
+            rough_guess = has_guess and guess.covariance is None and guess.rms is None
+
+            if spec_f is not None and rough_guess and abs(spec_f / float(guess.f) - 1.0) > 1e-3:
+                logger.info(
+                    f"[{self.camera.name}] Lens specs at the board's magnification: f = {spec_f:.0f} px "
+                    f"(was {float(guess.f):.0f} px)."
+                )
+                self.camera.intrinsics.f *= spec_f / float(guess.f)
+                guess = self.camera.intrinsics.copy()
+
+            version = self.camera.intrinsics.version
 
         if 'f' in fixed and not has_guess:
             logger.warning(f"[{self.camera.name}] No starting intrinsics: focal length can't stay fixed, will be estimated.")
@@ -387,10 +402,13 @@ class MonocularCalibrationTool:
                 update = False
 
         if update:
-            logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
-            self.last_result_accepted = True
-
             with self.camera.locked(), self.camera.intrinsics.locked():
+
+                if self._outdated(version):
+                    return True
+
+                logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
+                self.last_result_accepted = True
 
                 self.camera.intrinsics.K = new.K
                 self.camera.intrinsics.D = new.D
@@ -515,7 +533,10 @@ class MonocularCalibrationTool:
         Returns 'kept', 'replaced', or None (no usable search).
         """
 
-        start = self.camera.intrinsics.copy()
+        with self.camera.locked(), self.camera.intrinsics.locked():
+            start = self.camera.intrinsics.copy()
+            version = self.camera.intrinsics.version
+
         self.profile.fix_pixel_ratio(start)
 
         r = self.last_focal_search = search_focal(
@@ -539,6 +560,9 @@ class MonocularCalibrationTool:
             verdict = 'replaced'
 
         with self.camera.locked(), self.camera.intrinsics.locked():
+            if self._outdated(version):
+                return None
+
             if verdict == 'replaced':
                 self.camera.intrinsics.f *= r['f'] / f_guess
 
@@ -566,7 +590,10 @@ class MonocularCalibrationTool:
         Returns which was used ('focal_search', 'default_fov') or None (camera unchanged).
         """
 
-        start = self.camera.intrinsics.copy()
+        with self.camera.locked(), self.camera.intrinsics.locked():
+            start = self.camera.intrinsics.copy()
+            version = self.camera.intrinsics.version
+
         self.profile.fix_pixel_ratio(start)
 
         w, h = self.camera.image_size
@@ -601,6 +628,9 @@ class MonocularCalibrationTool:
             return None
 
         with self.camera.locked(), self.camera.intrinsics.locked():
+            if self._outdated(version):
+                return None
+
             self.camera.intrinsics.K = K
             self.camera.intrinsics.D = None
             self.camera.intrinsics.covariance = None
