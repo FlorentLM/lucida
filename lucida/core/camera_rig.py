@@ -898,7 +898,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         warnings.warn("Computing full F-matrix tensor for large rig. This may be slow. It will not be kept in cache.")
         return fundamental_matrix(
             K_pair=(self._K_stack[:, None], self._K_stack[None, :]),
-            T_w2c_pair=(self.T[:, None], self.T[:, None])
+            T_w2c_pair=(self._T_stack[:, None], self._T_stack[None, :])
         )
 
     # Rig exclusive properties
