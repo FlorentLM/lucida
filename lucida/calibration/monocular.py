@@ -175,7 +175,7 @@ class MonocularCalibrationTool:
                 f"[{self.camera.name}] Lens specs at the board's magnification: f = {spec_f:.0f} px "
                 f"(was {float(guess.f):.0f} px)."
             )
-            with self.camera.intrinsics.locked():
+            with self.camera.locked(), self.camera.intrinsics.locked():
                 self.camera.intrinsics.f *= spec_f / float(guess.f)
 
             guess = self.camera.intrinsics.copy()
@@ -390,7 +390,7 @@ class MonocularCalibrationTool:
             logger.info(f"[{self.camera.name}] {'Computed initial' if first else 'Updated'} intrinsics.")
             self.last_result_accepted = True
 
-            with self.camera.intrinsics.locked():
+            with self.camera.locked(), self.camera.intrinsics.locked():
 
                 self.camera.intrinsics.K = new.K
                 self.camera.intrinsics.D = new.D
@@ -464,7 +464,7 @@ class MonocularCalibrationTool:
         )
 
         if success:
-            with self.camera.extrinsics.locked():
+            with self.camera.locked(), self.camera.extrinsics.locked():
                 self.camera.extrinsics.T = T_b2c
                 # specific quality for *this* frame's pose
                 self.camera.extrinsics.rms = metrics_dict.get('rms_euclidean')
@@ -538,7 +538,7 @@ class MonocularCalibrationTool:
 
             verdict = 'replaced'
 
-        with self.camera.intrinsics.locked():
+        with self.camera.locked(), self.camera.intrinsics.locked():
             if verdict == 'replaced':
                 self.camera.intrinsics.f *= r['f'] / f_guess
 
@@ -600,7 +600,7 @@ class MonocularCalibrationTool:
         else:
             return None
 
-        with self.camera.intrinsics.locked():
+        with self.camera.locked(), self.camera.intrinsics.locked():
             self.camera.intrinsics.K = K
             self.camera.intrinsics.D = None
             self.camera.intrinsics.covariance = None
