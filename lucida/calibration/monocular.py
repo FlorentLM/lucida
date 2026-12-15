@@ -258,6 +258,8 @@ class MonocularCalibrationTool:
 
             board = self.profile.board
             points_std = np.array([board.tolerance, board.tolerance, board.flatness])
+            if self._board_points is not None:
+                points_std = np.zeros(3)    # already refined
 
             def refine(ratio, points_std=points_std):
                 intrinsics = calib_results.intrinsics.copy()
