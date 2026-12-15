@@ -63,8 +63,8 @@ class MonocularCalibrationTool:
         # Snapshot for resetting
         self._initial_intrinsics = self.camera.intrinsics.copy()
 
-        # Object points kept here to reproject quickly
-        self._points3d = np.asarray(self.calibration_board.object_points)
+        # Board points used (possibly refined)
+        self._board_points: Optional[np.ndarray] = None
 
         # Current frame state
         self._current_detection: Optional[Detection] = None
@@ -165,7 +165,7 @@ class MonocularCalibrationTool:
         guess = self.camera.intrinsics.copy()
         has_guess = guess.is_set
         rough_guess = has_guess and guess.covariance is None and guess.rms is None
-        points3d = np.asarray(self.calibration_board.object_points)
+        points3d = np.asarray(self.board_points)
 
         # Guess from specs (focal / pixel pitch) is at infinity, f in px at magn M is (1 + M) times longer
         spec_f = self._spec_focal() if 'f' not in fixed else None
@@ -449,9 +449,7 @@ class MonocularCalibrationTool:
                 self._pose_valid = False
                 return False
 
-        object_points_subset, _ = self._current_detection.get_correspondences(
-            self.calibration_board.object_points
-        )
+        object_points_subset, _ = self._current_detection.get_correspondences(self.board_points)
 
         # Points are (1, N, 2) for solve_pnp's internal CV call
         success, T_b2c, metrics_dict = solve_pnp(
@@ -487,7 +485,7 @@ class MonocularCalibrationTool:
             return None
 
         # CameraModel.project takes world points, but in monocular pose estimation world frame = board frame
-        proj_points = self.camera.project(self._points3d)   # so these are just the object points
+        proj_points = self.camera.project(np.asarray(self.board_points))   # so these are just the object points
 
         return proj_points
 
@@ -504,7 +502,7 @@ class MonocularCalibrationTool:
         if lens is None or pitch is None or not self._samples:
             return None
 
-        return focal_px([self._points3d] * len(self._samples), [s.image_points for s in self._samples],
+        return focal_px([np.asarray(self.board_points)] * len(self._samples), [s.image_points for s in self._samples],
                         float(lens), float(pitch))
 
     def check_focal_guess(self) -> Optional[str]:
@@ -519,7 +517,7 @@ class MonocularCalibrationTool:
         self.profile.fix_pixel_ratio(start)
 
         r = self.last_focal_search = search_focal(
-            self.calibration_board.object_points, self._samples, start.image_size, start.pixel_ratio)
+            self.board_points, self._samples, start.image_size, start.pixel_ratio)
 
         if r is None or not r['informative']:
             return None
@@ -572,7 +570,7 @@ class MonocularCalibrationTool:
         w, h = self.camera.image_size
 
         r = self.last_focal_search = search_focal(
-            board_points=self.calibration_board.object_points,
+            board_points=self.board_points,
             views=self._samples,
             image_size_wh=(w, h),
             pixel_ratio=start.pixel_ratio
@@ -625,6 +623,22 @@ class MonocularCalibrationTool:
         self.coverage_monitor.reset()
         self._samples.clear()
         self._cells_stack.clear()
+
+    @property
+    def board_points(self) -> np.ndarray:
+        return self.calibration_board.object_points if self._board_points is None else self._board_points
+
+    @board_points.setter
+    def board_points(self, points: Optional[ArrayLike]):
+        self._board_points = None if points is None else np.asarray(points, dtype=np.float32)
+
+        self._seed = None
+        self._seed_range = (0.0, np.inf)
+
+    @property
+    def samples(self) -> List[Detection]:
+        """Views collected so far."""
+        return list(self._samples)
 
     @property
     def sample_count(self) -> int:
