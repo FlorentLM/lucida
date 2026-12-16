@@ -208,7 +208,7 @@ class MultiviewCalibrationTool:
             cam_idx: int,
             frame_idx: int,
             detection: Union[Detection, np.ndarray],
-            pose: Optional[Tuple[np.ndarray, float]] = None
+            pose: Optional[Tuple[np.ndarray, float]] = None,
             min_area: Optional[float] = None    # % of weighted image area
         ) -> bool:
         """
