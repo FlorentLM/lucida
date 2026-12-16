@@ -498,7 +498,15 @@ class CharucoDetector(TagDetector):
 
         return axes
 
-    def _detect(self, frame, K, D, refine_points, refine_markers: bool = True, **kwargs) -> Detection:
+    def _detect(self,
+            frame,
+            K,
+            D,
+            refine_points,
+            refine_markers: bool = True,
+            distortion_model: str = 'standard',
+            **kwargs
+        ) -> Detection:
 
         image_points = self._empty()
 
@@ -506,7 +514,8 @@ class CharucoDetector(TagDetector):
 
         if marker_ids is not None and len(marker_ids) and refine_markers:
             # Camera parameters only from OpenCV 4.9 (known bug before: https://github.com/opencv/opencv/pull/24139)
-            camera = dict(cameraMatrix=K, distCoeffs=D) if K is not None and \
+            # (and OpenCV can't use a fisheye's)
+            camera = dict(cameraMatrix=K, distCoeffs=D) if K is not None and distortion_model != 'fisheye' and \
                 (cv2.getVersionMajor(), cv2.getVersionMinor()) >= (4, 9) else {}
 
             markers, marker_ids, rejected, _ = self._cv_detector.refineDetectedMarkers(
