@@ -2342,6 +2342,30 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         return cls(cameras=cameras)
 
+    @mutates
+    def update_from(self, other: 'CameraRig'):
+        """
+        Takes the calibration of the cameras that are also in 'other' (same names).
+        (remaining cameras lose their poses)
+        """
+        common = [cam for cam in other if cam.name in self]
+
+        for cam in common:
+            if tuple(cam.image_size) != tuple(self[cam.name].image_size):
+                raise ValueError(f"'{cam.name}': image sizes differ ({cam.image_size} and {self[cam.name].image_size}).")
+
+        has_poses = any(cam.extrinsics.is_set for cam in common)
+        if has_poses:
+            for cam in self._cameras:
+                cam.extrinsics = Extrinsics()
+
+        for cam in common:
+            self[cam.name].intrinsics = cam.intrinsics.copy()
+            if has_poses:
+                self[cam.name].extrinsics = cam.extrinsics.copy()
+
+        self.metadata.update(other.metadata)
+
     # (De)serialisation and copy
 
     @synchronized
