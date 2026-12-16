@@ -3,7 +3,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from lucida.calibration import ChessBoard
+from lucida.calibration import CalibrationTarget
 
 
 def main():
@@ -24,7 +24,7 @@ def main():
         sys.exit(1)
 
     try:
-        board = ChessBoard.load(board_path)
+        board = CalibrationTarget.load(board_path)
     except Exception as e:
         print(f"[ERROR] Couldn't load board from {board_path}: {e}")
         sys.exit(1)

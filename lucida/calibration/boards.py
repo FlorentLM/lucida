@@ -1,5 +1,6 @@
+from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Optional, Union, Any, Tuple
+from typing import Optional, Union, Any, Tuple, Dict, Type
 import cv2
 import numpy as np
 import rtoml
@@ -7,7 +8,59 @@ from numpy.typing import ArrayLike
 from lucida.core.mixins import Versioned, mutates
 
 
-class ChessBoard(Versioned):
+class CalibrationTarget(ABC):
+    """Anything with known points that can be detected for calibration."""
+
+    _types: Dict[str, Type['CalibrationTarget']] = {}
+
+    def __init_subclass__(cls, type_name: Optional[str] = None, **kwargs):
+        """type_name: the 'type' written in the TOML files."""
+        super().__init_subclass__(**kwargs)
+        if type_name is not None:
+            CalibrationTarget._types[type_name] = cls
+
+    @property
+    @abstractmethod
+    def points_count(self) -> int: ...
+
+    @abstractmethod
+    def get_detector(self): ...
+
+    @abstractmethod
+    def to_dict(self) -> dict: ...
+
+    @classmethod
+    @abstractmethod
+    def from_dict(cls, data: dict) -> 'CalibrationTarget': ...
+
+    def copy(self):
+        return self.from_dict(self.to_dict())
+
+    def same_pattern(self, other: 'CalibrationTarget') -> bool:
+        """Whether it is the same target (apart from measured or refined points)."""
+        mine, theirs = self.to_dict(), other.to_dict()
+        mine.pop('points', None)
+        theirs.pop('points', None)
+        return mine == theirs
+
+    def save(self, path: Union[Path, str]):
+        """Saves the target definition to a TOML file."""
+        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
+
+    @staticmethod
+    def load(path: Union[Path, str]) -> 'CalibrationTarget':
+        """Loads any target from a TOML file (the class is given by the file's 'type', even if called on a subclass)."""
+
+        data = rtoml.load(Path(path))
+        type_name = data.get('type', 'chess')
+
+        if type_name not in CalibrationTarget._types:
+            raise ValueError(f"Unknown board type '{type_name}'")
+
+        return CalibrationTarget._types[type_name].from_dict(data)
+
+
+class ChessBoard(CalibrationTarget, Versioned, type_name='chess'):
 
     def __init__(self,
         rows: int,
@@ -138,13 +191,6 @@ class ChessBoard(Versioned):
         """False if the inner points were measured or refined (i.e. not the ideal grid)."""
         return self._object_points is self._grid_points
 
-    def same_pattern(self, other) -> bool:
-        """Whether it is the same board (apart from measured or refined points)."""
-        mine, theirs = self.to_dict(), other.to_dict()
-        mine.pop('points', None)
-        theirs.pop('points', None)
-        return mine == theirs
-
     @property
     def corner_points(self) -> np.ndarray:
         """Returns the 3D locations in object-local space (X, Y, Z=0) of the outer corners."""
@@ -180,9 +226,6 @@ class ChessBoard(Versioned):
     def to_svg(self, multi_size=False, factor=2.0, dpi=1200) -> str:
         return generate_board_svg(self, multi_size=multi_size, sizes_factor=factor, dpi=dpi)
 
-    def copy(self):
-        return self.from_dict(self.to_dict())
-
     def to_dict(self) -> dict:
         d = {
             'type': 'chess',
@@ -199,27 +242,8 @@ class ChessBoard(Versioned):
         return cls(rows=data['rows'], cols=data['cols'], square_length=data['square_length'],
                    points=data.get('points'))
 
-    def save(self, path: Union[Path, str]):
-        """Saves the board definition to a TOML file."""
-        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
 
-    @classmethod
-    def load(cls, path: Union[Path, str]) -> Union['ChessBoard', 'CharucoBoard', 'AprilGrid', 'Markers']:
-        """Loads a ChessBoard, CharucoBoard, AprilGrid or Markers from a TOML file (type is read from the file)."""
-        data = rtoml.load(Path(path))
-        board_type = data.get('type', 'chess')
-        if board_type == 'charuco':
-            return CharucoBoard.from_dict(data)
-        if board_type == 'aprilgrid':
-            return AprilGrid.from_dict(data)
-        if board_type == 'markers':
-            return Markers.from_dict(data)
-        if board_type == 'chess':
-            return ChessBoard.from_dict(data)
-        raise ValueError(f"Unknown board type '{board_type}'")
-
-
-class CharucoBoard(ChessBoard):
+class CharucoBoard(ChessBoard, type_name='charuco'):
 
     def __init__(self,
         rows: int,
@@ -319,7 +343,7 @@ class CharucoBoard(ChessBoard):
         )
 
 
-class AprilGrid(Versioned):
+class AprilGrid(CalibrationTarget, Versioned, type_name='aprilgrid'):
     """
     A grid of AprilTags (tag_spacing x tag_size apart), with small black squares at each junction of
     tag corners.
@@ -445,13 +469,6 @@ class AprilGrid(Versioned):
     @property
     def is_grid(self) -> bool:
         return self._object_points is self._grid_points
-
-    def same_pattern(self, other) -> bool:
-        """Whether it is the same board (apart from measured or refined points)."""
-        mine, theirs = self.to_dict(), other.to_dict()
-        mine.pop('points', None)
-        theirs.pop('points', None)
-        return mine == theirs
 
     @property
     def corner_points(self) -> np.ndarray:
@@ -582,9 +599,6 @@ class AprilGrid(Versioned):
         out.append('</svg>')
         return '\n'.join(out)
 
-    def copy(self):
-        return self.from_dict(self.to_dict())
-
     def to_dict(self) -> dict:
         d = {
             'type': 'aprilgrid',
@@ -612,13 +626,6 @@ class AprilGrid(Versioned):
             corner_squares=data.get('corner_squares', True),
             points=data.get('points')
         )
-
-    def save(self, path: Union[Path, str]):
-        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
-
-    @classmethod
-    def load(cls, path: Union[Path, str]):
-        return ChessBoard.load(path)
 
     @classmethod
     def from_kalibr(cls, path: Union[Path, str], scale: float = 1000.0) -> 'AprilGrid':
@@ -654,7 +661,7 @@ class AprilGrid(Versioned):
         )
 
 
-class Markers:
+class Markers(CalibrationTarget, type_name='markers'):
     """
     Single markers (ArUco or AprilTag) with no layout between them.
 
@@ -730,9 +737,6 @@ class Markers:
         from lucida.calibration.detectors import MarkerDetector
         return MarkerDetector(self, **kwargs)
 
-    def copy(self):
-        return self.from_dict(self.to_dict())
-
     def to_dict(self) -> dict:
         d = {
             'type': 'markers',
@@ -754,13 +758,6 @@ class Markers:
             border_bits=data.get('border_bits', 1),
             interior=data.get('interior', False)
         )
-
-    def save(self, path: Union[Path, str]):
-        Path(path).write_text(rtoml.dumps(self.to_dict()), encoding='utf-8')
-
-    @classmethod
-    def load(cls, path: Union[Path, str]):
-        return ChessBoard.load(path)
 
 
 ##

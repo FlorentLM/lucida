@@ -7,7 +7,7 @@ import numpy as np
 from alive_progress import alive_bar
 
 from lucida import Intrinsics
-from lucida.calibration import CharucoBoard, ChessBoard, Profile, offline
+from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, offline
 from lucida.cli import ensure_printable_output
 from lucida.utils import (
     format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, probe_video
@@ -40,7 +40,7 @@ def _load_board_at(path: Path, label: str):
             print(f"[ERROR] {path} not found either.")
             return None, None
     try:
-        return ChessBoard.load(path), path
+        return CalibrationTarget.load(path), path
     except Exception as e:
         print(f"[ERROR] Couldn't load board from {path}: {e}")
         return None, None
