@@ -1,7 +1,8 @@
+import logging
 import warnings
 import cv2
 import numpy as np
-from typing import Tuple, Optional, Union, Sequence
+from typing import TYPE_CHECKING, Tuple, Optional, Union, Sequence
 from dataclasses import dataclass, field
 from numpy.typing import ArrayLike
 from lucida.geometry import (
@@ -13,6 +14,14 @@ from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.detectors import Detection
 from lucida.calibration.pnp import solve_pnp, pnp_pose
+
+if TYPE_CHECKING:
+    from lucida.calibration.boards import ChessBoard
+    from lucida.calibration.profiles import Profile
+
+logger = logging.getLogger(__name__)
+
+MAX_RMS_BOARD = 0.9     # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
 
 
 @dataclass
@@ -485,31 +494,33 @@ def refine_camera(
 
 def refine_board(
         intrinsics: Sequence[Intrinsics],
-        board_points: ArrayLike,
+        board: 'ChessBoard',
         views: Sequence[Sequence[Detection]],
-        rms: float,
-        points_std: ArrayLike,
-        fixed: Sequence[str] = ()
-    ) -> Optional[Tuple[np.ndarray, float, float]]:
+        profile: 'Profile'
+    ) -> Optional[np.ndarray]:
     """
-    Board points from several cameras' views (cameras not linked).
+    Board points from several solved cameras' views (cameras not linked).
 
     Args:
         intrinsics: Each camera's intrinsics
         views: Each camera's views
-        rms: Typical RMS of the cameras' solves (px)
-        points_std: Standard dev of the board's points, per axis (same units)
-        fixed: Parameters to skip estimation for (pixel ratio always is)
 
     Returns:
-        (points, rms, rms with the given points), or None if it can't be solved
+        (N, 3) points, or None if the profile doesn't ask for it, they can't be solved, or are not clearly better
     """
-    model = intrinsics[0].distortion_model
-    if len(intrinsics) < 2 or any(i.distortion_model != model for i in intrinsics):
+
+    tolerance = profile.board.tolerance
+    flatness = profile.board.flatness
+    points_std = np.array([tolerance, tolerance, flatness]) / 100 * board.square_length
+
+    if not profile.board.across_cameras or len(intrinsics) < 2 or not points_std.any():
         return None
 
-    board_points = np.asarray(board_points, dtype=np.float64)
-    points_std = np.broadcast_to(np.asarray(points_std, dtype=np.float64), 3)
+    model = intrinsics[0].distortion_model
+    if any(i.distortion_model != model for i in intrinsics):
+        return None
+
+    board_points = np.asarray(board.object_points, dtype=np.float64)
 
     # Starting poses (omitting views PnP can't solve)
     kept = []
@@ -531,9 +542,9 @@ def refine_board(
     if sum(len(k) > 0 for k in kept) < 2:
         return None
 
-    fixed = fixed_intrinsics(fixed, model) | {'pixel_ratio'}
+    fixed = fixed_intrinsics(profile.fixed.monocular, model) | {'pixel_ratio'}
 
-    # rms gives the noise
+    rms = float(np.median([i.rms for i in intrinsics]))     # gives the noise
     rigid = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, np.zeros(3))[0]
     free = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, points_std)[0]
 
@@ -544,7 +555,13 @@ def refine_board(
     # Need to keep nominal board size (bigger board further away looks the same)
     points = normalize_board(points, board_points, level=points_std[2] > 0)[0]
 
-    return points, float(free['rms']), float(rigid['rms'])
+    rms, rms_given = float(free['rms']), float(rigid['rms'])
+    better = rms < MAX_RMS_BOARD * rms_given
+
+    logger.info(f"[refine_board] {len(intrinsics)} cameras: {rms_given:.3f} -> {rms:.3f} px"
+                f"{'' if better else ', no improvement: board unchanged'}.")
+
+    return points if better else None
 
 
 def calibrate_camera(

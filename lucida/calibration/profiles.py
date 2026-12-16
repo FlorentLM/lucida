@@ -88,6 +88,9 @@ class BoardSettings:
     # Same for their heights, for a board that is not flat (e.g. bent paper)
     flatness: float = 0.0     # % of a square. 0 = flat
 
+    # Also refine them from all the single-camera views together (slower), for cameras that can't do it alone
+    across_cameras: bool = False
+
 
 @dataclass
 class MonocularSettings:

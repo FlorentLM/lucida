@@ -9,7 +9,8 @@ import numpy as np
 
 from lucida import CameraRig, CameraModel, Extrinsics, Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.monocular import MonocularCalibrationTool, MAX_RMS_BOARD
+from lucida.calibration.monocular import MonocularCalibrationTool
+from lucida.calibration.intrinsics import refine_board
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.profiles import Profile
 from lucida.utils import MultiVideoCapture, match_strings, probe_video
@@ -303,32 +304,43 @@ def calibrate_intrinsics(
             logger.info("[calibrate_intrinsics] Interrupted, computing from samples collected so far.")
 
     ok = np.zeros(len(rig), dtype=bool)
+    accepted = np.zeros(len(rig), dtype=bool)
+    enough = np.array([tool.sample_count >= tool.min_samples for tool in tools])
+
     for i, tool in enumerate(tools):
-        if tool.sample_count >= tool.min_samples:
+
+        if enough[i]:
             # (the result can still be rejected by the plausibility guards)
             ok[i] = tool.compute_intrinsics(keep_samples=True) and rig[i].intrinsics.is_set
+            accepted[i] = tool.last_result_accepted
+
         else:
             logger.warning(f"[calibrate_intrinsics] {rig[i].name}: only {tool.sample_count} usable views "
                            f"(needs {tool.min_samples}).")
 
-        intr = rig[i].intrinsics
-        from_video = tool.last_result_accepted
+    # Refine the board with the cameras solved so far then solve them all again
+    solved = np.flatnonzero(accepted)
+    points = refine_board(
+        intrinsics=[rig[i].intrinsics for i in solved],
+        board=board,
+        views=[tools[i].samples for i in solved],
+        profile=tools[0].profile
+    )
 
-        # Nothing usable from the video and nothing to start from: rough estimate (untrusted)
-        if not from_video and not intr.is_set and tool.profile.monocular.fallback:
-            used = tool.fallback_intrinsics(allow_default=True)
+    if points is not None:
+        for i, tool in enumerate(tools):
+            if enough[i]:
+                tool.board_points = points
+                again = tool.compute_intrinsics(keep_samples=True) and rig[i].intrinsics.is_set
+                ok[i] = ok[i] or again
+                accepted[i] = accepted[i] or tool.last_result_accepted
 
-            if used is not None:
-                logger.warning(f"[calibrate_intrinsics] {rig[i].name}: no intrinsics from the video, using a "
-                               f"fallback estimate ({used}).")
-
-        # A rough starting guess (lens specs: no covariance, no rms) is checked against the board views
-        elif (not from_video and intr.is_set and intr.covariance is None and intr.rms is None
-                and not {'f', 'K'} & set(tool.profile.fixed.monocular)):
-            tool.check_focal_guess()
+    for i, tool in enumerate(tools):
+        if not accepted[i]:
+            tool.recover_intrinsics()
         tool.clear_samples()
 
-        if not ok[i] or not from_video:
+        if not ok[i] or not accepted[i]:
             if rig[i].intrinsics.is_set:
                 logger.warning(
                     f"[calibrate_intrinsics] No intrinsics from the video for camera '{rig[i].name}': "
@@ -407,6 +419,7 @@ def calibrate_extrinsics(
 
                     if detection.valid:
                         tool.register_detection(cam_idx, frame_idx, detection)
+
                 tool.flush(frame_idx)  # all cameras have been read for this frame
 
                 if on_progress is not None and frame_idx > 0 and (frame_idx // step) % 10 == 0:

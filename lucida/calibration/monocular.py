@@ -11,7 +11,8 @@ from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.detectors import Detection
 from lucida.calibration.coverage import CoverageMonitor
 from lucida.calibration.intrinsics import (
-    calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px, MAX_FOLD
+    calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
+    MAX_FOLD, MAX_RMS_BOARD
 )
 from lucida.core.commons import dist_coeffs_names
 from lucida.geometry.projective import undistort_to_norm
@@ -20,7 +21,6 @@ from lucida.geometry.projective import undistort_to_norm
 DEFAULT_FOV_DEG = 60.0              # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
 MAX_RMS_NOT_SQUARE = 0.8            # For 'auto' pixel ratio: not square pixels must reduce the RMS to this fraction
-MAX_RMS_BOARD = 0.9                 # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
 K3_MIN_SIGMAS = 5.0                 # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
@@ -471,6 +471,21 @@ class MonocularCalibrationTool:
 
         return focal_px([np.asarray(self.board_points)] * len(self._samples), [s.image_points for s in self._samples],
                         float(lens), float(pitch))
+
+    def recover_intrinsics(self) -> Optional[str]:
+        """
+        When the solves give nothing usable: rough estimate if there are no intrinsics,
+        or check of a starting guess.
+        """
+        intr = self.camera.intrinsics
+
+        if not intr.is_set:
+            return self.fallback_intrinsics() if self.profile.monocular.fallback else None
+
+        if intr.covariance is None and intr.rms is None and not {'f', 'K'} & set(self.profile.fixed.monocular):
+            return self.check_focal_guess()
+
+        return None
 
     def check_focal_guess(self) -> Optional[str]:
         """

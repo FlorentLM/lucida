@@ -12,6 +12,8 @@ pixel_ratio = "auto"
 tolerance = 1.0      # % of a square. 0 = exact
 # Same for their heights, for a board that is not flat (e.g. bent paper)
 flatness = 0.0       # % of a square. 0 = flat
+# Also refine using all single-camera views together (slower), for cameras that can't do it alone
+across_cameras = false
 
 [monocular]
 min_samples = 15
