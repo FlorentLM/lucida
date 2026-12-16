@@ -2,7 +2,7 @@ import cv2
 import numpy as np
 from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union
 from numpy.typing import ArrayLike
-from lucida.geometry import project_full, reprojection_metrics, compose_transform_matrix, undistort_points
+from lucida.geometry import project_full, reprojection_metrics, compose_transform_matrix, undistort_points, are_collinear
 
 if TYPE_CHECKING:
     from lucida.core.commons import DistortionModel
@@ -128,7 +128,8 @@ def solve_pnp(
         refine_method: Optional[Literal['VVS', 'LM', 'none']] = None,
         reject_outliers: bool = True,
         distortion_model: Union['DistortionModel', str] = 'standard',
-        always_ambiguity: bool = False
+        always_ambiguity: bool = False,
+        collinearity_tolerance: float = 0.2
     ) -> Tuple[bool, Optional[np.ndarray], Optional[dict]]:
     """
     The board's pose from its points (pnp_pose), with any distortion model and without the points too far off.
@@ -139,6 +140,7 @@ def solve_pnp(
         reject_outliers: Points that reproject further than 5 px and 5x the median are excluded and the pose solved
                          again, up to 3 times (keeps at least half the points)
         always_ambiguity: Return ambiguity for bent boards instead of NaN. Slightly slower.
+        collinearity_tolerance: Fails if the 3D points are this close to a line
 
     Returns:
         (success, 4x4 pose matrix, inliers metrics: reprojection metrics, 'inliers' mask, 'nb_outliers', 'ambiguity')
@@ -148,7 +150,7 @@ def solve_pnp(
     points2d = np.asarray(points2d, dtype=np.float64)
 
     K = np.asarray(K, dtype=np.float64)
-    D = np.asarray(D, dtype=np.float64) if D is not None else None
+    D = np.asarray(D, dtype=np.float64) if D is not None else np.zeros(4)
 
     if points3d.shape[-1] != 3 or points3d.ndim not in (2, 3) or points2d.shape[-1] != 2 or points2d.ndim not in (2, 3):
         raise ValueError(
@@ -164,7 +166,7 @@ def solve_pnp(
     if len(points3d) != len(points2d):
         raise ValueError(f"{len(points3d)} object points but {len(points2d)} image points.")
 
-    if len(points3d) < 4:
+    if len(points3d) < 4 or are_collinear(points3d, collinearity_tolerance):
         return False, None, None
 
     # OpenCV's PnP only takes polynomial models: a fisheye's points are undistorted first

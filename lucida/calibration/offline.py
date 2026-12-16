@@ -367,9 +367,6 @@ def calibrate_extrinsics(
     """
     # TODO: Maybe would be good to make sure videos order is correct
 
-    if trust_intrinsics is None:
-        trust_intrinsics = all(cam.intrinsics.covariance is not None for cam in rig)
-
     tool = MultiviewCalibrationTool(rig, board, anchor_cam=anchor, min_samples=min_samples, profile=profile)
     detector = board.get_detector()
     if min_coverage is None:

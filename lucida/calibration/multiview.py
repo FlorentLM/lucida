@@ -26,7 +26,7 @@ from lucida.geometry import (triangulate, reprojection_metrics, quaternion_avera
                              flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points, project_to_views,
-                             project_object_to_views, are_collinear)
+                             project_object_to_views)
 
 logger = logging.getLogger(__name__)
 
@@ -208,13 +208,10 @@ class MultiviewCalibrationTool:
             cam_idx: int,
             frame_idx: int,
             detection: Union[Detection, np.ndarray],
-            pose: Optional[Tuple[np.ndarray, float]] = None,
             min_area: Optional[float] = None    # % of weighted image area
         ) -> bool:
         """
         Registers a detection for a specific camera and frame.
-
-        pose: (T_o2c, rms in px) already solved for this detection, PnP of step 1 then skipped
 
         Behaviour:
             1. Solves PnP for this single view to verify geometry.
@@ -231,7 +228,7 @@ class MultiviewCalibrationTool:
         """
         # TODO: Maybe the register_detection methods (this one and the monocular one) should return more info than a bool
 
-        self._follow_focals()
+        self._follow_focals([cam_idx])
 
         if isinstance(detection, np.ndarray):
             detection = Detection(detection)
@@ -239,29 +236,19 @@ class MultiviewCalibrationTool:
         if not detection.valid or detection.nb_detected < 4:
             return False
 
-        # Fetch intrinsics from the Rig
         cam = self.rig[cam_idx]
+        object_points, image_points = detection.get_correspondences(self.calibration_board.object_points)
 
-        object_points_subset, image_points_subset = detection.get_correspondences(self.calibration_board.object_points)
-
-        if are_collinear(np.asarray(object_points_subset).reshape(-1, 3)):
+        ok, T_o2c, metrics = solve_pnp(
+            points3d=object_points,
+            points2d=image_points,
+            K=cam.K,
+            D=cam.D,
+            refine_method='VVS',
+            distortion_model=cam.distortion_model
+        )
+        if not ok:
             return False
-
-        if pose is None:
-            pose_success, T_o2c, errors_dict = solve_pnp(
-                points3d=object_points_subset,
-                points2d=image_points_subset,
-                K=cam.K,
-                D=cam.D,
-                refine_method='VVS',
-                distortion_model=cam.distortion_model
-            )
-
-            if not pose_success:
-                return False
-            rms = float(errors_dict['rms_euclidean'])
-        else:
-            T_o2c, rms = np.asarray(pose[0], dtype=np.float64), float(pose[1])
 
         self._current_frame_indices[cam_idx] = frame_idx
 
@@ -271,7 +258,7 @@ class MultiviewCalibrationTool:
             cam_index=cam_idx,
             T_o2c=T_o2c,
             detection=detection,
-            pnp_rms=rms
+            pnp_rms=float(metrics['rms_euclidean'])
         )
 
         self._min_new_area = min_area if min_area is not None else self.profile.multiview.min_area
@@ -395,6 +382,31 @@ class MultiviewCalibrationTool:
         tree = minimum_spanning_tree(-self._link_counts).tocoo()
         k = int(np.argmax(tree.data))
         return int(-tree.data[k]), (int(tree.row[k]), int(tree.col[k]))
+
+    @property
+    def missing(self) -> List[str]:
+        """
+        What is still needed before refinement.
+        """
+        names = np.array([cam.name for cam in self.rig])
+        unset = np.array([not cam.intrinsics.is_set for cam in self.rig])
+
+        missing = []
+        if unset.any():
+            missing.append(f"no intrinsics yet: {', '.join(names[unset])}")
+        if not self.positioned_mask.all():
+            missing.append(f"not placed yet: {', '.join(names[~self.positioned_mask])}")
+        if self.sample_count < self._min_samples:
+            missing.append(f"not enough samples ({self.sample_count}/{self._min_samples})")
+
+        if self._nb_cameras > 1:
+            strength, weakest = self.link_strength
+            if weakest is None:
+                missing.append(f"never see the board together: {' | '.join(', '.join(names[g]) for g in self.link_groups())}")
+            elif self._min_shared_samples > 0 and strength < self._protected_links:
+                missing.append(f"{' and '.join(names[list(weakest)])} share only {strength} samples "
+                               f"(protected_links = {self._protected_links})")
+        return missing
 
     def link_groups(self) -> List[List[int]]:
         """
@@ -594,12 +606,13 @@ class MultiviewCalibrationTool:
 
         return prior_cov_intr, prior_cov_extr
 
-    def refine(self, trust_intrinsics: bool = False, trust_extrinsics: bool = False) -> bool:
+    def refine(self, trust_intrinsics: Optional[bool] = None, trust_extrinsics: bool = False) -> bool:
         """
         Runs Bundle Adjustment.
 
         Args:
             trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior.
+                              Trusted by default if all cameras have a covariance.
             trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
 
         Returns:
@@ -608,32 +621,18 @@ class MultiviewCalibrationTool:
 
         self._follow_focals()
 
-        if not np.all(self.positioned_mask):
-            logger.error("[BA] Not all cameras are positioned yet.")
+        missing = self.missing
+        if missing:
+            logger.error(f"[BA] Cannot refine: {'; '.join(missing)}.")
             return False
 
-        if len(self._samples_stack) < self._min_samples:
-            logger.error(f"[BA] Not enough samples ({len(self._samples_stack)}/{self._min_samples}).")
-            return False
+        if trust_intrinsics is None:
+            trust_intrinsics = all(cam.intrinsics.covariance is not None for cam in self.rig)
 
-        # Groups of cameras that never see the board together have an undetermined relative pose
         if self._nb_cameras > 1:
             strength, weakest = self.link_strength
-            if strength == 0:
-                groups = [', '.join(self.rig.get_name(i) for i in g) for g in self.link_groups()]
-                logger.error(f"[BA] The samples do not link all the cameras: {' | '.join(groups)} never see "
-                             f"the board together.")
-                return False
-
-            a, b = (self.rig.get_name(i) for i in weakest)
-            if self._min_shared_samples > 0 and strength < self._protected_links:
-                logger.error(
-                    f"[BA] Cameras '{a}' and '{b}' share only {strength} samples (protected_links = "
-                    f"{self._protected_links}): their relative pose is not determined."
-                )
-                return False
-
             if strength < self._min_shared_samples:
+                a, b = (self.rig.get_name(i) for i in weakest)
                 logger.warning(f"[BA] Weakly linked cameras: '{a}' and '{b}' share only {strength} samples "
                                f"(min_shared_samples = {self._min_shared_samples}).")
 
@@ -1756,11 +1755,12 @@ class MultiviewCalibrationTool:
 
         return proj_points
 
-    def _follow_focals(self):
-        """Adapt the samples and camera poses to focal lengths that changed."""
+    def _follow_focals(self, cameras: Optional[List[int]] = None):
+        """Adapt the samples and camera poses to focal lengths that changed (default: all cameras)."""
 
         with self.rig.locked():
-            for c, cam in enumerate(self.rig):
+            for c in range(self._nb_cameras) if cameras is None else cameras:
+                cam = self.rig[c]
                 if not cam.intrinsics.is_set:
                     continue
 

@@ -386,7 +386,8 @@ class PointsCalibrationTool:
             points3d, points2d,
             K, D,
             refine_method='LM',
-            distortion_model=self.rig.distortion_model
+            distortion_model=self.rig.distortion_model,
+            collinearity_tolerance=0.0      # (a trajectory can be long and thin)
         )
         if not success:
             return None, np.inf
