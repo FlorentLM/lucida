@@ -9,7 +9,6 @@ from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.detectors import Detection
-from lucida.calibration.pnp import solve_pnp
 from lucida.calibration.coverage import CoverageMonitor
 from lucida.calibration.intrinsics import (
     calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px, MAX_FOLD
@@ -66,10 +65,6 @@ class MonocularCalibrationTool:
         # Board points used (possibly refined)
         self._board_points: Optional[np.ndarray] = None
 
-        # Current frame state
-        self._current_detection: Optional[Detection] = None
-        self._pose_valid: bool = False
-
         self.last_result_accepted: bool = False
         self.last_result_outdated: bool = False     # Discarded: intrinsics were modified during the solve
         self.last_focal_search: Optional[dict] = None
@@ -103,11 +98,9 @@ class MonocularCalibrationTool:
         self._min_new_area = min_area if min_area is not None else self.profile.monocular.min_area
 
         if detection.nb_detected < self._min_pts:
-            self._pose_valid = False
             return False
 
         detected_points = detection.detected_points
-        self._current_detection = detection
 
         predicted_gain = self.coverage_monitor.predict_gain(detected_points)
 
@@ -454,60 +447,14 @@ class MonocularCalibrationTool:
 
         return True
 
-    def estimate_pose(self) -> bool:
-        """Estimates camera pose for the current frame."""
-
-        if self._current_detection is None or not self.camera.intrinsics.is_set:
-            self._pose_valid = False
-            return False
-
-        points2d_clean = self._current_detection.detected_points
-        ids_clean = self._current_detection.detected_ids
-
-        if isinstance(self.calibration_board, CharucoBoard):
-            if self.calibration_board.to_opencv().checkCharucoCornersCollinear(ids_clean):
-                self._pose_valid = False
-                return False
-
-        object_points_subset, _ = self._current_detection.get_correspondences(self.board_points)
-
-        # Points are (1, N, 2) for solve_pnp's internal CV call
-        success, T_b2c, metrics_dict = solve_pnp(
-            points3d=object_points_subset,
-            points2d=points2d_clean,
-            K=self.camera.K,
-            D=self.camera.D,
-            refine_method='VVS',
-            distortion_model=self.camera.distortion_model
-        )
-
-        if success:
-            with self.camera.locked(), self.camera.extrinsics.locked():
-                self.camera.extrinsics.T = T_b2c
-                # specific quality for *this* frame's pose
-                self.camera.extrinsics.rms = metrics_dict.get('rms_euclidean')
-            self._pose_valid = True
-            return True
-
-        else:
-            self._pose_valid = False
-            return False
-
     def clear_intrinsics(self):
         """Resets intrinsics to the initial state."""
         self.camera.intrinsics = self._initial_intrinsics.copy()
 
-    def reproject(self, *args, **kwargs) -> Optional[np.ndarray]:
-        """
-        Reprojects the calibration board points onto the current frame.
-        """
-        if not self.camera.intrinsics.is_set or not self._pose_valid:
-            return None
-
-        # CameraModel.project takes world points, but in monocular pose estimation world frame = board frame
-        proj_points = self.camera.project(np.asarray(self.board_points))   # so these are just the object points
-
-        return proj_points
+    def resync(self):
+        """After the intrinsics or the board were replaced (e.g. loaded): they become the reference."""
+        self._initial_intrinsics = self.camera.intrinsics.copy()
+        self.board_points = None
 
     def _spec_focal(self) -> Optional[float]:
         """
@@ -705,19 +652,6 @@ class MonocularCalibrationTool:
         Returns: (height, width) integer array
         """
         return self.coverage_monitor.grid
-
-    ## TODO: Decide whether these are needed
-
-    @property
-    def pose_valid(self) -> bool:
-        return self._pose_valid
-
-    @property
-    def pose_rmse(self) -> float:
-        """RMSE for the pose estimation in the current frame."""
-        if not self._pose_valid:
-            return np.nan
-        return self.camera.extrinsics.rms or np.nan
 
     @property
     def intrinsics_rmse_per_view(self) -> np.ndarray:
