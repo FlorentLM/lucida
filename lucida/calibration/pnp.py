@@ -1,11 +1,13 @@
 import cv2
 import numpy as np
-from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union
+from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
 from numpy.typing import ArrayLike
 from lucida.geometry import project_full, reprojection_metrics, compose_transform_matrix, undistort_points, are_collinear
 
 if TYPE_CHECKING:
     from lucida.core.commons import DistortionModel
+    from lucida.core.intrinsics import Intrinsics
+    from lucida.calibration.detectors import Detection
 
 
 def _in_front(points3d, rvec, tvec) -> bool:
@@ -247,3 +249,37 @@ def solve_pnp(
     metrics['ambiguity'] = ambiguity
 
     return True, T, metrics
+
+
+def solve_poses(
+        intrinsics: 'Intrinsics',
+        board_points: np.ndarray,
+        views: Sequence['Detection'],
+        reject_outliers: bool = False
+    ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The board's pose in views of a camera with known intrinsics (i.e. pnp on each view separately).
+
+    Returns:
+        (N, 4, 4) pose matrices and (N,) RMS (px), NaN for the views that can't be solved
+    """
+
+    poses = np.full((len(views), 4, 4), np.nan)
+    rms = np.full(len(views), np.nan)
+
+    for i, view in enumerate(views):
+        obj, img = view.get_correspondences(board_points)
+
+        ok, T, metrics = solve_pnp(
+            points3d=obj,
+            points2d=img,
+            K=intrinsics.K,
+            D=intrinsics.D,
+            refine_method='VVS',
+            reject_outliers=reject_outliers,
+            distortion_model=intrinsics.distortion_model
+        )
+        if ok:
+            poses[i], rms[i] = T, metrics['rms_euclidean']
+
+    return poses, rms
