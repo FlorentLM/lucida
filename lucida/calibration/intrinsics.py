@@ -388,7 +388,7 @@ def _fit_views(
         visibility_mask=visible,
         distortion_model=intrinsics[0].distortion_model,
         fixed=fixed | {'extrinsics'} | (set() if points_std.any() else {'points'}),
-        settings=SolverSettings(edge_weight=1.0, outlier_scale=5.0 * noise),
+        settings=SolverSettings(edge_weight=1.0, outlier_scale=5.0 * noise, jacobian_mode='sparse'),
         bounds=DistortionBounds(k_radial=10.0, k_higher=10.0, p_tangential=1.0, s_prism=1.0, tilt=1.0),
         silent=True
     )
