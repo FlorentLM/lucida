@@ -301,7 +301,7 @@ def calibrate_intrinsics(
                     break
                 frame_idx += 1
         except KeyboardInterrupt:
-            logger.info("[calibrate_intrinsics] Interrupted, computing from samples collected so far.")
+            logger.info("[calibrate_intrinsics] Interrupted, using samples so far.")
 
     ok = np.zeros(len(rig), dtype=bool)
     accepted = np.zeros(len(rig), dtype=bool)
@@ -342,10 +342,7 @@ def calibrate_intrinsics(
 
         if not ok[i] or not accepted[i]:
             if rig[i].intrinsics.is_set:
-                logger.warning(
-                    f"[calibrate_intrinsics] No intrinsics from the video for camera '{rig[i].name}': "
-                    f"the extrinsics pass will start from its current (untrusted) intrinsics."
-                )
+                logger.warning(f"[calibrate_intrinsics] No intrinsics for '{rig[i].name}': keeping its starting ones.")
             else:
                 logger.error(f"[calibrate_intrinsics] No intrinsics for camera '{rig[i].name}'.")
 
@@ -438,7 +435,7 @@ def calibrate_extrinsics(
                 frame_idx += 1
 
         except KeyboardInterrupt:
-            logger.info('[calibrate_extrinsics] Interrupted, running BA on samples collected so far.')
+            logger.info('[calibrate_extrinsics] Interrupted, using samples so far.')
 
     tool.flush()
 

@@ -513,10 +513,7 @@ class MonocularCalibrationTool:
         verdict = 'kept'
         if not lo <= f_guess <= hi:
             logger.warning(
-                f"[{self.camera.name}] The starting focal length ({f_guess:.0f} px) does not fit the board "
-                f"views (they fit {lo:.0f} to " + (f"{hi:.0f} px" if np.isfinite(hi) else "any longer focal")
-                + f", best {r['f']:.0f} px): check the lens specs (focal length, pixel pitch, extension). "
-                f"Starting from {r['f']:.0f} px instead."
+                f"[{self.camera.name}] Lens specs look wrong: f = {f_guess:.0f} px, starting from {r['f']:.0f} px instead."
             )
 
             verdict = 'replaced'
@@ -571,14 +568,12 @@ class MonocularCalibrationTool:
             name, K, f = 'focal_search', r['K'], r['f']
 
             hfov = np.degrees(2 * np.arctan(w / 2.0 / f))
-            lo_fov = np.degrees(2 * np.arctan(w / 2.0 / r['f_range'][0]))
 
             logger.info(
                 f"[{self.camera.name}] Focal search: f = {f:.0f} px ({hfov:.1f}°), "
-                + (f"between {r['f_range'][0]:.0f} and {r['f_range'][1]:.0f} px" if r['bounded_above']
-                   else f"at least {r['f_range'][0]:.0f} px (field of view {lo_fov:.1f}° or less): "
-                        f"near-orthographic views: focal length only bounded from below")
-                + f" ({r['rms']:.2f} px)."
+                + (f"{r['f_range'][0]:.0f} to {r['f_range'][1]:.0f} px" if r['bounded_above']
+                   else f"at least {r['f_range'][0]:.0f} px")
+                + f" (RMS {r['rms']:.2f} px)."
             )
 
         elif allow_default:
@@ -606,10 +601,7 @@ class MonocularCalibrationTool:
                 if r['bounded_above']:
                     self.camera.intrinsics.stats['focal_range_max'] = float(r['f_range'][1])
 
-        logger.warning(
-            f"[{self.camera.name}] Using fallback intrinsics ({name}): f = {f:.0f} px, "
-            f"no distortion. Not trusted. Extrinsics pass will re-estimate them."
-        )
+        logger.warning(f"[{self.camera.name}] Using fallback intrinsics ({name}): f = {f:.0f} px.")
 
         return name
 

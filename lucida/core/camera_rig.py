@@ -101,11 +101,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         for i, cam in enumerate(input_cams):
             if id(cam) in seen_ids:
-                warnings.warn(
-                    f"Duplicate camera instance detected at index {i} (name='{cam.name}'). "
-                    "This instance has already been added to the rig and will be ignored.",
-                    UserWarning
-                )
+                warnings.warn(f"Duplicate camera instance ignored: '{cam.name}' (index {i}).", UserWarning)
                 continue
             seen_ids.add(id(cam))
 
@@ -895,7 +891,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             return read_only(self._F_matrix_cache)
 
         # If cache is disabled, users probably shouldn't be asking for the *whole* tensor...
-        warnings.warn("Computing full F-matrix tensor for large rig. This may be slow. It will not be kept in cache.")
+        warnings.warn("Computing all F-matrices for a large rig: slow, and not cached.")
         return fundamental_matrix(
             K_pair=(self._K_stack[:, None], self._K_stack[None, :]),
             T_w2c_pair=(self._T_stack[:, None], self._T_stack[None, :])
@@ -1285,10 +1281,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         for cam in self._cameras:
             # Uniformize implies identical hardware obviously. If resolution mismatch then f will be wrong. Warn.
             if cam.intrinsics.image_size != target_res:
-                warnings.warn(
-                    f"Camera '{cam.name}' resolution {cam.intrinsics.image_size} differs from "
-                    f"target {target_res}. Focal length (pixels) might be invalid after uniformization."
-                )
+                warnings.warn(f"'{cam.name}' is {cam.intrinsics.image_size}, not {target_res}: f (px) may be wrong.")
             cam.intrinsics.K = new_K
             cam.intrinsics.D = new_D
             cam.intrinsics.image_size = target_res
@@ -1497,8 +1490,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
 
         factor = self.uncertainty_factor(idx)
         if factor is None:
-            warnings.warn("The uncertainty of this calibration is not known: the uncertainty of the points only "
-                          "includes the noise of the observations.")
+            warnings.warn("Calibration uncertainty not known: only observation noise is included.")
 
         cov = point_covariance(
             X, self._T_stack[idx], self._K_stack[idx], self._D_stack[idx], self.distortion_model,

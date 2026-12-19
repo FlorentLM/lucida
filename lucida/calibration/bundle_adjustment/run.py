@@ -260,8 +260,7 @@ def run_bundle_adjustment(
         labels = layout.labels()
         clipped = ', '.join(f"{labels[j][1]} {labels[j][2]}={x0[j]:+.4f} -> [{lb[j]:g}, {ub[j]:g}]"
                             for j in out_of_bounds)
-        warnings.warn(f"[BA] Initial values outside the bounds were clipped: {clipped}. "
-                      f"Maybe the profile's [distortion_bounds] are too tight?")
+        warnings.warn(f"[BA] Initial values were clipped: {clipped}. [distortion_bounds] too tight?")
 
     x0 = np.clip(x0, lb, ub)
 
@@ -494,8 +493,7 @@ def run_bundle_adjustment(
     results['distortion_diagnostics'] = diagnostics
 
     if diagnostics:
-        warnings.warn(f"[BA] Distortion coefficient(s) close to their bounds: {', '.join(diagnostics)}. These "
-                      f"are either poorly observable, or the profile's [distortion_bounds] are too tight.")
+        warnings.warn(f"[BA] Distortion at its bounds: {', '.join(diagnostics)}.")
 
     # Distortion models that fold over observations: these points can't be undistorted.
     # (folding in image corners is generally fine)
@@ -522,10 +520,7 @@ def run_bundle_adjustment(
 
         folded = [f"cam {i}: {100 * f:.1f}%" for i, f in enumerate(observed) if f > MAX_FOLD]
         if folded:
-            warnings.warn(
-                f"[BA] The distortion model folds over some observations ({', '.join(folded)} of "
-                f"observed points can't be undistorted). This model is probably not adapted for the lens."
-            )
+            warnings.warn(f"[BA] Distortion model folds over observations ({', '.join(folded)}): wrong model?")
 
     except Exception as e:
         warnings.warn(f"[BA] Could not check where the distortion model is invertible: {e}")

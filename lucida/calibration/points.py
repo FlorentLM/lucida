@@ -138,10 +138,7 @@ class PointsCalibrationTool:
         # Two views near-affine: rotation / depth tradeoff (epilines are fine, metric depth is not)
         fov = np.degrees(2 * np.arctan(np.stack([cam.image_size for cam in self.rig])[:, 0] / (2 * K[:, 0, 0])))
         if C == 2 and not known_points and fov.max() < 10:
-            logger.warning(
-            f"[PointsTool] 2 cameras with a narrow FOV ({fov.max():.1f}°): their relative "
-            f"rotation and depth can be poorly determined. Use 3+ cameras for accurate 3D."
-        )
+            logger.warning(f"[PointsTool] Only 2 cameras with a narrow FOV ({fov.max():.1f}°): depth may be poor.")
 
         vis = np.isfinite(uv).all(axis=-1)  # (C, P, N)
 
@@ -218,10 +215,7 @@ class PointsCalibrationTool:
         median_error = float(np.median(np.where(np.isfinite(errors[vis]), errors[vis], np.inf)))
 
         if not median_error <= self._max_error:
-            logger.error(
-                f"[PointsTool] Rejected result: median reprojection error {median_error:.3g} px is above "
-                f"max_sample_rms ({self._max_error:.2f} px). Rig unchanged."
-            )
+            logger.error(f"[PointsTool] Rejected: median error {median_error:.3g} px > {self._max_error:.2f} px. Rig unchanged.")
             return False
 
         # Excluding obvious outliers (BA robust loss ignores them and so should the metrics)
@@ -229,10 +223,7 @@ class PointsCalibrationTool:
         outliers = vis & ~(errors <= max_error)
         if outliers.any():
             per_cam = ', '.join(f"'{cam.name}': {int(n)}" for cam, n in zip(self.rig, outliers.sum(axis=(1, 2))) if n)
-            logger.warning(
-                f"[PointsTool] {int(outliers.sum())} of {int(vis.sum())} observations are outliers "
-                f"(> {max_error:.1f} px), excluded from the metrics ({per_cam})."
-            )
+            logger.warning(f"[PointsTool] {int(outliers.sum())} of {int(vis.sum())} observations are outliers ({per_cam}).")
             vis = vis & ~outliers
 
         X = np.where(X_ok[..., None], X, np.nan)
@@ -246,7 +237,7 @@ class PointsCalibrationTool:
             lengths = lengths[np.isfinite(lengths)]
 
             if len(lengths) == 0 or not np.median(lengths) > 0:
-                logger.error("[PointsTool] No frame has both 'distance_pair' points: can't set the scale.")
+                logger.error("[PointsTool] No scale: no frame has both 'distance_pair' points.")
                 return False
 
             scale = known_distance / float(np.median(lengths))
@@ -492,12 +483,11 @@ class PointsCalibrationTool:
                     best, best_score = (T_w2c, a, b), score
 
         if best is None:
-            logger.error("[PointsTool] No seed pair positions all the cameras (too few points shared between them?).")
+            logger.error("[PointsTool] No seed pair: too few shared points?")
             return None
 
         T_w2c, a, b = best
-        logger.info(f"[PointsTool] Seed pair '{self.rig.get_name(a)}' / '{self.rig.get_name(b)}': "
-                    f"median reprojection error {best_score:.2f} px before refinement.")
+        logger.info(f"[PointsTool] Seed pair '{self.rig.get_name(a)}' / '{self.rig.get_name(b)}': {best_score:.2f} px.")
 
         return T_w2c, a
 
@@ -519,10 +509,7 @@ class PointsCalibrationTool:
 
             T, _ = self._solve_camera_pose(X[m], uv[nxt][m], K[nxt], D[nxt])
             if T is None:
-                logger.debug(
-                    f"[PointsTool] Could not position camera '{self.rig.get_name(nxt)}' "
-                    f"({int(m.sum())} points shared with the placed cameras)."
-                )
+                logger.debug(f"[PointsTool] Could not position '{self.rig.get_name(nxt)}' ({int(m.sum())} shared points).")
                 return None
 
             T_w2c[nxt] = T
@@ -618,10 +605,8 @@ class PointsCalibrationTool:
 
             if not np.all(f_std <= MAX_FOCAL_STD):
                 logger.warning(
-                    f"[PointsTool] Intrinsics not refined: without a prior, the points can't determine the focal "
-                    f"lengths (std dev " + ', '.join(f"'{cam.name}' {s:.1f}%" for cam, s in zip(self.rig, f_std))
-                    + f", max {MAX_FOCAL_STD:g}%). Points with more depth, or intrinsics with a covariance (from a "
-                    f"calibration board) would help."
+                    "[PointsTool] Intrinsics not refined: f undetermined ("
+                    + ', '.join(f"'{cam.name}' {s:.1f}%" for cam, s in zip(self.rig, f_std)) + ")."
                 )
                 results = {**fixed_results, 'intrinsics_refined': False}
 

@@ -554,8 +554,8 @@ def refine_board(
     try:
         rigid = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, np.zeros(3))[0]
         free = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, points_std)[0]
-    except np.linalg.LinAlgError as e:
-        logger.warning(f"[refine_board] Did not converge ({e}): board unchanged.")
+    except np.linalg.LinAlgError:
+        logger.warning("[refine_board] Did not converge: board unchanged.")
         return None
 
     points = np.asarray(free['object_points_opt'], dtype=np.float64)
@@ -568,8 +568,7 @@ def refine_board(
     rms, rms_given = float(free['rms']), float(rigid['rms'])
     better = rms < MAX_RMS_BOARD * rms_given
 
-    logger.info(f"[refine_board] {len(intrinsics)} cameras: {rms_given:.3f} -> {rms:.3f} px"
-                f"{'' if better else ', no improvement: board unchanged'}.")
+    logger.info(f"[refine_board] {rms_given:.3f} -> {rms:.3f} px{'' if better else ': board unchanged'}.")
 
     return points if better else None
 

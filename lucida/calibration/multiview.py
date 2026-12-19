@@ -140,11 +140,7 @@ class MultiviewCalibrationTool:
 
         needed = (self._nb_cameras - 1) * self._min_shared_samples
         if self._max_samples < needed:
-            logger.warning(
-                f"max_samples = {self._max_samples} is too small for {self._nb_cameras} cameras with "
-                f"min_shared_samples = {self._min_shared_samples} (needs about {needed}): "
-                f"some cameras may end up weakly linked."
-            )
+            logger.warning(f"max_samples = {self._max_samples} is too small for {self._nb_cameras} cameras (needs ~{needed}).")
 
         # Temporary attributes to run the BA
         self._ba_points2d: Optional[np.ndarray] = None
@@ -633,8 +629,7 @@ class MultiviewCalibrationTool:
             strength, weakest = self.link_strength
             if strength < self._min_shared_samples:
                 a, b = (self.rig.get_name(i) for i in weakest)
-                logger.warning(f"[BA] Weakly linked cameras: '{a}' and '{b}' share only {strength} samples "
-                               f"(min_shared_samples = {self._min_shared_samples}).")
+                logger.warning(f"[BA] Weakly linked: '{a}' and '{b}' share only {strength} samples.")
 
         logger.debug(f"[BA] Starting refinement with {len(self._samples_stack)} samples...")
 
@@ -672,7 +667,7 @@ class MultiviewCalibrationTool:
         while current_P >= self._min_samples:
             try:
                 if versions is not None and self._versions() != versions:
-                    return give_up("The rig was modified during the bundle adjustment.")
+                    return give_up("Rig modified during the BA.")
 
                 self._restore_state(snapshot)
                 self.rebase_to_anchor(best_anchor_idx)
@@ -767,9 +762,7 @@ class MultiviewCalibrationTool:
 
                 if not np.all(plausible):
                     bad = [self.rig.get_name(i) for i, ok in enumerate(np.atleast_1d(plausible)) if not ok]
-                    return give_up(f"Rejected result: implausible intrinsics vs. reference for {bad} "
-                                   f"(max_focal_ratio = {self.profile.sanity_checks.max_focal_ratio}, "
-                                   f"max_pp_drift = {self.profile.sanity_checks.max_pp_drift}%).")
+                    return give_up(f"Rejected: implausible intrinsics for {bad}.")
 
                 metrics = reprojection_metrics(
                     points_observed=self._ba_points2d,
@@ -791,35 +784,31 @@ class MultiviewCalibrationTool:
                 median_sample_rms = float(np.median(rms_per_sample))
 
                 if not np.isfinite(rms_final) or not (rms_final < rms_start or median_sample_rms < median_start):
-                    return give_up(f"Rejected result: reprojection RMS {rms_final:.2f} px is not better than "
-                                   f"the start ({rms_start:.2f} px).")
+                    return give_up(f"Rejected: RMS {rms_start:.2f} -> {rms_final:.2f} px.")
 
                 if not median_sample_rms <= self._max_sample_rms:
-                    return give_up(f"Rejected result: median sample reprojection RMS {median_sample_rms:.2f} px is "
-                                   f"above max_sample_rms ({self._max_sample_rms:.2f} px).")
+                    return give_up(f"Rejected: median sample RMS {median_sample_rms:.2f} px > {self._max_sample_rms:.2f} px.")
 
                 if prior_K is not None:
                     off = 100 * (np.asarray(current_K)[:, 0, 0] / prior_K[:, 0, 0] - 1)
                     tolerance = self.profile.multiview.lens_tolerance
                     level = logging.WARNING if np.abs(off).max() > 3 * tolerance else logging.INFO
 
-                    logger.log(level, "[BA] Focal lengths vs. the lens prediction: " + ', '.join(
+                    logger.log(level, "[BA] f vs. lens specs: " + ', '.join(
                         f"{self.rig.get_name(i)} {o:+.1f}%" for i, o in enumerate(off))
-                        + (f". More than 3x lens_tolerance ({tolerance:g}%): check the lens focal length, the pixel "
-                           f"pitch, and that the board is in mm." if level == logging.WARNING else "."))
+                        + (". Wrong specs?" if level == logging.WARNING else "."))
 
                 nb_off = int(np.sum(~(rms_per_sample <= self._max_sample_rms)))
                 logger.info(
-                    f"[BA] Reprojection RMS {rms_start:.2f} px -> {rms_final:.2f} px "
-                    f"(median sample {median_sample_rms:.2f} px, {nb_off} of {len(rms_per_sample)} samples "
-                    f"above max_sample_rms)."
+                    f"[BA] RMS {rms_start:.2f} -> {rms_final:.2f} px (median sample {median_sample_rms:.2f} px, "
+                    f"{nb_off} of {len(rms_per_sample)} bad)."
                 )
 
 
                 with self.rig.locked():
 
                     if self._versions() != versions:
-                        return give_up("The rig was modified during the bundle adjustment: result discarded.")
+                        return give_up("Rig modified during the BA.")
 
                     self._apply_results(
                         K_stack=current_K,
@@ -878,7 +867,7 @@ class MultiviewCalibrationTool:
             except RuntimeError as e:
                 return give_up(str(e))
 
-        return give_up(f"Not enough memory for the bundle adjustment, even with {self._min_samples} samples.")
+        return give_up(f"Not enough memory, even with {self._min_samples} samples.")
 
     def _fit_focus(self, T_w2c: np.ndarray, T_o2w: np.ndarray, residuals: np.ndarray):
         """
@@ -1003,10 +992,7 @@ class MultiviewCalibrationTool:
             if 'lens_focal' in params and prior_K is None and prior_intr is None:
                 params = tuple('f' if n == 'lens_focal' else n for n in params)
 
-                logger.warning(
-                    f"[BA] {label}: No lens specs or trusted intrinsics: "
-                    f"cameras sharing 'lens_focal' get the same f in px."
-                )
+                logger.warning(f"[BA] {label}: no lens specs, cameras sharing 'lens_focal' get the same f in px.")
 
             shared.append((params, None if entry['cameras'] is None else [names.index(n) for n in entry['cameras']]))
 
@@ -1136,9 +1122,7 @@ class MultiviewCalibrationTool:
 
                 moved = np.linalg.norm(refined['object_points_opt'] - nominal, axis=-1)
                 logger.info(
-                    f"[BA] {label}: board points refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a "
-                    f"square RMS (max {100 * moved.max() / square:.2f}%, was {100 * (1 / scale - 1):+.3f}%), "
-                    f"{100 * np.abs(points[:, 2]).max() / square:.2f}% off its plane, "
+                    f"[BA] {label}: board refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a square, "
                     f"RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
                 )
                 refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))
@@ -1211,8 +1195,7 @@ class MultiviewCalibrationTool:
             logger.info(f"[BA] {label}: {model} model kept (BIC gain {gain:.0f} > {threshold:.0f}).")
             return full
 
-        logger.info(f"[BA] {label}: simple model kept, other {model} coefficients at 0 "
-                    f"(BIC gain {gain:.0f} <= {threshold:.0f}).")
+        logger.info(f"[BA] {label}: simple model kept (BIC gain {gain:.0f} <= {threshold:.0f}).")
 
         simple = dict(simple, D_opt=D_padded)
 
@@ -1350,8 +1333,7 @@ class MultiviewCalibrationTool:
             iters=3
         )
         if not success:
-            logger.debug(f"[CONSENSUS_FAIL] Frame rejected. Could not find a consistent"
-                         f" object pose among {qt.shape[0]} views.")
+            logger.debug(f"[CONSENSUS_FAIL] No consistent object pose in {qt.shape[0]} views.")
             return None
 
         return compose_transform_matrix(vector_from_quaternion(q_avg), t_avg)
@@ -1687,12 +1669,10 @@ class MultiviewCalibrationTool:
         rms_consensus = float(np.median([self._sample_object_pose(s, consensus)[1] for s in samples]))
 
         if not rms_consensus < rms_current:
-            logger.debug(f"[BA] Keeping online camera poses as starting point "
-                         f"(median sample RMS {rms_current:.2f} px, consensus poses {rms_consensus:.2f} px).")
+            logger.debug(f"[BA] Starting from online poses ({rms_current:.2f} px, consensus {rms_consensus:.2f} px).")
             return False
 
-        logger.info(f"[BA] Starting from consensus camera poses ({len(samples)} samples, "
-                    f"median sample RMS {rms_consensus:.2f} px, online poses {rms_current:.2f} px).")
+        logger.info(f"[BA] Starting from consensus poses ({rms_consensus:.2f} px, online {rms_current:.2f} px).")
 
         with self.rig.locked():
             for cam_idx in range(self._nb_cameras):

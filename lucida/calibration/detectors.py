@@ -374,7 +374,7 @@ class ChessboardDetector(Detector):
             bend = self._bend(chessboard_points)
             if bend > self._max_bend:
                 # Blurred or inconsistent corners: worse than no sample
-                logger.debug(f'[ChessboardDetector] Board rejected: {bend:.2f} px off smooth rows and columns')
+                logger.debug(f'[ChessboardDetector] Board rejected: {bend:.2f} px off smooth')
                 return Detection(image_points=self._empty(), valid=False)
 
             if refine_points in (True, 'edges'):
