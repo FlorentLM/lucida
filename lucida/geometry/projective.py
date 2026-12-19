@@ -999,11 +999,12 @@ def refine_poses(
         points_norm: np.ndarray,
         weights: Optional[np.ndarray] = None,
         focal: Optional[np.ndarray] = None,
-        iterations: int = 5
+        iterations: int = 5,
+        T_w2c: Optional[np.ndarray] = None
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Refine object poses by minimising the reprojection error of their points (a few Gauss-Newton steps per pose,
-    points fixed).
+    points fixed), in one camera, or in several fixed cameras together if 'T_w2c' is given.
 
     The error is measured in undistorted coordinates: normalised coordinates, or pixels if 'focal' is given
     (the lens distortion's local stretch is ignored)
@@ -1015,6 +1016,8 @@ def refine_poses(
         weights: Optional confidence weights (..., N)
         focal: Optional focal lengths (..., 2): fx, fy
         iterations: Number of Gauss-Newton steps
+        T_w2c: Optional world-to-camera transforms (C, 4, 4). The poses are then object-to-world, and the observations
+               (C, ..., N, 2), weights (C, ..., N) and focal lengths (C, 2) start with the cameras
 
     Returns:
         Best poses found (..., 4, 4) and their RMS
@@ -1023,7 +1026,15 @@ def refine_poses(
     w, x = finite_weights(points_norm, weights=weights)
     focal = np.ones(2) if focal is None else np.asarray(focal)
 
-    batch = np.broadcast_shapes(T_o2c.shape[:-2], x.shape[:-2], focal.shape[:-1])
+    if T_w2c is None:
+        T_w2c, w, x, focal = np.eye(4)[None], w[None], x[None], focal[None]
+    else:
+        focal = align_batch_dims(x.ndim - 2, focal, 1)
+
+    T_w2c = align_batch_dims(x.ndim - 2, T_w2c, 2)      # (C, ..., 4, 4)
+    R_w2c, t_w2c = T_w2c[..., :3, :3], T_w2c[..., None, :3, 3]
+
+    batch = np.broadcast_shapes(T_o2c.shape[:-2], x.shape[1:-2], focal.shape[1:-1])
     scale = np.sqrt(w)[..., None] * focal[..., None, :]
 
     # Rotations around the centre of the points
@@ -1035,10 +1046,10 @@ def refine_poses(
     t = np.broadcast_to(T_o2c[..., :3, 3] + T_o2c[..., :3, :3] @ centre, batch + (3,))
 
     def project(R, t):
-        Xc = X @ np.swapaxes(R, -1, -2) + t[..., None, :]
-        z = np.where(Xc[..., 2] > _tiny, Xc[..., 2], np.nan)
+        Xc = (X @ np.swapaxes(R, -1, -2) + t[..., None, :]) @ np.swapaxes(R_w2c, -1, -2) + t_w2c
+        z = np.where(Xc[..., 2] > _tiny, Xc[..., 2], np.where(w > 0, np.nan, 1.0))      # (can be behind if not seen)
         r = (Xc[..., :2] / z[..., None] - x) * scale
-        return Xc, z, r, np.nan_to_num((r ** 2).sum(axis=(-1, -2)), nan=np.inf)
+        return Xc, z, r, np.nan_to_num((r ** 2).sum(axis=(0, -1, -2)), nan=np.inf)
 
     Xc, z, r, err = project(R, t)
     R_best, t_best, best = R, t, err
@@ -1050,11 +1061,11 @@ def refine_poses(
         J = np.stack([
             np.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
             np.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)
-        ], axis=-2) * scale[..., None]
+        ], axis=-2) * scale[..., None] @ R_w2c[..., None, :, :]
 
-        J = np.concatenate([-(J @ R[..., None, :, :]) @ X_skew, J], axis=-1)     # (..., N, 2, 6)
+        J = np.concatenate([-(J @ R[..., None, :, :]) @ X_skew, J], axis=-1)     # (C, ..., N, 2, 6)
 
-        step = gauss_newton(J.reshape(batch + (-1, 6)), r.reshape(batch + (-1,)))
+        step = gauss_newton(np.moveaxis(J, 0, -4).reshape(batch + (-1, 6)), np.moveaxis(r, 0, -3).reshape(batch + (-1,)))
         R, t = R @ rotation_matrix(-step[..., :3]), t - step[..., 3:]
 
         Xc, z, r, err = project(R, t)
@@ -1068,7 +1079,7 @@ def refine_poses(
     T[..., :3, 3] = t_best - R_best @ centre
     T[..., 3, 3] = 1.0
 
-    return T, np.sqrt(best / w.sum(axis=-1))
+    return T, np.sqrt(best / w.sum(axis=(0, -1)))
 
 
 def triangulate(
