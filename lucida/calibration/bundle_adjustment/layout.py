@@ -524,15 +524,17 @@ class ParameterLayout:
     def step_basis(self, x: np.ndarray, cameras_poses: np.ndarray) -> Optional[csr_matrix]:
         """
         Basis of the solver's steps where f and distance are decoupled.
-        Origin camera doesn't move.
+        Origin camera doesn't move: object poses, points in world coordinates, and other cameras do.
         """
 
         f_free = [j for j, i in enumerate(self.k_free) if self.k_names[i] in ('f', 'fx', 'fy')]
-        if not f_free or 'extrinsics' not in self or 'object_poses' not in self:
+        scene_block = next((name for name in ('object_poses', 'object_points') if name in self), None)
+        if not f_free or 'extrinsics' not in self or scene_block is None:
             return None
 
-        start = self.blocks['object_poses'].start + 3 * self.nb_frames
-        objects = np.arange(start, start + 3 * self.nb_frames).reshape(-1, 3)
+        b = self.blocks[scene_block]
+        start = b.start + 3 * self.nb_frames if scene_block == 'object_poses' else b.start
+        objects = np.arange(start, b.stop).reshape(-1, 3)
 
         extr = {c: self.extrinsics_indices(k) for k, c in enumerate(self.optim_cams)}
         scene = x[objects].mean(axis=0)
