@@ -252,10 +252,7 @@ class MonocularCalibrationTool:
                 drop_k3 = bool(0 < abs(k3) < K3_MIN_SIGMAS * k3_std)
 
             if drop_k3:
-                logger.info(
-                    f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f} is not determined by "
-                    f"the views: solved again without it."
-                )
+                logger.info(f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f}: not determined, dropped.")
                 res = calibrate_camera(start, points3d, self._samples, fixed=fixed_start | {'k3'})
 
             if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
@@ -296,9 +293,7 @@ class MonocularCalibrationTool:
                 if free.success and free.rms_euclidean < MAX_RMS_NOT_SQUARE * refined.rms_euclidean:
                     refined, ratio = free, None
                     logger.warning(
-                        f"[{self.camera.name}] The pixels do not look square: fx / fy = "
-                        f"{refined.intrinsics.pixel_ratio:.4f}. If they are, check that the images are not resized, "
-                        f"and the size of the board. Set pixel_ratio in the profile to avoid this check."
+                        f"[{self.camera.name}] Pixels do not look square: fx / fy = {refined.intrinsics.pixel_ratio:.4f}."
                     )
 
 
@@ -308,22 +303,21 @@ class MonocularCalibrationTool:
 
                 if rigid.success and not refined.rms_euclidean < MAX_RMS_BOARD * rigid.rms_euclidean:
                     logger.info(
-                        f"[{self.camera.name}] Discarding board refinement (no clear RMS improvement: "
-                        f"{rigid.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px)."
+                        f"[{self.camera.name}] Board unchanged: RMS {rigid.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
                     )
                     refined = rigid
 
                 else:
                     moved = 100 * np.linalg.norm(refined.board_points - points3d, axis=-1) / self.calibration_board.square_length
                     logger.info(
-                        f"[{self.camera.name}] Board points refined by {np.sqrt(np.mean(moved ** 2)):.2f}% of a square RMS "
-                        f"(max {moved.max():.2f}%), RMS {calib_results.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
+                        f"[{self.camera.name}] Board refined by {np.sqrt(np.mean(moved ** 2)):.2f}% of a square, "
+                        f"RMS {calib_results.rms_euclidean:.3f} -> {refined.rms_euclidean:.3f} px."
                     )
 
             if refined.success:
                 calib_results = refined
             else:
-                logger.warning(f"[{self.camera.name}] Refinement failed ({refined.error_message}): keeping OpenCV's solution.")
+                logger.warning(f"[{self.camera.name}] Refinement failed: {refined.error_message}")
 
         if not calib_results.success:
             logger.warning(f"[{self.camera.name}] Intrinsics calibration failed: {calib_results.error_message}")
@@ -340,10 +334,7 @@ class MonocularCalibrationTool:
         # The search can't tell apart focals in a range that's too wide, so not a ref
         lo, hi = self._seed_range
         if reference is seed and seed is not None and not hi <= lo * checks.max_focal_ratio ** 2:
-            logger.info(
-                f"[{self.camera.name}] Focal search too vague to check against ({lo:.0f} to {hi:.0f} px): "
-                f"field of view check only."
-            )
+            logger.info(f"[{self.camera.name}] Focal search too vague ({lo:.0f} to {hi:.0f} px): only checking FOV.")
             reference = None
 
         if spec_f is not None:
@@ -355,11 +346,7 @@ class MonocularCalibrationTool:
             hfov = new.fov[0]
 
             if not hfov <= MAX_HFOV_UNREFERENCED_DEG:
-                logger.warning(
-                    f"[{self.camera.name}] Rejected new intrinsics: horizontal FOV {hfov:.0f}° "
-                    f"(f = {new.f:.0f} px) is beyond what the "
-                    f"'{self.camera.distortion_model}' model represents."
-                )
+                logger.warning(f"[{self.camera.name}] Rejected: FOV {hfov:.0f}° too wide for '{self.camera.distortion_model}'.")
                 update = False
 
         if update and reference is not None:
@@ -377,9 +364,7 @@ class MonocularCalibrationTool:
                             else 'reference' if self._initial_intrinsics.is_set else 'focal search')
 
                 logger.warning(
-                    f"[{self.camera.name}] Rejected new intrinsics: implausible vs. {ref_name} "
-                    f"(f = {new.f:.0f} vs {reference.f:.0f} px, "
-                    f"max_focal_ratio = {checks.max_focal_ratio}, max_pp_drift = {checks.max_pp_drift}%)."
+                    f"[{self.camera.name}] Rejected: f = {new.f:.0f} px implausible vs. {ref_name} ({reference.f:.0f} px)."
                 )
                 update = False
 
@@ -388,10 +373,7 @@ class MonocularCalibrationTool:
             focal_std = 100 * float(np.max(new.std_err[:2] / (new.fx, new.fy)))
 
             if not focal_std <= checks.max_focal_std:
-                logger.warning(
-                    f"[{self.camera.name}] Rejected new intrinsics: undetermined focal length "
-                    f"(std dev {focal_std:.0f}% > max_focal_std = {checks.max_focal_std}%)."
-                )
+                logger.warning(f"[{self.camera.name}] Rejected: f undetermined (std dev {focal_std:.0f}%).")
                 update = False
 
         if update:
@@ -436,11 +418,7 @@ class MonocularCalibrationTool:
                 folded = float(np.mean(~np.isfinite(norm).all(axis=-1)))
 
                 if folded > MAX_FOLD:
-                    logger.warning(
-                        f"[{self.camera.name}] The distortion model folds over some observations "
-                        f"({100 * folded:.1f}% of detected points can't be undistorted). "
-                        f"This model is probably not adapted for the lens."
-                    )
+                    logger.warning(f"[{self.camera.name}] Distortion model folds over {100 * folded:.1f}% of points: wrong model?")
 
         if not keep_samples:
             self.clear_samples()
