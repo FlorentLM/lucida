@@ -1,3 +1,4 @@
+import warnings
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, Union, Any, Tuple, Dict, Type
@@ -71,6 +72,9 @@ class ChessBoard(CalibrationTarget, Versioned, type_name='chess'):
 
         if rows < 2 or cols < 2:
             raise ValueError(f"{type(self).__name__} must be least 2x2 squares.")
+
+        if type(self) is ChessBoard and (rows + cols) % 2 == 0:
+            warnings.warn(f"{rows}x{cols} chessboard looks the same upside down: prefer odd rows + cols, or ChArUco.")
 
         self.rows = rows
         self.cols = cols
