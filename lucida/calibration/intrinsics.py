@@ -447,15 +447,18 @@ def refine_camera(
     """
     fixed = fixed_intrinsics(fixed, intrinsics.distortion_model)
 
-    ba, observed, visible = _fit_views(
-        intrinsics=[intrinsics],
-        board_points=np.asarray(board_points),
-        views=[views],
-        poses=[poses],
-        rms=rms,
-        fixed=fixed,
-        points_std=np.broadcast_to(np.asarray(points_std, dtype=np.float64), 3)
-    )
+    try:
+        ba, observed, visible = _fit_views(
+            intrinsics=[intrinsics],
+            board_points=np.asarray(board_points),
+            views=[views],
+            poses=[poses],
+            rms=rms,
+            fixed=fixed,
+            points_std=np.broadcast_to(np.asarray(points_std, dtype=np.float64), 3)
+        )
+    except np.linalg.LinAlgError as e:
+        return CalibrateCameraResult(success=False, error_message=f"The bundle adjustment did not converge ({e}).")
 
     names = ['f', 'f', 'cx', 'cy', *dist_coeffs_names(intrinsics.distortion_model)]
 
@@ -481,6 +484,9 @@ def refine_camera(
     )
 
     sq = np.sum((observed - np.asarray(reprojected))[0] ** 2, axis=-1) * visible[0]
+
+    if not np.isfinite(sq).all():   # (board behind the camera)
+        return CalibrateCameraResult(success=False, error_message="The bundle adjustment did not converge.")
 
     return CalibrateCameraResult(
         success=True,
