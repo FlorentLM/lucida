@@ -551,8 +551,12 @@ def refine_board(
     fixed = fixed_intrinsics(profile.fixed.monocular, model) | {'pixel_ratio'}
 
     rms = float(np.median([i.rms for i in intrinsics]))     # gives the noise
-    rigid = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, np.zeros(3))[0]
-    free = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, points_std)[0]
+    try:
+        rigid = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, np.zeros(3))[0]
+        free = _fit_views(intrinsics, board_points, kept, poses, rms, fixed, points_std)[0]
+    except np.linalg.LinAlgError as e:
+        logger.warning(f"[refine_board] Did not converge ({e}): board unchanged.")
+        return None
 
     points = np.asarray(free['object_points_opt'], dtype=np.float64)
     if not (np.isfinite(points).all() and np.isfinite([rigid['rms'], free['rms']]).all()):
