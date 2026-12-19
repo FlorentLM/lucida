@@ -433,6 +433,7 @@ def sparse_least_squares(
     status, mu, nu = None, None, 2.0
     J = H = g = free = B = None
     need_linearisation = True
+    stopped = None
 
     while status is None:
 
@@ -475,7 +476,7 @@ def sparse_least_squares(
                 break
 
         if nfev >= max_nfev:
-            status = 0
+            status = stopped or 0
             break
 
         idx = np.nonzero(free)[0]
@@ -524,10 +525,17 @@ def sparse_least_squares(
             xtol_reached = step_norm < tolerance * (tolerance + x_norm)
             if ftol_reached or xtol_reached:
                 status = 4 if (ftol_reached and xtol_reached) else (2 if ftol_reached else 3)
+            if actual >= tolerance * cost:
+                stopped = None
         else:
             mu, nu = mu * nu, nu * 2.0
             if step_norm < tolerance * (tolerance + x_norm) or not np.isfinite(mu):
                 status = 3
+
+        if status is not None and stopped is None:
+            # Damped steps gain nothing along a flat valley, that's not convergence
+            status, stopped = None, status
+            mu, nu = 1e-11 * max(float(H_step.diagonal().max()), 1e-12), 2.0
 
     messages = {
         0: 'The maximum number of function evaluations is exceeded.',
