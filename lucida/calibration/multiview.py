@@ -233,7 +233,7 @@ class MultiviewCalibrationTool:
             return False
 
         cam = self.rig[cam_idx]
-        object_points, image_points = detection.get_correspondences(self.calibration_board.object_points)
+        object_points, image_points = detection.get_correspondences(self._object_points)
 
         ok, T_o2c, metrics = solve_pnp(
             points3d=object_points,
