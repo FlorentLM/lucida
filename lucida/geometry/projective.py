@@ -11,6 +11,7 @@ from typing import Tuple, Union, Optional
 import cv2
 import numpy as np
 from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, finite_weights, gauss_newton, _tiny
+from .rotations import rotation_matrix
 from .transforms import invert_intrinsics
 
 
@@ -990,6 +991,84 @@ def refine_triangulation(
     improved = (project(X)[2] ** 2).sum(axis=(0, 2)) <= (project(X_init)[2] ** 2).sum(axis=(0, 2))
     X = np.where((improved & finite)[:, None], X, X0)
     return X.reshape(points3d.shape)
+
+
+def refine_poses(
+        T_o2c: np.ndarray,
+        object_points: np.ndarray,
+        points_norm: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        focal: Optional[np.ndarray] = None,
+        iterations: int = 5
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Refine object poses by minimising the reprojection error of their points (a few Gauss-Newton steps per pose,
+    points fixed).
+
+    The error is measured in undistorted coordinates: normalised coordinates, or pixels if 'focal' is given
+    (the lens distortion's local stretch is ignored)
+
+    Args:
+        T_o2c: Initial object-to-camera transforms (..., 4, 4)
+        object_points: Points in object coordinates (N, 3)
+        points_norm: Normalised 2D observations (..., N, 2). NaN when missing
+        weights: Optional confidence weights (..., N)
+        focal: Optional focal lengths (..., 2): fx, fy
+        iterations: Number of Gauss-Newton steps
+
+    Returns:
+        Best poses found (..., 4, 4) and their RMS
+    """
+
+    w, x = finite_weights(points_norm, weights=weights)
+    focal = np.ones(2) if focal is None else np.asarray(focal)
+
+    batch = np.broadcast_shapes(T_o2c.shape[:-2], x.shape[:-2], focal.shape[:-1])
+    scale = np.sqrt(w)[..., None] * focal[..., None, :]
+
+    # Rotations around the centre of the points
+    centre = object_points.mean(axis=0)
+    X = object_points - centre
+    X_skew = skew_symmetric(X)
+
+    R = np.broadcast_to(T_o2c[..., :3, :3], batch + (3, 3))
+    t = np.broadcast_to(T_o2c[..., :3, 3] + T_o2c[..., :3, :3] @ centre, batch + (3,))
+
+    def project(R, t):
+        Xc = X @ np.swapaxes(R, -1, -2) + t[..., None, :]
+        z = np.where(Xc[..., 2] > _tiny, Xc[..., 2], np.nan)
+        r = (Xc[..., :2] / z[..., None] - x) * scale
+        return Xc, z, r, np.nan_to_num((r ** 2).sum(axis=(-1, -2)), nan=np.inf)
+
+    Xc, z, r, err = project(R, t)
+    R_best, t_best, best = R, t, err
+
+    for _ in range(iterations):
+
+        zero = np.zeros_like(z)
+
+        J = np.stack([
+            np.stack([1.0 / z, zero, -Xc[..., 0] / z ** 2], axis=-1),
+            np.stack([zero, 1.0 / z, -Xc[..., 1] / z ** 2], axis=-1)
+        ], axis=-2) * scale[..., None]
+
+        J = np.concatenate([-(J @ R[..., None, :, :]) @ X_skew, J], axis=-1)     # (..., N, 2, 6)
+
+        step = gauss_newton(J.reshape(batch + (-1, 6)), r.reshape(batch + (-1,)))
+        R, t = R @ rotation_matrix(-step[..., :3]), t - step[..., 3:]
+
+        Xc, z, r, err = project(R, t)
+        better = err < best
+        R_best = np.where(better[..., None, None], R, R_best)
+        t_best = np.where(better[..., None], t, t_best)
+        best = np.where(better, err, best)
+
+    T = np.zeros(batch + (4, 4))
+    T[..., :3, :3] = R_best
+    T[..., :3, 3] = t_best - R_best @ centre
+    T[..., 3, 3] = 1.0
+
+    return T, np.sqrt(best / w.sum(axis=-1))
 
 
 def triangulate(
