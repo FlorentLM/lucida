@@ -8,12 +8,12 @@ from numpy.typing import ArrayLike
 from lucida.geometry import (
     project_full, project_object_to_views, compose_transform_matrix, transform_points, fit_plane, rotation_matrix
 )
-from lucida.geometry.projective import undistort_to_norm
+from lucida.geometry.projective import refine_poses, undistort_to_norm
 from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.detectors import Detection
-from lucida.calibration.pnp import solve_pnp, pnp_pose
+from lucida.calibration.pnp import solve_poses, pnp_pose
 
 if TYPE_CHECKING:
     from lucida.calibration.boards import ChessBoard
@@ -498,6 +498,116 @@ def refine_camera(
     )
 
 
+FOCAL_STD_MARGIN = 5.0  # Safety factor on the std dev of f (this std underestimates the real error)
+MAX_FOCAL_GAIN = 1.02   # Warn about the lens specs if other focals divide the reprojection error by this or more
+
+
+def holds_focal(
+        intrinsics: Intrinsics,
+        board_points: np.ndarray,
+        views: Sequence[Detection],
+        profile: 'Profile',
+        points_std: ArrayLike = 0.0
+    ) -> bool:
+    """
+    Decide whether to keep the focal length given by lens specs instead of estimating it from the views.
+
+    If the uncertainty is larger than the tolerance of the specs ('lens_tolerance' in the profiles),
+    the specs are more reliable and the focal length is held.
+
+    Args:
+        intrinsics: Intrinsics (with the focal length from the lens specs)
+        board_points: Board points (N, 3)
+        views: Detections of the board by this camera
+        points_std: Std dev of the board points (scalar or one per axis, 0 = exact)
+
+    Returns:
+        True to hold the focal length. Always False without lens specs or without a tolerance
+    """
+    tolerance = profile.multiview.lens_tolerance / 100
+
+    if not tolerance > 0 or None in (intrinsics.metadata.get('lens_focal'), intrinsics.metadata.get('pixel_pitch')):
+        return False
+
+    poses, rms = solve_poses(intrinsics, board_points, views)
+    solved = np.isfinite(rms)
+    if not solved.any():
+        return True
+
+    free = refine_camera(
+        intrinsics=intrinsics,
+        board_points=board_points,
+        views=[view for view, ok in zip(views, solved) if ok],
+        poses=poses[solved],
+        rms=float(np.sqrt(np.mean(rms[solved] ** 2))),
+        fixed=fixed_intrinsics(profile.fixed.monocular, intrinsics.distortion_model) | {'pixel_ratio'},
+        points_std=points_std
+    )
+    if not free.success:
+        return True
+
+    f_std = free.intrinsics.std_err[0] / free.intrinsics.fx
+    return not FOCAL_STD_MARGIN * f_std <= tolerance
+
+
+def check_focals(
+        intrinsics: Sequence[Intrinsics],
+        board_points: np.ndarray,
+        views: Sequence[Sequence[Detection]],
+        poses: Sequence[np.ndarray],
+        tolerance: float = 0.0
+    ) -> Tuple[float, float]:
+    """
+    Checks focal lengths against the views to detect wrong lens specs:
+    The cameras are tested together. Focal lengths are multiplied, from 0.5 to 2.
+    For each factor, board poses are refined and the reprojection error measured
+
+    Args:
+        intrinsics: Intrinsics of each camera, with the focal lengths to check
+        board_points: Board points (N, 3)
+        views: Detections of the board, for each camera
+        poses: Board poses in these views (V, 4, 4), for each camera
+        tolerance: Expected error on the given focal lengths (0.02 = 2%)
+
+    Returns:
+        scale: The factor with the lowest error (1.0 = the given focal lengths)
+        gain: How much lower the error is at this factor
+    """
+
+    scales = np.geomspace(0.5, 2.0, 41)
+    near = np.abs(np.log(scales)) <= np.log1p(tolerance) + 1e-9
+
+    curves = []
+    for intr, cam_views, T in zip(intrinsics, views, poses):
+        if not len(cam_views):
+            continue
+
+        uv = np.stack([v.image_points for v in cam_views]).astype(np.float64)
+        norm = np.asarray(undistort_to_norm(uv, intr.K, intr.D, intr.distortion_model))
+
+        # With f * s, a board s times further away has the same size in the image so we start from there
+        T = np.tile(T, (len(scales), 1, 1, 1))
+        T[..., 2, 3] *= scales[:, None]
+
+        curves.append(refine_poses(
+            T_o2c=T,
+            object_points=board_points,
+            points_norm=norm / scales[:, None, None, None],
+            focal=np.diag(intr.K)[:2] * scales[:, None, None]
+        )[1])
+
+    curves = np.concatenate(curves, axis=1)     # (scales, views)
+    curves = curves[:, np.isfinite(curves).all(axis=0)]
+    if not curves.size:
+        return 1.0, 1.0
+
+    # Errors < 0.02 px count as 0.02 px
+    error = np.exp(np.mean(np.log(np.maximum(curves, 0.02)), axis=1))
+    best = int(np.argmin(error))
+
+    return float(scales[best]), float(error[near].min() / error[best])
+
+
 def refine_board(
         intrinsics: Sequence[Intrinsics],
         board: 'ChessBoard',
@@ -532,23 +642,22 @@ def refine_board(
     kept = []
     poses = []
     for intr, cam_views in zip(intrinsics, views):
-        cam_kept = []
-        cam_poses = []
+        cam_poses, cam_rms = solve_poses(intr, board_points, cam_views, reject_outliers=True)
+        solved = np.isfinite(cam_rms)
 
-        for view in cam_views:
-            obj, img = view.get_correspondences(board_points)
-            ok, T, _ = solve_pnp(obj, img, intr.K, intr.D, refine_method='VVS', distortion_model=model)
-            if ok:
-                cam_kept.append(view)
-                cam_poses.append(T)
-
-        kept.append(cam_kept)
-        poses.append(np.array(cam_poses, dtype=np.float64).reshape(-1, 4, 4))
+        kept.append([view for view, ok in zip(cam_views, solved) if ok])
+        poses.append(cam_poses[solved])
 
     if sum(len(k) > 0 for k in kept) < 2:
         return None
 
     fixed = fixed_intrinsics(profile.fixed.monocular, model) | {'pixel_ratio'}
+    held = [
+        c for c, (intr, cam_views) in enumerate(zip(intrinsics, kept))
+            if holds_focal(intr, board_points, cam_views, profile, points_std)
+    ]
+    if held:
+        fixed |= {'f'}
 
     rms = float(np.median([i.rms for i in intrinsics]))     # gives the noise
     try:
@@ -569,6 +678,17 @@ def refine_board(
     better = rms < MAX_RMS_BOARD * rms_given
 
     logger.info(f"[refine_board] {rms_given:.3f} -> {rms:.3f} px{'' if better else ': board unchanged'}.")
+
+    if len(held) > 1:
+        scale, gain = check_focals(
+            intrinsics=[intrinsics[c] for c in held],
+            board_points=points if better else board_points,
+            views=[kept[c] for c in held],
+            poses=[poses[c] for c in held],
+            tolerance=3 * profile.multiview.lens_tolerance / 100
+        )
+        if gain > MAX_FOCAL_GAIN:
+            logger.warning(f"[refine_board] Lens specs look wrong: f {100 * (scale - 1):+.0f}% fits better.")
 
     return points if better else None
 

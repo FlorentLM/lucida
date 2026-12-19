@@ -10,9 +10,10 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.detectors import Detection
 from lucida.calibration.coverage import CoverageMonitor
+from lucida.calibration.pnp import solve_poses
 from lucida.calibration.intrinsics import (
-    calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
-    MAX_FOLD, MAX_RMS_BOARD
+    CalibrateCameraResult, calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
+    holds_focal, MAX_FOLD, MAX_RMS_BOARD
 )
 from lucida.core.commons import dist_coeffs_names
 from lucida.geometry.projective import undistort_to_norm
@@ -56,6 +57,7 @@ class MonocularCalibrationTool:
         self._min_new_area = -1.0
 
         self._min_pts = 6
+        self._focal_held = self.profile.multiview.lens_tolerance > 0     # until a solve tells
         self._min_samples = min_samples if min_samples is not None else self.profile.monocular.min_samples
         self._max_samples = max_samples if max_samples is not None else self.profile.monocular.max_samples
 
@@ -173,6 +175,23 @@ class MonocularCalibrationTool:
         # Guess from specs (focal / pixel pitch) is at infinity, f in px at magn M is (1 + M) times longer
         spec_f = self._spec_focal() if 'f' not in fixed else None
 
+        board = self.profile.board
+
+        points_std = np.array([board.tolerance, board.tolerance, board.flatness]) / 100 * self.calibration_board.square_length
+        if self._board_points is not None:
+            points_std = np.zeros(3)    # already refined
+
+        hold = False
+        if spec_f is not None:
+            start = self._initial_intrinsics.copy()
+            self.profile.fix_pixel_ratio(start)
+            start.f *= spec_f / float(start.f)
+            hold = holds_focal(start, points3d, self._samples, self.profile, points_std)
+
+        self._focal_held = hold
+        if hold:
+            fixed = fixed | {'f'}
+
         with self.camera.locked(), self.camera.intrinsics.locked():
             guess = self.camera.intrinsics.copy()
             has_guess = guess.is_set
@@ -185,6 +204,10 @@ class MonocularCalibrationTool:
                 )
                 self.camera.intrinsics.f *= spec_f / float(guess.f)
                 guess = self.camera.intrinsics.copy()
+
+            if hold:
+                self.profile.fix_pixel_ratio(guess)
+                guess.f *= spec_f / float(guess.f)      # (a bit different with each set of views)
 
             version = self.camera.intrinsics.version
 
@@ -240,6 +263,22 @@ class MonocularCalibrationTool:
             starts.append((start, fixed_fit - {'f'}))
 
         calib_results, no_k3 = None, False
+
+        if has_guess and fixed >= {'f', 'cx', 'cy', *dist_coeffs_names(guess.distortion_model)}:
+            # Nothing to calibrate, only the poses are unknown
+            poses, rms = solve_poses(guess, points3d, self._samples)
+
+            calib_results = CalibrateCameraResult(
+                success=bool(np.isfinite(rms).all()),
+                intrinsics=guess,
+                poses=poses,
+                board_points=points3d,
+                rms_euclidean=float(np.sqrt(np.average(rms ** 2, weights=[s.nb_detected for s in self._samples]))),
+                rms_per_view=rms,
+                error_message="Some views have no pose."
+            )
+            starts = []
+
         for start, fixed_start in starts:
             res = calibrate_camera(start, points3d, self._samples, fixed=fixed_start)
 
@@ -261,11 +300,6 @@ class MonocularCalibrationTool:
         # What OpenCV can't do: refine the printed board points and impose pixel shape
         if calib_results.success:
 
-            board = self.profile.board
-            points_std = np.array([board.tolerance, board.tolerance, board.flatness])
-            if self._board_points is not None:
-                points_std = np.zeros(3)    # already refined
-
             def refine(ratio, points_std=points_std):
                 intrinsics = calib_results.intrinsics.copy()
                 kept = fixed | {'k3'} if no_k3 else fixed
@@ -281,7 +315,7 @@ class MonocularCalibrationTool:
                     poses=calib_results.poses,
                     rms=calib_results.rms_euclidean,
                     fixed=kept,
-                    points_std=points_std / 100 * self.calibration_board.square_length
+                    points_std=points_std
                 )
 
             refined = refine(ratio)
@@ -392,7 +426,7 @@ class MonocularCalibrationTool:
 
                 # Diagonal (with fx fy together)
                 inflation = self.profile.monocular.std_inflation
-                if inflation > 0:
+                if inflation > 0 and new.covariance is not None:
                     cov = np.diag(np.diag(new.covariance))
                     cov[:2, :2] = new.covariance[:2, :2]
                     scale = np.where(np.diag(cov) != Intrinsics.placeholder_variance, inflation, 1.0)
@@ -456,6 +490,9 @@ class MonocularCalibrationTool:
         or check of a starting guess.
         """
         intr = self.camera.intrinsics
+
+        if self._focal_held and self._spec_focal() is not None:
+            return None
 
         if not intr.is_set:
             return self.fallback_intrinsics() if self.profile.monocular.fallback else None

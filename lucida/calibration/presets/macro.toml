@@ -41,6 +41,7 @@ max_depth_ratio = 2.0
 # Max reprojection RMS of a sample for online gate on new samples, and median sample after a BA
 max_sample_rms = 5.0       # px
 # Std dev around the focal lengths predicted from the lens specs (--focal, --pixel-pitch, board in mm), in %. 0 = no prediction
+# (a camera where views can't determine the focal length that well will keep the predicted one until the multiview pass)
 lens_tolerance = 2.0       # % of the focal length
 
 # Intrinsics that each pass does not estimate (they keep their starting values):
