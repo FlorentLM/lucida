@@ -1,8 +1,8 @@
 from typing import Tuple, Union
 import numpy as np
 from numpy.typing import ArrayLike
-from .rotations import rotation_matrix, matrix_from_axis_angle, flip_rotation_180, rotation_vector
-from .ops import homogenize
+from .rotations import rotation_matrix, matrix_from_axis_angle, rotation_vector
+from .ops import homogenize, normalize_vector
 
 
 def compose_transform_matrix(
@@ -324,32 +324,28 @@ def compose_transforms(
     return modifier @ pose
 
 
-def flip_transform_180(
+def mirror_transform(
         T_o2c: np.ndarray
 ) -> np.ndarray:
     """
-    Generates the ambiguous "flipped" transform solution often found in planar PnP problems.
-    This corresponds to a 180-degree rotation of the object around its own X-axis.
+    The other pose in which a flat object has (nearly) the same image (depth reversed along the line of sight).
+    This is the second solution of planar PnP.
 
     Args:
-        T_o2c: Original transform matrix (..., 4, 4)
+        T_o2c: Object-to-camera transforms (..., 4, 4), object's points at z = 0
 
     Returns:
-        T_alt: Flipped transform matrix (..., 4, 4)
+        Mirrored transforms (..., 4, 4)
     """
-    R = T_o2c[..., :3, :3]
-    t = T_o2c[..., :3, 3]
+    T_alt = np.array(T_o2c)
 
-    R_alt = flip_rotation_180(R)
+    R = T_alt[..., :3, :3]
+    sight = normalize_vector(T_alt[..., :3, 3])[..., None]
 
-    # Build output matrix
-    batch_shape = T_o2c.shape[:-2]
-    extmat = np.concatenate([R_alt, t[..., None]], axis=-1)
-    bottom_row = np.broadcast_to(
-        np.array([0., 0., 0., 1.], dtype=T_o2c.dtype),
-        batch_shape + (1, 4)
-    )
-    return np.concatenate([extmat, bottom_row], axis=-2)
+    # Reflection across the plane facing the camera and z reversed
+    T_alt[..., :3, :3] = (R - 2.0 * sight @ (np.swapaxes(sight, -1, -2) @ R)) * np.array([1.0, 1.0, -1.0], dtype=R.dtype)
+
+    return T_alt
 
 
 def lookat_matrix(

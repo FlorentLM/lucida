@@ -394,28 +394,3 @@ def apply_quaternion(
     v_rot_quat = multiply_quaternions(q, temp)
 
     return v_rot_quat[..., 1:]
-
-
-def flip_rotation_180(
-        R: np.ndarray
-) -> np.ndarray:
-    """
-    Generates the ambiguous "flipped" rotation matrix for a planar object.
-    This corresponds to a 180-degree rotation of the object around its own X-axis.
-
-    Args:
-        R: Original rotation matrix (..., 3, 3)
-
-    Returns:
-        R_alt: Flipped rotation matrix (..., 3, 3)
-
-    """
-
-    #                 [1, 0, 0]
-    # Flip matrix is  [0,-1, 0]
-    #                 [0, 0,-1]
-    diag = np.array([1.0, -1.0, -1.0], dtype=R.dtype)
-    R_flip = np.diag(diag)  # (3, 3)
-
-    # R_alt = R @ R_flip
-    return np.matmul(R, R_flip)

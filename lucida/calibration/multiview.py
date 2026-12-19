@@ -23,10 +23,11 @@ from lucida.calibration.focus import fit_focus, fit_blur_noise
 from lucida.calibration.coverage import CoverageMonitor
 from lucida.calibration.intrinsics import plausible_intrinsics, normalize_board, focal_px
 from lucida.geometry import (triangulate, reprojection_metrics, quaternion_average, average_qtposes,
-                             flip_transform_180, compose_transform_matrix, decompose_transform_matrix,
+                             compose_transform_matrix, decompose_transform_matrix,
                              quaternion_from_vector, quaternion_from_matrix, vector_from_quaternion,
                              invert_transform, quaternion_distance, transform_points, project_to_views,
-                             project_object_to_views)
+                             project_object_to_views, mirror_transform, refine_poses, undistort_to_norm,
+                             weighted_median)
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,9 @@ class MultiviewSample:
 
 # Relative focal length change above which a camera is repositioned
 MAX_FOCAL_JUMP = 0.05
+
+# Errors above this many times the median (and above the BA's default outlier scale) are outliers
+MAX_ERROR_RATIO = 5.0
 
 
 class MultiviewCalibrationTool:
@@ -122,7 +126,7 @@ class MultiviewCalibrationTool:
         # 3D object model (pushed to backend)
         self._object_points = np.asarray(calibration_board.object_points, dtype=np.float32)
 
-        # Object pose tracking (for 180 flip disambiguation)
+        # Object pose tracking
         self._current_object_pose: Optional[np.ndarray] = None  # latest object pose as a T mat, in o2w
         self._object_poses_stack = deque(maxlen=20)
 
@@ -438,17 +442,16 @@ class MultiviewCalibrationTool:
             return
 
         # Get votes for object-to-world (T_o2w)
-        T_c2w_known = self.rig.T_c2w[active_indices[is_known]]
-        T_o2c_known = sample.T_o2c[is_known]
+        T_c2w = self.rig.T_c2w[active_indices]
+        T_o2c = self._disambiguate_poses(sample, T_c2w, is_known)
 
-        T_o2w_votes = T_c2w_known @ T_o2c_known
-
-        # Consensus & disambiguation
-        T_o2w_votes = self._disambiguate_poses(T_o2w_votes, T_c2w_known, T_o2c_known)
-        T_o2w = self._consensus_poses(T_o2w_votes)
+        # Consensus
+        T_o2w = self._consensus_poses(T_c2w[is_known] @ T_o2c[is_known])
         if T_o2w is None:
             self._keep_if_linking(sample)
             return
+
+        sample.T_o2c = T_o2c
 
         # Calculate new camera extrinsics (T_c2w) based on agreed object pose
         T_c2o_detected = invert_transform(sample.T_o2c)
@@ -1081,6 +1084,30 @@ class MultiviewCalibrationTool:
                 **ba_args(model, self._continue_from(res), label, noise=noise_level(res))
             )
 
+        def solve_again(res: Dict, title: str, noise: float, object_poses=None, **extra) -> Tuple[bool, Dict]:
+
+            D = np.asarray(res['D_opt'], dtype=np.float64)
+            fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
+
+            start = self._continue_from(res)
+            if object_poses is not None:
+                start['object_poses'] = object_poses
+
+            args = {**ba_args(fit_model, start, title, noise=noise), **extra}
+            ok, new = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
+            new['D_opt'] = np.pad(new['D_opt'], ((0, 0), (0, D.shape[1] - new['D_opt'].shape[1])))
+
+            return ok, new
+
+        # What the robust loss ignored now that cameras are known
+        for _ in range(3):
+
+            object_poses = self._clean_ba_data(best[1])
+            if object_poses is None:
+                break
+
+            best = solve_again(best[1], f'{label} (cleaned samples)', noise_level(best[1]), object_poses)
+
         # A printed board is rarely the ideal grid so we refine them
         square = self.calibration_board.square_length
         board_tolerance = self.profile.board.tolerance / 100 * square
@@ -1088,17 +1115,23 @@ class MultiviewCalibrationTool:
 
         if board_tolerance > 0 or board_flatness > 0:
             res = best[1]
-            D = np.asarray(res['D_opt'], dtype=np.float64)
-            fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
             noise = noise_level(res)
 
-            args = ba_args(fit_model, self._continue_from(res), f'{label} (board)', noise=noise)
-            args.update(fixed=args['fixed'] - {'points'},
-                        object_points_std=np.array([board_tolerance, board_tolerance, board_flatness]) / noise)
-            ok, refined = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
+            board_args = dict(
+                title=f'{label} (board)',
+                noise=noise,
+                fixed=fixed - {'points'},
+                object_points_std=np.array([board_tolerance, board_tolerance, board_flatness]) / noise
+            )
+            ok, refined = solve_again(res, **board_args)
 
             if refined['rms'] < res['rms']:
-                # Board size is weakly constrained (a larger board further away looks the same),
+                # Errors of the nominal board can hide outliers
+                object_poses = self._clean_ba_data(refined)
+                if object_poses is not None:
+                    ok, refined = solve_again(refined, object_poses=object_poses, **board_args)
+
+                # Board size is weakly constrained (larger board further away looks the same),
                 # so refined points drift in size with the samples.
                 # -> whole scene is scaled and leveled with the board
                 nominal = np.asarray(self._object_points, dtype=np.float64)
@@ -1125,10 +1158,71 @@ class MultiviewCalibrationTool:
                     f"[BA] {label}: board refined by {100 * np.sqrt(np.mean(moved ** 2)) / square:.2f}% of a square, "
                     f"RMS {res['rms']:.3f} -> {refined['rms']:.3f} px."
                 )
-                refined['D_opt'] = np.pad(refined['D_opt'], ((0, 0), (0, D.shape[1] - refined['D_opt'].shape[1])))
                 best = best[0] and ok, refined
 
         return best
+
+    def _clean_ba_data(self, res: Dict) -> Optional[np.ndarray]:
+        """
+        Clean up what the BA ignored as outliers:
+            - Samples with wrong board pose: usually mirrored in one camera (planar ambiguity)
+            - Single corners far off in their view
+
+        Returns the cleaned object poses (None if there was nothing to clean up)
+        """
+
+        K, D, T_c2w, T_o2w = (
+            np.array(res[k], dtype=np.float64) for k in ('K_opt', 'D_opt', 'camera_poses_opt', 'object_poses_opt')
+        )
+
+        T_w2c = invert_transform(T_c2w)
+        object_points = np.asarray(res['object_points_opt'], dtype=np.float64)
+
+        model = self.rig.distortion_model
+        vis = self._ba_visibility
+
+        rms = self._ba_data_rms(K, D, T_c2w, T_o2w, object_points, per_sample=True)
+        bad = np.flatnonzero(~(rms <= max(SolverSettings.outlier_scale, MAX_ERROR_RATIO * np.median(rms))))
+        moved = np.zeros(0, dtype=int)
+
+        if len(bad):
+            # Starts: current pose and its mirror in each camera, refined over all cameras
+            mirrored = T_c2w[:, None] @ mirror_transform(T_w2c[:, None] @ T_o2w[bad])
+
+            poses, errors = refine_poses(
+                np.concatenate([T_o2w[None, bad], mirrored]),       # (1 + C, B, 4, 4)
+                object_points=object_points,
+                points_norm=undistort_to_norm(self._ba_points2d[:, None, bad], K[:, None, None, None], D[:, None, None, None], model),
+                weights=vis[:, None, bad],
+                focal=K[:, [0, 1], [0, 1]],
+                iterations=20,
+                T_w2c=T_w2c
+            )
+            best = np.argmin(errors, axis=0), np.arange(len(bad))
+
+            better = errors[best] < 0.5 * rms[bad]
+            moved = bad[better]
+            T_o2w[moved] = poses[best][better]
+
+        reproj = project_object_to_views(object_points, T_w2c, T_o2w, K, D, model)
+        errors = np.nan_to_num(np.linalg.norm(reproj - self._ba_points2d, axis=-1), nan=np.inf)
+        median = weighted_median(errors, vis)[..., None]
+        outliers = vis & (errors > np.maximum(SolverSettings.outlier_scale, MAX_ERROR_RATIO * median))
+
+        if not len(moved) and not outliers.any():
+            return None
+
+        if len(moved):
+            frames = [s.frame_idx for s in list(self._samples_stack)[-len(T_o2w):]]
+            logger.info(f"[BA] {len(moved)} wrong board poses corrected.")
+            logger.debug(f"[BA] Board poses corrected in frames {[frames[p] for p in moved]}.")
+
+        if outliers.any():
+            per_cam = ', '.join(f"'{cam.name}': {int(n)}" for cam, n in zip(self.rig, outliers.sum(axis=(1, 2))) if n)
+            logger.info(f"[BA] {int(outliers.sum())} of {int(vis.sum())} corners dropped ({per_cam}).")
+            vis[outliers] = False
+
+        return T_o2w
 
     @staticmethod
     def _continue_from(res: Dict) -> dict:
@@ -1295,29 +1389,48 @@ class MultiviewCalibrationTool:
             blur=blur
         )
 
-    def _disambiguate_poses(self, T_o2w_votes, T_c2w_known, T_o2c_known):
+    def _disambiguate_poses(self, sample: MultiviewSample, T_c2w: np.ndarray, is_known: np.ndarray) -> np.ndarray:
+        """
+        Board poses in the cameras of the sample (C, 4, 4) with the mirrored pose (planar PnP ambiguity) for
+        the positioned cameras that only agree with the others this way.
+        """
 
-        if len(self._object_poses_stack) == 0:
-            return T_o2w_votes
+        known = np.flatnonzero(is_known)
+        T_o2c = np.asarray(sample.T_o2c, dtype=np.float64)
 
-        # Consensus from history
-        q_ref = quaternion_average(quaternion_from_matrix(np.stack(list(self._object_poses_stack))))
+        # Each pose and its mirror, in the world: (2, C, 4, 4)
+        both = np.stack([T_o2c[known], mirror_transform(T_o2c[known])])
+        q = quaternion_from_matrix(T_c2w[known] @ both)
 
-        # Calculate flipped alternatives
-        T_o2c_alt = flip_transform_180(T_o2c_known)
-        T_o2w_alt = T_c2w_known @ T_o2c_alt
+        # Angles to each candidate (2, C, 2 * C)
+        angles = quaternion_distance(q[:, :, None], q.reshape(-1, 4)).reshape(2, len(known), -1)
 
-        d_orig = quaternion_distance(quaternion_from_matrix(T_o2w_votes), q_ref)
-        d_alt = quaternion_distance(quaternion_from_matrix(T_o2w_alt), q_ref)
+        if (angles[0, :, :len(known)] <= self._max_rotation_disagreement_rad).all():
+            return sample.T_o2c
 
-        use_alt_mask = d_alt < d_orig
-        mask = np.expand_dims(d_alt < d_orig, axis=(-1, -2))  # expand for (N, 1, 1) to match (N, 4, 4)
+        # Candidate closest to one pose of each camera
+        ref = np.argmin(angles.min(axis=0).sum(axis=0))
+        use_mirror = angles[1, :, ref] < angles[0, :, ref]
 
-        nb_corrected = np.sum(use_alt_mask)
-        if nb_corrected > 0:
-            logger.debug(f"[FLIP_CORRECTED] Corrected {nb_corrected} PnP results using stable reference.")
+        rows = known[use_mirror]
+        if not len(rows):
+            return sample.T_o2c
 
-        return np.where(mask, T_o2w_alt, T_o2w_votes)
+        cams = sample.cam_indices[rows]
+        K, D = self.rig.K[cams], self.rig.D[cams]
+
+        T_o2c = T_o2c.copy()
+
+        T_o2c[rows] = refine_poses(
+            both[1, use_mirror],
+            object_points=self._object_points,
+            points_norm=undistort_to_norm(sample.image_points[rows], K[:, None], D[:, None], self.rig.distortion_model),
+            focal=K[:, [0, 1], [0, 1]]
+        )[0]
+
+        logger.debug(f"[MIRROR_CORRECTED] Frame {sample.frame_idx}: {len(rows)} PnP poses mirrored to agree with the others.")
+
+        return T_o2c.astype(np.float32)
 
     def _consensus_poses(self, T_o2w_votes: np.ndarray) -> Optional[np.ndarray]:
 
@@ -1500,13 +1613,13 @@ class MultiviewCalibrationTool:
 
         return float(np.sqrt(np.mean(sq))) if np.all(np.isfinite(sq)) else np.inf
 
-    def _ba_data_rms(self, K=None, D=None, T_c2w=None, T_o2w=None, per_sample: bool = False):
+    def _ba_data_rms(self, K=None, D=None, T_c2w=None, T_o2w=None, object_points=None, per_sample: bool = False):
         """
         Reprojection RMS (px) of the prepared BA data.
         """
 
         reproj = project_object_to_views(
-            object_points=self._object_points,
+            object_points=self._object_points if object_points is None else object_points,
             T_w2c=invert_transform(self.rig.T_c2w if T_c2w is None else T_c2w),
             T_o2w=self._ba_object_poses if T_o2w is None else T_o2w,
             K=self.rig.K if K is None else K,
