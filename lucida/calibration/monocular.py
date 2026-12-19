@@ -189,7 +189,7 @@ class MonocularCalibrationTool:
             version = self.camera.intrinsics.version
 
         if 'f' in fixed and not has_guess:
-            logger.warning(f"[{self.camera.name}] No starting intrinsics: focal length can't stay fixed, will be estimated.")
+            logger.warning(f"[{self.camera.name}] No starting intrinsics: f will be estimated.")
 
         # In 'auto' pixel ratio OpenCV still estimates fx/fy, to check that the pixels are square
         ratio = None
