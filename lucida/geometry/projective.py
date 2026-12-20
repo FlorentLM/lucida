@@ -10,6 +10,7 @@ Coordinate spaces:
 from typing import Tuple, Union, Optional
 import cv2
 import numpy as np
+from scipy.interpolate import CubicSpline
 from .ops import (
     homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, finite_weights, gauss_newton, intersect_rays, _tiny
 )
@@ -482,6 +483,76 @@ def undistort_to_norm(
     """
     norm_dist = px_to_norm(points_dist, K)
     return remove_distortion(norm_dist, D, distortion_model)
+
+
+def undistort_grid(
+        us: np.ndarray,
+        vs: np.ndarray,
+        K: np.ndarray,
+        D: np.ndarray,
+        distortion_model: str = 'standard',
+        step: int = 16
+) -> np.ndarray:
+    """
+    Convert distorted pixel coordinates to undistorted normalised coordinates on a a regular grid (e.g. a whole image).
+    Fast. Exact every 'step' px (default 16 px), and a spline and one Newton step in between.
+
+    Args:
+        us: Distorted pixel coordinates along u (W,), increasing
+        vs: Distorted pixel coordinates along v (H,), increasing
+        K: Camera intrinsics (3, 3)
+        D: Distortion coefficients (N,)
+        distortion_model: Distortion model string
+
+    Returns:
+        Undistorted normalised coordinates (H, W, 2), or NaN where the model cannot be inverted
+    """
+
+    us, vs, K, D = (np.asarray(a, dtype=np.float64) for a in (us, vs, K, D))
+    px = np.stack(np.meshgrid(us, vs), axis=-1)
+
+    if distortion_model == 'none':
+        return px_to_norm(px, K)
+
+    gu = np.arange(us[0], us[-1] + step, step)
+    gv = np.arange(vs[0], vs[-1] + step, step)
+
+    coarse = np.nan_to_num(
+        undistort_to_norm(
+            points_dist=np.stack(np.meshgrid(gu, gv), axis=-1),
+            K=K,
+            D=D,
+            distortion_model=distortion_model
+        )
+    )
+
+    Au = CubicSpline(gu, np.eye(len(gu)))(us)
+    Av = CubicSpline(gv, np.eye(len(gv)))(vs)
+
+    norm = np.stack([Av @ coarse[..., i] @ Au.T for i in (0, 1)], axis=-1).reshape(-1, 2)
+
+    target = px_to_norm(px, K).reshape(-1, 2)
+    distorted = apply_distortion(norm, D, distortion_model)
+
+    J = _distortion_jacobian(norm, D, distortion_model, distorted)
+    det = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+
+    e = distorted - target
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+
+        norm = norm - np.stack([
+            J[:, 1, 1] * e[:, 0] - J[:, 0, 1] * e[:, 1],
+            J[:, 0, 0] * e[:, 1] - J[:, 1, 0] * e[:, 0]
+        ], axis=-1) / det[:, None]
+
+        residual = np.linalg.norm(apply_distortion(norm, D, distortion_model) - target, axis=-1)
+        bad = ~((residual <= 1e-9) & (det > 0))
+
+    if bad.any():
+        norm[bad] = undistort_to_norm(px.reshape(-1, 2)[bad], K, D, distortion_model)
+
+    return norm.reshape(px.shape)
 
 
 def uninvertible_image_fraction(

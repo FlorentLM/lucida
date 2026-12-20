@@ -6,6 +6,40 @@ from .ops import homogenize, safe_det, finite_weights, gauss_newton, _tiny
 from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
+def rotation_from_covariance(H: np.ndarray) -> np.ndarray:
+    """
+    Kabsch: find rotation R (..., 3, 3) taking A to B, from their covariance H = A^T B (..., 3, 3)
+    """
+
+    U, _, Vt = np.linalg.svd(H, full_matrices=False)
+    flip = np.sign(safe_det(np.swapaxes(Vt, -1, -2) @ np.swapaxes(U, -1, -2)))     # no reflections
+
+    U = U * np.stack([np.ones_like(flip), np.ones_like(flip), flip], axis=-1)[..., None, :]
+
+    return np.swapaxes(Vt, -1, -2) @ np.swapaxes(U, -1, -2)
+
+
+def align_rotation(
+        vectors_A: np.ndarray,
+        vectors_B: np.ndarray,
+        weights: Optional[np.ndarray] = None
+) -> np.ndarray:
+    """
+    Estimates the rotation between two sets of corresponding directions (e.g. rays from the same point).
+    Finds R such that: B ~ R @ A (no translation)
+
+    Args:
+        vectors_A: Source vectors (..., N, 3)
+        vectors_B: Destination vectors (..., N, 3)
+        weights: Optional weights (..., N). If None, inferred from finite vectors.
+
+    Returns:
+        R: Rotation matrix (..., 3, 3)
+    """
+    weights, vectors_A, vectors_B = finite_weights(vectors_A, vectors_B, weights=weights)
+    return rotation_from_covariance(np.swapaxes(vectors_A * weights[..., None], -1, -2) @ vectors_B)
+
+
 def align_rigid(
         points3d_A: np.ndarray,
         points3d_B: np.ndarray,
@@ -49,35 +83,17 @@ def align_rigid(
     # swap axes to perform the transpose of A: (..., 3, N) @ (..., N, 3) -> (..., 3, 3)
     H = np.matmul(np.swapaxes(A_weighted, -1, -2), B_centered)
 
-    # Find the rotation using SVD
-    U, S, Vt = np.linalg.svd(H, full_matrices=False)
-
-    # Compute Rotation R = Vt.T @ U.T
-    # Note: V from svd is V^T (Vt), so we need Vt.T @ U.T
-    R = np.matmul(np.swapaxes(Vt, -1, -2), np.swapaxes(U, -1, -2))
-
-    # Reflection Correction (if det(R) < 0)
-    det_R = safe_det(R)
-
-    # Need to scale the last column of U by sign(det_R) * 1.0 (since det is -1 or 1 usually)
-    ones = np.ones_like(det_R)
-    s = np.stack([ones, ones, np.sign(det_R)], axis=-1)  # (..., 3)
-
-    # Apply scaling to U before recomputing R
-    s_mat = s[..., None, :]
-    U_corrected = U * s_mat
-
-    R_corrected = np.matmul(np.swapaxes(Vt, -1, -2), np.swapaxes(U_corrected, -1, -2))
+    R = rotation_from_covariance(H)
 
     # Compute translation
     # t = centroid_B - R @ centroid_A
     cA_t = np.swapaxes(centroid_A, -1, -2)
     cB_t = np.swapaxes(centroid_B, -1, -2)
 
-    t_t = cB_t - np.matmul(R_corrected, cA_t)
+    t_t = cB_t - np.matmul(R, cA_t)
     t = t_t.squeeze(-1)  # (..., 3)
 
-    return R_corrected, t
+    return R, t
 
 
 def align_affine(
