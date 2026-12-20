@@ -3,7 +3,7 @@ Covariance priors: square root information matrices and means.
 """
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 import numpy as np
 
 from lucida.jaxconf import jax, jnp
