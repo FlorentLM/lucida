@@ -183,11 +183,34 @@ def skew_symmetric(v: np.ndarray) -> np.ndarray:
 
 def intersect_rays(
         ray_origins: np.ndarray,
-        ray_directions: np.ndarray
+        ray_directions: np.ndarray,
+        weights: Optional[np.ndarray] = None
 ) -> np.ndarray:
     """
-    Finds the single 3D point that minimizes the sum of squared distances to a set of rays.
-    Mathematically equivalent to the least-squares intersection.
+    Finds the 3D points closest to sets of C rays (least sum of squared distances).
+
+    Args:
+        ray_origins: Origins of the rays (C, 3), or (C, ..., 3) if not the same for all the points
+        ray_directions: Normalised directions of the rays (C, ..., 3), NaN ignored
+        weights: Optional weights of the distances (C, ...)
+
+    Returns:
+        The closest points (..., 3). If all the rays of a point are parallel: the solution closest to the origin
+    """
+    w, d = finite_weights(ray_directions, weights=weights)
+    if ray_origins.ndim < d.ndim:
+        ray_origins = ray_origins.reshape(len(d), *[1] * (d.ndim - 2), 3)
+
+    # Sum of the projections on the planes orthogonal to the rays: sum(w^2 (I - d d^T)) x = sum(w^2 (I - d d^T) origin)
+    P = np.sum(d ** 2, axis=-1)[..., None, None] * np.eye(3) - d[..., :, None] * d[..., None, :]
+
+    P = P * (w ** 2)[..., None, None]
+    A = np.sum(P, axis=0)
+    b = np.sum(P @ ray_origins[..., None], axis=0)
+
+    # Pseudo-inverse is ok with parallel rays (singular A)
+    return (np.linalg.pinv(A, rcond=3 * np.finfo(A.dtype).eps, hermitian=True) @ b)[..., 0]
+
 
     Args:
         ray_origins: Origins of the rays (C, 3)

@@ -85,6 +85,27 @@ def segment_distance(
     return np.linalg.norm(points - closest, axis=-1)
 
 
+def ray_distance(
+        points3d: np.ndarray,
+        ray_origins: np.ndarray,
+        ray_directions: np.ndarray
+) -> np.ndarray:
+    """
+    Distance between 3D points and rays.
+
+    Args:
+        points3d: Points (..., 3)
+        ray_origins: Ray origins (..., 3)
+        ray_directions: Normalised ray directions (..., 3)
+
+    Returns:
+        Distances (...,)
+    """
+    v = points3d - ray_origins
+    along = np.sum(v * ray_directions, axis=-1, keepdims=True)
+    return np.linalg.norm(v - along * ray_directions, axis=-1)
+
+
 def epipolar_line_distance(
         points_src: np.ndarray,
         points_tgt: np.ndarray,

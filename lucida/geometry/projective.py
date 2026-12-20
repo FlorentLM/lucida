@@ -10,9 +10,11 @@ Coordinate spaces:
 from typing import Tuple, Union, Optional
 import cv2
 import numpy as np
-from .ops import homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, finite_weights, gauss_newton, _tiny
+from .ops import (
+    homogenize, dehomogenize, skew_symmetric, safe_det, align_batch_dims, finite_weights, gauss_newton, intersect_rays, _tiny
+)
 from .rotations import rotation_matrix
-from .transforms import invert_intrinsics
+from .transforms import invert_intrinsics, invert_transform
 
 
 def px_to_norm(
@@ -910,29 +912,13 @@ def triangulate_rays(
     Returns:
         Triangulated 3D points in world frame (..., 3)
     """
-    C = points_norm.shape[0]
-    original_shape = points_norm.shape[1:-1]
-    w, x = finite_weights(points_norm, weights=weights)
-    w, x = w.reshape(C, -1), x.reshape(C, -1, 2)
+    T_c2w = invert_transform(T_w2c)
+    directions = np.einsum('cij,c...j->c...i', T_c2w[:, :3, :3], norm_to_ray(points_norm))
 
-    n_obs = np.sum((w > _tiny).astype(np.float32), axis=0)
+    w, _ = finite_weights(points_norm, weights=weights)
+    points3d = intersect_rays(T_c2w[:, :3, 3], directions, weights=w)
 
-    R, t = T_w2c[:, :3, :3], T_w2c[:, :3, 3]
-    centres = -np.einsum('cji,cj->ci', R, t)
-
-    d = np.einsum('cji,cnj->cni', R, homogenize(x))     # Ray directions in world frame
-    d = d / np.linalg.norm(d, axis=-1, keepdims=True)
-
-    Q = (np.eye(3, dtype=d.dtype) - d[..., :, None] * d[..., None, :]) * (w ** 2)[..., None, None]
-    M = Q.sum(axis=0)
-    b = np.einsum('cnij,cj->ni', Q, centres)
-
-    damping = 1e-9 * np.trace(M, axis1=-2, axis2=-1) + _tiny
-    points3d = np.linalg.solve(M + damping[:, None, None] * np.eye(3, dtype=M.dtype), b[..., None])[..., 0]
-
-    points3d = np.where((n_obs >= 2)[:, None], points3d, np.nan)
-
-    return points3d.reshape(original_shape + (3,))
+    return np.where((np.sum(w > _tiny, axis=0) >= 2)[..., None], points3d, np.nan)
 
 
 def refine_triangulation(
@@ -1142,6 +1128,7 @@ def triangulate_norm(
     """
     if method == 'rays':
         return triangulate_rays(points_norm, T_w2c, weights=weights)
+
     if method not in ('linear', 'reprojection'):
         raise ValueError(f"Unknown triangulation method '{method}': 'linear', 'rays' or 'reprojection'.")
 
