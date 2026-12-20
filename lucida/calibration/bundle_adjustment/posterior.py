@@ -81,16 +81,20 @@ def covariance_from_jacobian(
     # Estimate residual variance if not provided
     nb_data = len(result.fun) if nb_data is None else nb_data
     nb_observed = nb_data if nb_observed is None else nb_observed
-    nb_priors = len(result.fun) - nb_data
+
+    J = csr_matrix(J)
 
     if residual_variance is None:
-        dof = max(1, nb_observed + nb_priors - n_params)
+        # (points not seen, held, or free of their prior have empty columns or rows)
+        squares = J.multiply(J)
+        nb_priors = np.count_nonzero(squares[nb_data:].sum(axis=1))
+        dof = max(1, nb_observed + nb_priors - np.count_nonzero(squares.sum(axis=0)))
         residual_variance = np.sum(result.fun[:nb_data] ** 2) / dof
 
     # Prior rows (in units of the data rows (x sigma) so that sigma^2 * (J^T @ J)^{-1} is the covariance above)
     row_scale = np.ones(len(result.fun))
     row_scale[nb_data:] = np.sqrt(residual_variance)
-    J = csr_matrix(J).multiply(row_scale[:, None]).tocsr()
+    J = J.multiply(row_scale[:, None]).tocsr()
 
     # J^T @ J (Hessian approximation)
     JtJ = J.T @ J
@@ -119,8 +123,8 @@ def covariance_from_jacobian(
         except np.linalg.LinAlgError:
             camera_cov = np.linalg.pinv(JtJ_reg)    # fallback to pseudo-inverse
 
-        nc = layout.nb_camera_params
-        camera_cov = camera_cov[:nc, :nc]
+    nc = layout.nb_camera_params
+    camera_cov = camera_cov[:nc, :nc]
 
     sensitivity = sensitivity[:len(camera_cov)]
     full_cov = residual_variance * camera_cov / (sensitivity[:, None] * sensitivity)

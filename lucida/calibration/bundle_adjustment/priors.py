@@ -23,7 +23,9 @@ class PriorInfo:
     extrinsics_srim: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6, 6), origin camera excluded
     extrinsics_mean: Optional[jnp.ndarray] = None   # (nb_optim_cams, 6), [rvec, tvec]
     points_mean: Optional[jnp.ndarray] = None       # (nb_points_to_optim, 3)
-    points_std: Optional[jnp.ndarray] = None        # (3,) per axis, 0 = held at the mean
+    points_std: Optional[jnp.ndarray] = None        # (3,) per axis or (nb_points_to_optim, 3), 0 = held at the mean, inf = free
+    distance_pairs: Optional[jnp.ndarray] = None    # (M, 2) indices of the points
+    distances: Optional[jnp.ndarray] = None         # (M, 2) distance, std dev
 
     @classmethod
     def build(cls,
@@ -34,6 +36,7 @@ class PriorInfo:
             object_points: Optional[np.ndarray] = None,
             object_points_std=None,
             prior_K: Optional[np.ndarray] = None,
+            known_distances: Optional[Tuple[np.ndarray, np.ndarray]] = None,
             reg: float = 1e-8
         ) -> 'PriorInfo':
         """
@@ -44,8 +47,9 @@ class PriorInfo:
                                     On a parameter shared by n cameras, each camera's prior is 1/n
             covariance_extrinsics: (C-1, 6, 6), origin camera excluded (or (C, 6, 6) without origin camera)
             object_points: Initial 3D points (the means), with object_points_std their std dev (same units),
-                           one value or one per axis (0 = that coordinate is not optimised)
+                           one value, one per axis, or (nb_points, 3) (0 = that coordinate is not optimised, inf = free)
             prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to. Default: the initial ones
+            known_distances: Points indices (M, 2) and corresponding distances with their std dev (M, 2)
             reg: Regularisation added to the variances before inverting, relative to each variance
                  (absolute for zero variances)
         """
@@ -95,7 +99,11 @@ class PriorInfo:
 
         if object_points_std is not None and 'object_points' in layout:
             prior.points_mean = jnp.array(object_points).reshape(-1, 3)
-            prior.points_std = jnp.array(np.broadcast_to(np.asarray(object_points_std, dtype=np.float64), (3,)))
+            std = np.asarray(object_points_std, dtype=np.float64)
+            prior.points_std = jnp.array(std if std.ndim == 2 else np.broadcast_to(std, (3,)))
+
+        if known_distances is not None and 'object_points' in layout:
+            prior.distance_pairs, prior.distances = (jnp.array(a) for a in known_distances)
 
         return prior
 
@@ -108,6 +116,8 @@ jax.tree_util.register_dataclass(
         'extrinsics_srim',
         'extrinsics_mean',
         'points_mean',
-        'points_std'
+        'points_std',
+        'distance_pairs',
+        'distances'
     ]
 )

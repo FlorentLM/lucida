@@ -7,6 +7,8 @@ from .priors import PriorInfo
 from .layout import ParameterLayout
 
 
+DISTANCE_OUTLIER_SCALE = 2.5    # Cauchy loss scale of known distances (std devs)
+
 _eps = 1e-5
 _tiny = 1e-12
 
@@ -278,5 +280,17 @@ def cost_function(
     # Object points
     if prior_info.points_mean is not None:
         all_residuals.append(((object_points - prior_info.points_mean) / jnp.where(held, 1.0, prior_info.points_std)).ravel())
+
+    # Known distances between points
+    if prior_info.distances is not None:
+        ends = object_points[prior_info.distance_pairs]     # (M, 2, 3)
+        lengths = jnp.linalg.norm(ends[:, 0] - ends[:, 1], axis=-1)
+
+        r = (lengths - prior_info.distances[:, 0]) / prior_info.distances[:, 1]
+        z = (r / DISTANCE_OUTLIER_SCALE) ** 2
+
+        small = z < 1e-4
+        z_safe = jnp.where(small, 1.0, z)
+        all_residuals.append(r * jnp.where(small, 1.0 - z / 4, jnp.sqrt(jnp.log1p(z_safe) / z_safe)))
 
     return jnp.concatenate(all_residuals)

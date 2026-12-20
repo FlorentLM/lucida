@@ -123,6 +123,7 @@ def run_bundle_adjustment(
         covariance_extrinsics: Optional[np.ndarray] = None,
         prior_K: Optional[np.ndarray] = None,
         object_points_std: Optional[ArrayLike] = None,
+        known_distances: Optional[Tuple[np.ndarray, np.ndarray]] = None,
         settings: SolverSettings = SolverSettings(),
         bounds: Optional[DistortionBounds] = None,
         title: Optional[Any] = None,
@@ -141,7 +142,8 @@ def run_bundle_adjustment(
         object_points: Initial 3D points (N, 3), or None
         object_poses: Initial object poses as T matrices (P, 4, 4), or None
         origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
-                        the world frame: fixed 3D points ('points' and 'poses' fixed), or extrinsics priors
+                        the world frame: fixed 3D points ('points' and 'poses' fixed, or at least 3 with a finite
+                        'object_points_std'), or extrinsics priors
         distortion_model: Distortion model type
         fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'pixel_ratio' (fx/fy ratio),
                'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
@@ -156,9 +158,11 @@ def run_bundle_adjustment(
         prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to (how close is set by
                  covariance_intrinsics). Default: the initial ones
         object_points_std: Optional, std dev of the optimised 3D points around their initial values (same units):
-                           one value, or one per axis (0 = that coordinate stays fixed, e.g. z for a flat board).
+                           one value, one per axis (0 = that coordinate stays fixed, e.g. z for a flat board), or
+                           one per point and axis (inf = free).
                            For a rigid object (points and poses optimised), this is what defines its frame and its
                            scale: the points end as close to the initial ones as the observations allow
+        known_distances: Optional, between optimised points: indices (M, 2), and the distances with their std dev (M, 2).
         settings: Solver tuning
         bounds: Distortion coefficient bounds (the profile's [distortion_bounds]), defaults if None
         title: Optional BA name or label, for progress report only
@@ -186,7 +190,8 @@ def run_bundle_adjustment(
     fixed = {fixed} if isinstance(fixed, str) else set(fixed)
 
     if origin_cam_idx is None:
-        fixed_points = object_points is not None and {'points', 'poses'} <= fixed
+        fixed_points = object_points is not None and 'poses' in fixed and ('points' in fixed or (
+            np.ndim(object_points_std) == 2 and np.isfinite(object_points_std).all(axis=-1).sum() >= 3))
         if not ('extrinsics' in fixed or fixed_points or covariance_extrinsics is not None):
             raise ValueError("origin_cam_idx=None needs fixed 3D points or extrinsics priors to define the world frame.")
 
@@ -227,7 +232,8 @@ def run_bundle_adjustment(
         shared=shared,
         focals=(np.asarray(K)[:, 0, 0] + np.asarray(K)[:, 1, 1]) / 2,
         silent=silent,
-        pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1]
+        pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1],
+        nb_tied_points=int(np.max(known_distances[0])) + 1 if known_distances is not None else 0
     )
 
     x0 = layout.pack(
@@ -293,7 +299,7 @@ def run_bundle_adjustment(
 
     # Prepare prior information from covariances
     prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics,
-                                 object_points, object_points_std, prior_K)
+                                 object_points, object_points_std, prior_K, known_distances)
 
     # Compiled once per layout structure, data is passed in
     data = (fixed_params, img_pts_jax, points_weights_jax, prior_info)
@@ -327,7 +333,8 @@ def run_bundle_adjustment(
             layout.key,
             prior_info.extrinsics_srim is not None,
             prior_info.intrinsics_srim is not None,
-            prior_info.points_mean is not None
+            prior_info.points_mean is not None,
+            None if known_distances is None else np.asarray(known_distances[0]).tobytes()
         )
         pattern = _patterns.get(key)
 

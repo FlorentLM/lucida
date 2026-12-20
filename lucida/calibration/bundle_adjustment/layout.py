@@ -36,7 +36,8 @@ class ParameterLayout:
              shared: Sequence[Tuple[Sequence[str], Optional[Sequence[int]]]] = (),  # (parameters, cameras or None: all)
              silent: bool = False,
              pixel_ratio: ArrayLike = 1.0,    # fx / fy where it is fixed (scalar, or one per camera)
-             focals: Optional[ArrayLike] = None          # (C,) Starting focals (= the ratios kept by 'lens_focal')
+             focals: Optional[ArrayLike] = None,         # (C,) Starting focals (= the ratios kept by 'lens_focal')
+             nb_tied_points: int = 0     # The first optimised points can depend on each other (known distances)
          ):
 
         fixed = {fixed} if isinstance(fixed, str) else set(fixed)
@@ -44,6 +45,7 @@ class ParameterLayout:
         self.nb_cams = nb_cams
         self.nb_frames = nb_frames
         self.nb_points = nb_points
+        self.nb_tied_points = nb_tied_points
         self.origin_cam_idx = origin_cam_idx
         self.distortion_model = distortion_model
         self.silent = silent
@@ -587,7 +589,9 @@ class ParameterLayout:
 
             return b.start, 6, order
 
-        return b.start, 3, np.arange(b.stop - b.start)    # [x, y, z] per point
+        start = b.start + 3 * self.nb_tied_points  # tied points stay with the shared params
+
+        return start, 3, np.arange(b.stop - start)    # [x, y, z] per point
 
     def sparsity(self, prior_info: 'PriorInfo') -> csr_matrix:
         """
@@ -673,6 +677,15 @@ class ParameterLayout:
 
             S.resize(curr_row + b.stop - b.start, self.size)
             S[curr_row + np.arange(b.stop - b.start), np.arange(b.start, b.stop)] = True
+
+            curr_row += b.stop - b.start
+
+        if prior_info.distances is not None:
+            pairs = np.asarray(prior_info.distance_pairs)
+
+            S.resize(curr_row + len(pairs), self.size)
+            cols = self.blocks['object_points'].start + 3 * pairs[:, :, None] + np.arange(3)    # (M, 2, 3)
+            S[curr_row + np.arange(len(pairs))[:, None], cols.reshape(len(pairs), 6)] = True
 
         return S.tocsr()
 
