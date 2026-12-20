@@ -488,6 +488,94 @@ def fit_plane(
     return centroid, normal
 
 
+def fit_cone(
+        rays: np.ndarray
+) -> Tuple[np.ndarray, float]:
+    """
+    Fit a cone to rays, from its apex.
+
+    Args:
+        rays: Unit directions (N, 3), NaN ignored
+
+    Returns:
+        axis: Unit direction of the axis (3,)
+        angle: Half angle in radians
+    """
+    rays = rays[np.isfinite(rays).all(axis=-1)]
+
+    # a . ray = 1, with a = axis / cos(angle)
+    a = np.linalg.lstsq(rays, np.ones(len(rays)), rcond=None)[0]
+    norm = np.linalg.norm(a)
+    return a / norm, float(np.arccos(min(1.0 / norm, 1.0)))
+
+
+def find_circles(
+        points: np.ndarray,
+        radius: Tuple[float, float],
+        bounds: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+        min_arc: float = 0.6,
+        max_circles: int = 8
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Circles in a set of 2D points (e.g. the contours of discs) using RANSAC.
+
+    Args:
+        points: Points (N, 2)
+        radius: Smallest and largest radius
+        bounds: Optional, low (2,) and high (2,) corners of the box that the circles must be in
+        min_arc: Fraction of a circle that must have points on it (within 2 % of the radius, at least 1.5)
+        max_circles: Number of circles after which the search stops
+
+    Returns:
+        centers: (M, 2)
+        radii: (M,)
+    """
+
+    rng = np.random.default_rng(0)
+    sectors = 36
+    centers = []
+    radii = []
+
+    while len(points) >= 20 and len(radii) < max_circles:
+
+        # Circles through 3 random points
+        a, b, c = (points[rng.integers(len(points), size=400)] for _ in range(3))
+        M = 2 * np.stack([b - a, c - a], axis=1)
+        y = np.stack([np.sum(b ** 2 - a ** 2, axis=-1), np.sum(c ** 2 - a ** 2, axis=-1)], axis=-1)
+
+        ok = np.abs(np.linalg.det(M)) > radius[0] ** 2
+        center = np.linalg.solve(M[ok], y[ok][..., None])[..., 0]
+
+        r = np.linalg.norm(a[ok] - center, axis=-1)
+
+        ok = (r > radius[0]) & (r < radius[1])
+        if bounds is not None:
+            ok &= ((center - r[:, None] > bounds[0]) & (center + r[:, None] < bounds[1])).all(axis=-1)
+        if not ok.any():
+            break
+
+        center = center[ok]
+        r = r[ok]
+
+        d = points[None] - center[:, None]      # (circles, N, 2)
+        on_circle = np.abs(np.linalg.norm(d, axis=-1) - r[:, None]) < np.maximum(1.5, 0.02 * r)[:, None]
+        sector = ((np.arctan2(d[..., 1], d[..., 0]) / (2 * np.pi) + 0.5) * sectors).astype(int) % sectors
+
+        covered = np.zeros((len(r), sectors), dtype=bool)
+        covered[np.nonzero(on_circle)[0], sector[on_circle]] = True
+
+        best = int(np.argmax(covered.sum(axis=1)))
+        if covered[best].mean() < min_arc:
+            break
+
+        centers.append(center[best])
+        radii.append(r[best])
+
+        points = points[np.linalg.norm(d[best], axis=-1) > r[best] + max(2.0, 0.03 * r[best])]
+
+    return np.array(centers).reshape(-1, 2), np.array(radii)
+
+
 def are_collinear(
         points: np.ndarray,
         tolerance: float = 0.2

@@ -106,6 +106,27 @@ def ray_distance(
     return np.linalg.norm(v - along * ray_directions, axis=-1)
 
 
+def ellipse_distance(
+        points: np.ndarray,
+        ellipse: tuple
+) -> np.ndarray:
+    """
+    Signed distance between 2D points and an ellipse, positive outside.
+
+    Args:
+        points: Points (..., 2)
+        ellipse: same as OpenCV: centre, axes, angle of first axis (in degrees)
+
+    Returns:
+        Distances (...,)
+    """
+    center, axes, angle = ellipse
+    c, s = np.cos(np.radians(angle)), np.sin(np.radians(angle))
+    d = (points - np.asarray(center)) @ np.array([[c, -s], [s, c]])
+    q = np.linalg.norm(d / (np.asarray(axes) / 2), axis=-1)     # 1 on the ellipse
+    return (q - 1) * np.linalg.norm(d, axis=-1) / (q + _tiny)
+
+
 def epipolar_line_distance(
         points_src: np.ndarray,
         points_tgt: np.ndarray,

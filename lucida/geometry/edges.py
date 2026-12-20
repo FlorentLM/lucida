@@ -1,8 +1,11 @@
+import warnings
 from functools import partial
-from typing import Callable, Tuple
+from typing import Callable, Optional, Tuple
+import cv2
 import numpy as np
 from numpy.typing import ArrayLike
 from lucida.jaxconf import jit, lax, jnp as xp
+from .metrics import ellipse_distance
 
 
 # TODO: integrate this better with the rest of geometry/ module
@@ -257,3 +260,151 @@ def refine(
         points = np.where(ok[:, None], np.asarray(X), np.nan if last else points).astype(np.float32)
 
     return points, np.where(ok[:, None], np.asarray(blur), np.nan).astype(np.float32)
+
+
+def ellipse_points(
+        ellipse: tuple,         # same as OpenCV: ((cx, cy), (axis, axis), angle)
+        nb_points: int = 180
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Points around an ellipse.
+
+    Returns:
+        (N, 2) points, (N, 2) normals (unit, outwards), (N,) radii of curvature
+    """
+    center, axes, angle = ellipse
+
+    A = axes[0] / 2
+    B = axes[1] / 2
+
+    t = np.linspace(0, 2 * np.pi, nb_points, endpoint=False)
+    c = np.cos(np.radians(angle))
+    s = np.sin(np.radians(angle))
+    R = np.array([[c, -s], [s, c]])
+
+    points = np.stack([A * np.cos(t), B * np.sin(t)], axis=1) @ R.T + center
+    normals = np.stack([B * np.cos(t), A * np.sin(t)], axis=1) @ R.T
+    stretch = np.linalg.norm(normals, axis=1)
+
+    return points, normals / stretch[:, None], stretch ** 3 / (A * B)
+
+
+def normal_profiles(
+        image: np.ndarray,      # (H, W) Grayscale
+        points: np.ndarray,     # (N, 2)
+        normals: np.ndarray,    # (N, 2)
+        inwards: float,         # Reach inside (px)
+        outwards: float         # Reach outside (px)
+    ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Gray levels along the normals of an outline.
+
+    Returns:
+        (S,) positions, (N, S) levels (NaN out of the image)
+    """
+    img = np.asarray(image, dtype=np.float32)
+
+    pos = np.linspace(-inwards, outwards, int(4 * (inwards + outwards)) + 1)
+    xy = (points[:, None] + pos[None, :, None] * normals[:, None]).astype(np.float32)
+
+    levels = cv2.remap(
+        src=img,
+        map1=xy[..., 0],
+        map2=xy[..., 1],
+        interpolation=cv2.INTER_LINEAR,
+        borderValue=np.nan
+    )
+
+    return pos, levels
+
+
+def rising_crossing(profiles: np.ndarray, s: np.ndarray, level: np.ndarray) -> np.ndarray:
+    """
+    Position s along each profile (N, S) where it rises through its level (N,).
+    (closest to s = 0, NaN if it doesn't)
+    """
+
+    up = (profiles[:, :-1] < level[:, None]) & (profiles[:, 1:] >= level[:, None])
+    i = np.argmin(np.where(up, np.abs(s[:-1]), np.inf), axis=1)
+    row = np.arange(len(profiles))
+
+    v0 = profiles[row, i]
+    v1 = profiles[row, i + 1]
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(up.any(axis=1), s[i] + (s[1] - s[0]) * (level - v0) / (v1 - v0), np.nan)
+
+
+def disc_outline(
+        image: np.ndarray,      # (H, W) grayscale
+        ellipse: tuple,         # same as OpenCV: ((cx, cy), (axis, axis), angle)
+        nb_points: int = 180
+    ) -> Tuple[np.ndarray, float]:
+    """
+    Subpixel outline of a dark disc on a bright background.
+
+    The edge is where the gray level is halfway between the disc and the background (corrected for blur).
+    (not reliable if the blur > ~1/5 of the disc's smallest radius)
+
+    Returns:
+        (nb_points, 2) outline (NaN where no edge is found), blur (Gaussian sigma, px)
+    """
+
+    p, n, rho = ellipse_points(ellipse, nb_points)
+
+    inside = 0.4 * min(ellipse[1])
+    reach = min(12.0, inside)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)     # profiles out of the image: NaN
+
+        # Profiles must extend past the edge blur: 4x on each side
+        for _ in range(7):
+            s, profiles = normal_profiles(image, p, n, min(reach, inside), reach)
+
+            black = np.nanmedian(profiles[:, s < s[0] / 2])
+            contrast = np.nanmedian(profiles[:, s > s[-1] / 2], axis=1) - black
+            keep = contrast > 0.5 * np.nanmedian(contrast)
+
+            x25, x50, x75 = (rising_crossing(profiles, s, black + q * contrast) for q in (0.25, 0.5, 0.75))
+            blur = float(np.nanmedian((x75 - x25)[keep]) / 1.349)
+
+            if not 1.02 * s[-1] < 4 * blur < inside:
+                break
+            reach = 4 * blur
+
+    # Blur shrinks the halfway contour of a disc by blur^2 / (2 * radius of curvature)
+    return p + np.where(keep, x50 + blur ** 2 / (2 * rho), np.nan)[:, None] * n, blur
+
+
+def refine_disc(
+        image: np.ndarray,      # (H, W) grayscale
+        ellipse: tuple          # First guess, as OpenCV
+    ) -> Optional[Tuple[np.ndarray, tuple, float]]:
+    """
+    Run the outline detection twice (profiles recentred) excluding the points not on the disc (shadows, highlights, etc).
+
+    Returns:
+        Outline (M, 2), the ellipse (same as OpenCV), and blur. None if <40 % of the outline is found or if not an ellipse.
+    """
+
+    for _ in range(2):
+        points, blur = disc_outline(image, ellipse)
+
+        for _ in range(3):
+            ok = np.isfinite(points).all(axis=1)
+            if ok.mean() < 0.4:
+                return None
+
+            ellipse = cv2.fitEllipse(points[ok].astype(np.float32))
+            if not min(ellipse[1]) > 0.5 * max(ellipse[1]):
+                return None
+
+            distance = np.abs(ellipse_distance(points, ellipse))
+            mad = np.nanmedian(distance)
+            points = np.where(distance[:, None] < max(0.5, 4.5 * mad), points, np.nan)
+
+    if mad > max(0.5, 0.0025 * sum(ellipse[1])):     # 1% of the radius
+        return None
+
+    return points[np.isfinite(points).all(axis=1)], ellipse, blur

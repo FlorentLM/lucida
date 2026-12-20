@@ -212,31 +212,33 @@ def intersect_rays(
     return (np.linalg.pinv(A, rcond=3 * np.finfo(A.dtype).eps, hermitian=True) @ b)[..., 0]
 
 
+def intersect_cones(
+        origins: np.ndarray,
+        axes: np.ndarray,
+        angles: np.ndarray
+) -> Tuple[np.ndarray, float]:
+    """
+    Finds the sphere that best fits a set of cones tangent to it (linear least squares).
+
     Args:
-        ray_origins: Origins of the rays (C, 3)
-        ray_directions: Normalized directions of the rays (C, 3)
+        origins: Apexes of the cones (C, 3)
+        axes: Unit directions of their axes (C, 3)
+        angles: Their half angles, in radians (C,)
 
     Returns:
-        The optimal intersection point (3,)
+        center: (3,)
+        radius: Radius of the sphere
     """
+    C = len(axes)
+    across = np.eye(3) - axes[:, :, None] * axes[:, None, :]    # (C, 3, 3)
+    along = axes * np.sin(angles)[:, None]                      # (C, 3)
 
-    # Per-ray projection matrix onto the plane orthogonal to the direction
-    I = np.eye(3)
+    # The centre is on the axes, and at radius / sin(angle) from the origins
+    A = np.block([[across.reshape(-1, 3), np.zeros((3 * C, 1))], [along, -np.ones((C, 1))]])
+    b = np.concatenate([np.einsum('cij,cj->ci', across, origins).ravel(), np.sum(along * origins, axis=-1)])
 
-    # Projections: I - v v.T
-    P_i = I - np.einsum('ci,cj->cij', ray_directions, ray_directions)
-
-    # Sum of matrices: A = sum(P_i)
-    A = np.sum(P_i, axis=0)  # (3, 3)
-
-    # RHS: b = sum(P_i @ origin)
-    b_vecs = np.einsum('cij,cj->ci', P_i, ray_origins)
-    b = np.sum(b_vecs, axis=0)  # (3,)
-
-    # Solve 3x3
-    # lstsq makes it robust against parallel rays (singular A)
-    pt, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-    return pt
+    x = np.linalg.lstsq(A, b, rcond=None)[0]
+    return x[:3], float(x[3])
 
 
 def intersect_aabb(
