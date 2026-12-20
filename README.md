@@ -99,11 +99,28 @@ tool = PointsCalibrationTool(rig)
 
 # points2d: (cameras, frames, points per frame, 2), NaN where not seen
 
-tool.calibrate(points2d, distance_pair=(42, 43), known_distance=0.5)    # unknown 3D, points 42 and 43 0.5 apart: these set the scale
+tool.calibrate(points2d, distances={(42, 43): 0.5})    # unknown 3D, points 42 and 43 0.5 apart: these set the scale
 tool.calibrate(points2d, points3d=points3d)     # known 3D (e.g. motion capture): rig ends up in that frame
-tool.calibrate(points2d, distance_pair=(42, 43), known_distance=0.5, refine_intrinsics=True)
+tool.calibrate(points2d, distances={(42, 43): 0.5}, refine_intrinsics=True)
 
 print(tool.metrics['rms'])
+```
+
+Points that don't move (e.g. clicked on the floor and walls of a room) can be added to tracked elements, with the distances
+measured between them, or their absolute positions if known:
+
+|                                           |  3D position unknown | 3D position known                     |
+|-------------------------------------------|----------------------|---------------------------------------|
+| Moving (one position per frame)           | `points2d`           | `points2d` + `points3d`               |
+| Static (same position for all the frames) | `static_points2d`    | `static_points2d` + `static_points3d` |
+
+```python
+# static_points2d: (cameras, points, 2)
+
+tool.calibrate(points2d, static_points2d=clicked, static_distances={(0, 1): 0.62, (2, 5): (0.40, 0.002)})    # (distance, std dev)
+tool.calibrate(points2d, static_points2d=clicked, static_points3d=positions, points3d_std=0.002)
+
+print(tool.metrics.get('distance_errors'))
 ```
 
 ### Videos, from Python
