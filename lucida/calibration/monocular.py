@@ -13,7 +13,7 @@ from lucida.calibration.coverage import CoverageMonitor
 from lucida.calibration.pnp import solve_poses
 from lucida.calibration.intrinsics import (
     CalibrateCameraResult, calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
-    holds_focal, MAX_FOLD, MAX_RMS_BOARD
+    holds_focal, MAX_FOLD, MAX_RMS_BOARD, MAX_RMS_NOT_SQUARE
 )
 from lucida.core.commons import dist_coeffs_names
 from lucida.geometry.projective import undistort_to_norm
@@ -21,7 +21,6 @@ from lucida.geometry.projective import undistort_to_norm
 
 DEFAULT_FOV_DEG = 60.0              # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
-MAX_RMS_NOT_SQUARE = 0.8            # For 'auto' pixel ratio: not square pixels must reduce the RMS to this fraction
 K3_MIN_SIGMAS = 5.0                 # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
@@ -235,7 +234,8 @@ class MonocularCalibrationTool:
                     board_points=points3d,
                     views=self._samples,
                     image_size_wh=guess.image_size,
-                    pixel_ratio=guess.pixel_ratio
+                    pixel_ratio=guess.pixel_ratio,
+                    check_ratio=self.profile.pixel_ratio_unknown(guess)
                 )
 
                 if r is not None and r['informative']:
@@ -258,6 +258,7 @@ class MonocularCalibrationTool:
                 # the guess at f of the search without distortion (except fixed coefficients)
                 start = guess.copy()
                 start.f = seed.f
+                start.pixel_ratio = seed.pixel_ratio
                 start.D = [d if n in fixed else 0.0 for d, n in zip(guess.D, dist_coeffs_names(guess.distortion_model))]
 
             starts.append((start, fixed_fit - {'f'}))
@@ -517,7 +518,9 @@ class MonocularCalibrationTool:
         self.profile.fix_pixel_ratio(start)
 
         r = self.last_focal_search = search_focal(
-            self.board_points, self._samples, start.image_size, start.pixel_ratio)
+            self.board_points, self._samples, start.image_size, start.pixel_ratio,
+            check_ratio=self.profile.pixel_ratio_unknown(start)
+        )
 
         if r is None or not r['informative']:
             return None
@@ -539,6 +542,7 @@ class MonocularCalibrationTool:
 
             if verdict == 'replaced':
                 self.camera.intrinsics.f *= r['f'] / f_guess
+                self.camera.intrinsics.pixel_ratio = r['K'][0, 0] / r['K'][1, 1]
 
             self.camera.intrinsics.stats['focal_range_min'] = float(r['f_range'][0])
 
@@ -576,7 +580,8 @@ class MonocularCalibrationTool:
             board_points=self.board_points,
             views=self._samples,
             image_size_wh=(w, h),
-            pixel_ratio=start.pixel_ratio
+            pixel_ratio=start.pixel_ratio,
+            check_ratio=self.profile.pixel_ratio_unknown(start)
         )
 
         if r is not None and r['informative']:

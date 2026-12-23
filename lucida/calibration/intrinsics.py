@@ -14,6 +14,7 @@ from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.detectors import Detection
 from lucida.calibration.pnp import solve_poses, pnp_pose
+from lucida.calibration.profiles import SQUARE_TOLERANCE
 
 if TYPE_CHECKING:
     from lucida.calibration.boards import ChessBoard
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_RMS_BOARD = 0.9     # A refined board must reduce the RMS to this fraction (otherwise f and pp tend to drift)
+MAX_RMS_NOT_SQUARE = 0.8    # Pixels that are not square must reduce the RMS to this fraction (a stretched board looks the same)
 
 
 @dataclass
@@ -77,11 +79,39 @@ def focal_px(
     return float(focal_mm * (1.0 + np.median(scales) * pitch) / pitch)
 
 
+def _guess_pixel_ratio(views: Sequence[Tuple[np.ndarray, np.ndarray]], centre: Tuple[float, float]) -> Optional[float]:
+    """
+    fx / fy from flat board views (object points, pixels): closed form (Zhang), no distortion, known principal point.
+
+    Returns None if the views don't determine it.
+    """
+
+    rows, rhs = [], []
+    for obj, img in views:
+        H = cv2.findHomography(obj[:, :2], (img - centre) / centre[0])[0]
+        if H is None:
+            continue
+
+        # The board's axes are orthogonal and have the same length: two equations in (1 / fx^2, 1 / fy^2)
+        u, v = H[:, 0], H[:, 1]
+        scale = np.linalg.norm(H[:2, :2]) ** 2
+        for eq in (u * v, u * u - v * v):
+            rows.append(eq[:2] / scale)
+            rhs.append(-eq[2] / scale)
+
+    if len(rows) < 4:
+        return None
+
+    a, b = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)[0]
+    return float(np.sqrt(b / a)) if a > 0 and b > 0 else None
+
+
 def search_focal(
         board_points: ArrayLike,
         views: Sequence[Detection],
         image_size_wh: Sequence[int],
         pixel_ratio: float = 1.0,
+        check_ratio: bool = False,
         max_views: int = 50,
         central: float = 0.5,
         tolerance: float = 0.1,
@@ -95,12 +125,14 @@ def search_focal(
     Near-orthographic views only bound the focal from below.
 
     Args:
+        pixel_ratio: fx / fy
+        check_ratio: Also try the fx / fy that the views suggest, used instead if it fits much better
         central: Points used, as a fraction of the half diagonal from the image centre
         tolerance, slack: Focals within (1 + tolerance) * best RMS + slack (px) make f_range
 
     Returns None or a dict:
         f, rms:         best focal (mean of fx and fy, px) and its RMS
-        K:              Camera matrix with this focal (and fx / fy = pixel_ratio)
+        K:              Camera matrix with this focal (and fx / fy)
         f_range:        (min, max) focals within tolerance of the best
         bounded_above:  False if f_range reaches the longest focal tried
         informative:    False if the minimum sits at an end of the grid (-> don't trust 'f')
@@ -132,11 +164,12 @@ def search_focal(
             central_views.append((obj[near], img[near]))
 
     # Drop off-centre views (distortion would bias the focal)
-    views = central_views or full_views
-    if not views:
+    used = central_views or full_views
+    if not used:
         return None
-    if len(views) > max_views:
-        views = [views[i] for i in np.linspace(0, len(views) - 1, max_views).astype(int)]
+
+    if len(used) > max_views:
+        used = [used[i] for i in np.linspace(0, len(used) - 1, max_views).astype(int)]
 
     def rms_at(f: float) -> float:
         """
@@ -146,7 +179,7 @@ def search_focal(
         K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]])
         sq_sum, n_pts = 0.0, 0
 
-        for obj, img in views:
+        for obj, img in used:
 
             if len(obj) < 4:
                 continue
@@ -203,7 +236,7 @@ def search_focal(
 
     mean = (1.0 + 1.0 / pixel_ratio) / 2.0
 
-    return {
+    result = {
         'f': mean * f_best,
         'K': np.array([[f_best, 0.0, cx], [0.0, f_best / pixel_ratio, cy / pixel_ratio], [0.0, 0.0, 1.0]]),
         'rms': rms_best,
@@ -212,6 +245,25 @@ def search_focal(
         'informative': 0 < i < len(focals) - 1,
         'curve': np.column_stack([mean * focals, rms]),
     }
+
+    if check_ratio:
+        off = _guess_pixel_ratio(used, (cx, cy))    # relative to pixel_ratio
+
+        if off is not None and abs(off - 1.0) > SQUARE_TOLERANCE:
+            other = search_focal(
+                board_points=board_points,
+                views=views,
+                image_size_wh=image_size_wh,
+                pixel_ratio=pixel_ratio * off,
+                max_views=max_views,
+                central=central,
+                tolerance=tolerance,
+                slack=slack
+            )
+            if other is not None and other['informative'] and other['rms'] < MAX_RMS_NOT_SQUARE * rms_best:
+                return other
+
+    return result
 
 
 # Fraction of points allowed beyond the distortion model's fold (these points can't be undistorted)

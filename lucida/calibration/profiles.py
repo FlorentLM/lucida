@@ -278,6 +278,10 @@ class Profile:
 
         return True
 
+    def pixel_ratio_unknown(self, start: 'Intrinsics') -> bool:
+        """Whether fx / fy may differ from the starting intrinsics."""
+        return self.pixel_ratio in ('auto', 'free') or (self.pixel_ratio == 'keep' and not start.is_set)
+
     @staticmethod
     def is_preset(name: str) -> bool:
         """True if 'name' is a preset (i.e. not a path)."""
