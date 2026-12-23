@@ -286,6 +286,27 @@ def solve_poses(
     return poses, rms
 
 
+def homography_rms(intrinsics: 'Intrinsics', board_points: np.ndarray, views: Sequence['Detection']) -> float:
+    """
+    RMS (px) of a homography per view once undistorted (i.e. how well a board can fit no matter the focal length).
+    """
+    board_points = np.asarray(board_points, dtype=np.float64)
+    points = np.concatenate([view.image_points for view in views])
+    points = np.asarray(undistort_points(points, intrinsics.K, intrinsics.D, intrinsics.distortion_model), dtype=np.float64)
+
+    sq = []
+
+    for img in points.reshape(len(views), -1, 2):
+        ok = np.isfinite(img).all(axis=1)
+        obj, img = board_points[ok, :2], img[ok]
+
+        H = cv2.findHomography(obj, img)[0] if len(obj) > 4 else None
+        if H is not None:
+            sq.append(np.sum((cv2.perspectiveTransform(obj[None], H)[0] - img) ** 2, axis=-1))
+
+    return float(np.sqrt(np.mean(np.concatenate(sq)))) if sq else np.nan
+
+
 def drop_outliers(
         intrinsics: 'Intrinsics',
         board_points: np.ndarray,

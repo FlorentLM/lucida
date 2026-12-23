@@ -10,7 +10,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.detectors import Detection
 from lucida.calibration.coverage import CoverageMonitor
-from lucida.calibration.pnp import solve_poses, drop_outliers
+from lucida.calibration.pnp import solve_poses, drop_outliers, homography_rms
 from lucida.calibration.intrinsics import (
     CalibrateCameraResult, calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
     holds_focal, MAX_FOLD, MAX_RMS_BOARD, MAX_RMS_NOT_SQUARE
@@ -21,6 +21,8 @@ from lucida.geometry.projective import undistort_to_norm
 
 DEFAULT_FOV_DEG = 60.0              # if nothing can be estimated
 MAX_HFOV_UNREFERENCED_DEG = 150.0   # for non-fisheye models
+MAX_RMS_RESTART = 0.9               # Re-solve if poses found alone reduce the RMS to this fraction
+MAX_RMS_MISFIT = 2.0                # Reject above this x RMS of homographies (+ 0.5 px) (wrong focal length)
 K3_MIN_SIGMAS = 5.0                 # k3 fitted only if it ends that many std devs from zero (standard model)
 
 logger = logging.getLogger(__name__)
@@ -264,6 +266,28 @@ class MonocularCalibrationTool:
 
         views = list(self._samples)
 
+        def solve(start: Intrinsics, fixed_start: set) -> CalibrateCameraResult:
+            """
+            OpenCV's calibration continued while some poses are wrong.
+            """
+            res = calibrate_camera(start, points3d, views, fixed=fixed_start)
+
+            for _ in range(3):
+                if not res.success:
+                    break
+                alone = solve_poses(res.intrinsics, points3d, views)[1]
+                ok = np.isfinite(alone)
+
+                if not np.linalg.norm(alone[ok]) < MAX_RMS_RESTART * np.linalg.norm(res.rms_per_view[ok]):
+                    break
+                again = calibrate_camera(res.intrinsics, points3d, views, fixed=fixed_start)
+
+                if again.rms_euclidean >= res.rms_euclidean:    # inf if it failed
+                    break
+                res = again
+
+            return res
+
         for attempts_left in (2, 1, 0):
             calib_results, no_k3 = None, False
 
@@ -281,7 +305,7 @@ class MonocularCalibrationTool:
                 )
 
             for start, fixed_start in () if all_fixed else starts:
-                res = calibrate_camera(start, points3d, views, fixed=fixed_start)
+                res = solve(start, fixed_start)
 
                 # k3 only kept if the views can determine it. Within a few std devs of zero it fits mostly noise
                 # so solve again without it.
@@ -293,7 +317,13 @@ class MonocularCalibrationTool:
 
                 if drop_k3:
                     logger.info(f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f}: not determined, dropped.")
-                    res = calibrate_camera(start, points3d, views, fixed=fixed_start | {'k3'})
+                    with_k3, res = res, solve(start, fixed_start | {'k3'})
+
+                    # if noise only, the fit should be similar. If not, continue from the one with k3 (but without it)
+                    if not res.rms_euclidean < with_k3.rms_euclidean / MAX_RMS_RESTART:
+                        simpler = with_k3.intrinsics.copy()
+                        simpler.D = [*simpler.D[:4], 0.0]
+                        res = min(res, solve(simpler, fixed_start | {'k3'}), key=lambda r: r.rms_euclidean)
 
                 if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
                     calib_results, no_k3 = res, drop_k3
@@ -411,6 +441,13 @@ class MonocularCalibrationTool:
                 logger.warning(
                     f"[{self.camera.name}] Rejected: f = {new.f:.0f} px implausible vs. {ref_name} ({reference.f:.0f} px)."
                 )
+                update = False
+
+        # The solve can also stop at a wrong focal length
+        rms = calib_results.rms_euclidean
+        if update and 'f' not in fixed and rms > 0.5:
+            if rms > MAX_RMS_MISFIT * homography_rms(new, points3d, views) + 0.5:
+                logger.warning(f"[{self.camera.name}] Rejected: f = {new.f:.0f} px does not fit (RMS {rms:.1f} px).")
                 update = False
 
         # Views cant determine the focal length (board too small, not tilted enough?): large std dev
