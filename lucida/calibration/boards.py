@@ -883,9 +883,11 @@ def generate_board_svg(
         spacing = 25.0 * w2bits
         text_width = 30.0 * w2bits
 
-        # Compute the scales to generate, from 1/4 of the page width, to the theoretical smallest with current dpi
+        # Scales to generate: square_length x powers of the factor, from at most 1/8 of the page height, to the
+        # theoretical smallest with current dpi
         min_scale = 1 / dpi * 25.4 * w2bits  # Theoretical smallest marker size with visible bits
         max_scale = A4_size_bits[1] / 8 / board_s_bits[1]
+        max_scale = sizes_factor ** np.floor(np.log(max_scale) / np.log(sizes_factor) + 1e-9)
 
         nb_scales = int(np.ceil(np.log(max_scale / min_scale) / np.log(sizes_factor)) + 1)
 
@@ -915,7 +917,7 @@ def generate_board_svg(
 
     # Start svg content
     svg_content = [
-        f'<svg version="1.1" width="100%" height="100%"'
+        f'<svg version="1.1" width="{A4_mm[0]}mm" height="{A4_mm[1]}mm"'
         f' viewBox="0 0 {A4_size_bits[0]} {A4_size_bits[1]}" xmlns="http://www.w3.org/2000/svg">',
     ]
 

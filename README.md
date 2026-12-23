@@ -367,9 +367,10 @@ lucida-board board.toml -o prints/a4.svg   # custom output path
 The SVG is an A4 page, with the board at the size given in the TOML. Print it at 100 % (no "fit to page"), then
 measure a square with calipers: if it differs from `square_length`, put the measured value in the TOML.
 
-`--multi-size` puts several copies on the sheet, each smaller by `--factor` (default 2), down to the smallest your
-printer can resolve at `--dpi` (default 1200). Each copy is labelled with its dimensions and square size. Cut out the
-one that fits your field of view, and set `square_length` to its printed value (markers scale with it).
+`--multi-size` puts several copies on the sheet: the size given in the TOML, and larger and smaller ones in steps of
+`--factor` (default 2), down to the smallest your printer can resolve at `--dpi` (default 1200). A board taller than
+1/8 of the page is only printed in its smaller sizes. Cut out the one that fits your field of view,
+and set `square_length` to its printed value (markers scale with it).
 
 Glue it to something flat and rigid: the calibration treats the board as a plane by default (see below), and a board
 that bends while it is filmed cannot be corrected.
