@@ -165,6 +165,29 @@ def epipolar_line_distance(
     return num / denom
 
 
+def epipolar_distance(
+        points2d_A: np.ndarray,
+        points2d_B: np.ndarray,
+        F: np.ndarray
+) -> np.ndarray:
+    """
+    How far two points are from being views of the same 3D point.
+    Distance to each other's epipolar line (larger of the two).
+
+    Args:
+        points2d_A: Points in the first view, undistorted (..., 2)
+        points2d_B: Points in the second view, undistorted (..., 2)
+        F: Fundamental matrix from the first view to the second (..., 3, 3)
+
+    Returns:
+        Distances (...,), in units of the points
+    """
+    return np.maximum(
+        epipolar_line_distance(points2d_A, points2d_B, F),
+        epipolar_line_distance(points2d_B, points2d_A, np.swapaxes(F, -1, -2))
+    )
+
+
 def epipolar_segment_distance(
         points_px_src: np.ndarray,
         points_px_tgt: np.ndarray,

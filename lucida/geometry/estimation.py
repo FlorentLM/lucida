@@ -3,7 +3,7 @@ from typing import Tuple, Optional, Dict
 import numpy as np
 from scipy.spatial import ConvexHull
 from .ops import homogenize, safe_det, finite_weights, gauss_newton, _tiny
-from .metrics import quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
+from .metrics import epipolar_distance, quaternion_distance, safe_nanmean, safe_nanmin, safe_nanmax
 
 
 def rotation_from_covariance(H: np.ndarray) -> np.ndarray:
@@ -150,6 +150,26 @@ def align_affine(
     return A_mat, t_vec
 
 
+def hartley_norm(points2d: np.ndarray, w: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Centred points with unit RMS distance (Hartley), and the transforms that do it (..., 3, 3)
+    """
+
+    n = np.maximum(w.sum(-1), _tiny)
+    c = (w[..., None] * points2d).sum(-2) / n[..., None]
+
+    centred = points2d - c[..., None, :]
+    s = np.sqrt((w * (centred ** 2).sum(-1)).sum(-1) / n)
+    s = np.where(s > _tiny, s, 1.0)
+
+    T = np.zeros(s.shape + (3, 3))
+    T[..., 0, 0] = T[..., 1, 1] = 1 / s
+    T[..., :2, 2] = -c / s[..., None]
+    T[..., 2, 2] = 1.0
+
+    return centred / s[..., None, None], T
+
+
 def align_homography(
         points2d_A: np.ndarray,
         points2d_B: np.ndarray,
@@ -181,19 +201,9 @@ def align_homography(
         np.broadcast_to(np.asarray(points2d_B, np.float64), shape + (2,)),
         weights=weights
     )
-    n = np.maximum(w.sum(-1), _tiny)
 
-    def normalise(P):
-        """
-        Centred, unit RMS distance (Hartley)
-        """
-        c = (w[..., None] * P).sum(-2) / n[..., None]
-        s = np.sqrt((w * ((P - c[..., None, :]) ** 2).sum(-1)).sum(-1) / n)
-        s = np.where(s > _tiny, s, 1.0)
-        return (P - c[..., None, :]) / s[..., None, None], c, s
-
-    (x, cA, sA) = normalise(A)
-    (y, cB, sB) = normalise(B)
+    x, T_A = hartley_norm(A, w)
+    y, T_B = hartley_norm(B, w)
 
     x = homogenize(x)
     zero = np.zeros_like(x)
@@ -230,15 +240,8 @@ def align_homography(
             h = h - np.concatenate([step, np.zeros_like(step[..., :1])], -1)
 
     # Undo normalisations: H = T_B^-1 H_n T_A
-    def matrix(c, s, inverse=False):
-        T = np.zeros(shape[:-1] + (3, 3))
-        T[..., 0, 0] = T[..., 1, 1] = s if inverse else 1 / s
-        T[..., :2, 2] = c if inverse else -c / s[..., None]
-        T[..., 2, 2] = 1.0
-        return T
-
     with np.errstate(divide='ignore', invalid='ignore'):
-        H = matrix(cB, sB, inverse=True) @ h.reshape(shape[:-1] + (3, 3)) @ matrix(cA, sA)
+        H = np.linalg.inv(T_B) @ h.reshape(shape[:-1] + (3, 3)) @ T_A
         H = H / H[..., 2:3, 2:3]
 
     ok = ((w > 0).sum(-1) >= 4) & np.isfinite(H).all((-1, -2))
@@ -502,6 +505,58 @@ def fit_plane(
     normal = Vh[..., -1, :]
 
     return centroid, normal
+
+
+def fit_fundamental(
+        points2d_A: np.ndarray,
+        points2d_B: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        robust: bool = False
+) -> np.ndarray:
+    """
+    Fit the fundamental matrices F between two views of the same points (B.T @ F @ A = 0)
+    (normalised 8-point algorithm).
+
+    Args:
+        points2d_A: Points in the first view, undistorted (..., M, 2)
+        points2d_B: Same points in the second view, undistorted (..., M, 2)
+        weights: Optional weights (..., M). Points that are not finite are ignored
+        robust: Fit again with less weight on the points far from their epipolar lines
+
+    Returns:
+        F: Fundamental matrices (..., 3, 3) of unit norm, NaN where fewer than 8 points
+    """
+
+    w, A, B = finite_weights(
+        np.asarray(points2d_A, np.float64), np.asarray(points2d_B, np.float64),
+        weights=weights
+    )
+    base = w
+
+    for i in range(10 if robust else 1):
+        if i:
+            distance = np.where(base > 0, epipolar_distance(A, B, F[..., None, :, :]), np.nan)
+            typical = np.nanmedian(distance, axis=-1, keepdims=True)
+            previous, w = w, np.where(base > 0, base / (1 + (distance / (3 * typical + _tiny)) ** 2), 0.0)
+            if i > 1 and np.abs(w - previous).max() < 0.05 * base.max():
+                break
+
+        x, T_A = hartley_norm(A, w)
+        y, T_B = hartley_norm(B, w)
+
+        rows = (homogenize(y)[..., :, None] * homogenize(x)[..., None, :]).reshape(x.shape[:-1] + (9,))
+        M = np.swapaxes(rows * w[..., None], -1, -2) @ rows
+        F = np.linalg.eigh(M)[1][..., 0].reshape(M.shape[:-2] + (3, 3))
+
+        # Rank 2: all epipolar lines meet
+        U, S, Vt = np.linalg.svd(F)
+        F = (U * (S * [1.0, 1.0, 0.0])[..., None, :]) @ Vt
+
+        F = np.swapaxes(T_B, -1, -2) @ F @ T_A
+        F = F / np.linalg.norm(F, axis=(-1, -2), keepdims=True)
+
+    ok = (base > 0).sum(-1) >= 8
+    return np.where(ok[..., None, None], F, np.nan)
 
 
 def fit_cone(
