@@ -115,14 +115,10 @@ class MonocularCalibrationTool:
             self.coverage_monitor.update(detected_points, remove=False)
 
             if len(self._samples) > self._max_samples:
-                # Drop most redundant view: the one whose least covered cell is covered by most other views
-                # If several equally redundant: one with fewest points, then the oldest
-                counts = self.coverage_monitor.grid.flat
+                # Drop the view that adds the least coverage. If several equally redundant, drop the oldest
+                weights = 1.0 / np.maximum(self.coverage_monitor.grid.ravel(), 1)
+                victim = int(np.argmin([weights[cells].sum().round(9) for cells in self._cells_stack]))
 
-                victim = max(
-                    range(len(self._cells_stack)),
-                    key=lambda i: (int(counts[self._cells_stack[i]].min()), -len(self._cells_stack[i]))
-                )
                 self.coverage_monitor.update(self._samples[victim].detected_points, remove=True)
 
                 del self._samples[victim]
