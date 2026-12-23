@@ -3,6 +3,14 @@
 Camera geometry and calibration in Python: camera models, single-camera (intrinsics) calibration, and multi-camera
 calibration with bundle adjustment, from a board or from tracked points.
 
+<p align="center">
+  <img src="assets/mcalib_rig.png" width="62%" alt="Calibrated room-scale rig: 7 cameras around a volume of a few metres">
+  <img src="assets/macro_rig.png" width="36%" alt="Calibrated macro rig: 5 cameras around a volume of about 2 cm">
+</p>
+
+*Two rigs calibrated with Lucida: 7 cameras around a room ([MCalib dataset](https://doi.org/10.3390/s24237416)), and 5 macro
+cameras around a volume of ~2 cm. Green: calibrated volume. Orange: uncertainty of the camera positions (enlarged).*
+
 ## Install
 
 ```bash
@@ -141,17 +149,30 @@ points2d = shift_tracks(points2d, offsets)              # as if triggered with t
 
 For board videos: `calibrate_extrinsics(..., max_offset=12)`, or `lucida-calibrate --max-offset 12`.
 
-Cameras with different or irregular framerates need timestamps lists.
-The motion then corrects what remains (for instance a delay between a frame and its timestamp):
+Cameras with different or irregular framerates (or dropped frames) need timestamps. `lucida-calibrate --timestamps` finds them
+next to the videos (or in a `timestamps` folder there):
+
+- **[Mokap](https://github.com/FlorentLM/mokap)'s** `_frames.csv` files: with a hardware trigger, the trigger count is used (to place dropped frames).
+  Without one, the timestamps give a rough alignment and the motion does the rest.
+- **A file per video**: `cam_A.csv`, `cam_A_timestamps.txt`, `cam_A.npy`...
+- **A table for all cameras** (like [Caliscope](https://github.com/mprib/caliscope)'s `timestamps.csv` for instance)
+
+One row per frame. Times can be in any unit, or dates. If the cameras have separate clocks, the videos are assumed to start within
+`--max-offset` frames of each other, and then are aligned from the motion.
+
+The same from Python:
 
 ```python
-# times: an array of timestamps per camera, here in seconds (so max_offset and the offsets are also in seconds)
+from lucida.calibration import load_timestamps
 
-offsets = find_offsets(rig, points2d, max_offset=0.2, times=times)
+times, common_clock = load_timestamps(videos)       # an array per camera, in frames of the first one
+
+# Only needed if common_clock is False, or to correct what remains (e.g. a delay between a frame and its timestamp)
+offsets = find_offsets(rig, points2d, max_offset=6, times=times)
 points2d = shift_tracks(points2d, offsets, times=times)     # at the frames of the first camera
 ```
 
-or `calibrate_extrinsics(..., max_offset=0.2, times=times)`. Without timestamps, videos that drift apart are refused.
+or `calibrate_extrinsics(..., max_offset=6, times=times)`. Without timestamps, videos that drift apart are refused.
 
 ### Videos, from Python
 
@@ -183,6 +204,17 @@ A profile holds the thresholds and solver settings used by the tools. Two ship b
   are re-estimated from scratch during the extrinsics pass instead of being used as a prior.
 
 To tune one, copy the TOML and pass its path to `Profile.load` (or `--profile`).
+
+### Synthetic videos
+
+`lucida.synthetic` renders boards through a camera model, with motion blur, defocus, sensor noise, paper texture and dirt, along
+with the true position of each point.
+
+![Real and synthetic macro videos of a ChArUco board, side by side](assets/macro_relief.webp)
+
+![Real and synthetic videos of a ChArUco board carried across a room, side by side](assets/mcalib.webp)
+
+*Top: macro rig. Bottom: MCalib dataset ([Jatesiktat et al. 2024](https://doi.org/10.3390/s24237416)).*
 
 ## Command line
 
@@ -246,6 +278,8 @@ Other options:
 - `--step N`: use every Nth frame.
 - `--max-offset FRAMES`: for non-synchronised cameras, this synchronises the videos from the board's motion. FRAMES is how far
   apart they may have started. This is slower (the board is detected in every frame).
+- `--timestamps`: for cameras with different or irregular framerates, or dropped frames. Finds the timestamps files next to the
+  videos (see [Cameras without a trigger](#cameras-without-a-trigger)).
 - `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
 - `--anchor NAME`: camera at the origin.
 - `--level`: tilts the calibrated scene so that Z is up, with the lowest points at Z = 0. Assumes the cameras are not rolled.
@@ -312,6 +346,12 @@ This combines the noise of the 2D points and the uncertainty of the calibration.
 Prints the intrinsics, extrinsics and reprojection errors, and plots the camera layout, error maps and parameter
 correlations. `--frame N` shows a given frame, `--select worst_frame` or `--select worst_point` picks the worst one.
 `--flip z` (or `yz`, etc) flips axes of the 3D scene.
+
+<p align="center">
+  <img src="assets/plots.png" width="80%" alt="Distortion maps of two cameras, and correlation matrices of the parameters of one">
+</p>
+
+*Distortion of a wide-angle and of a macro camera, and correlations between the parameters of the first one.*
 
 ## Printing a board
 
