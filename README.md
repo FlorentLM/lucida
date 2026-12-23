@@ -216,6 +216,7 @@ Other options:
 - `--step N`: use every Nth frame.
 - `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
 - `--anchor NAME`: camera at the origin.
+- `--level`: tilts the calibrated scene so that Z is up, with the lowest points at Z = 0. Assumes the cameras are not rolled.
 - `--names a,b,c`: camera names, in video order.
 - `--yes`: no prompts.
 
@@ -278,6 +279,7 @@ This combines the noise of the 2D points and the uncertainty of the calibration.
 
 Prints the intrinsics, extrinsics and reprojection errors, and plots the camera layout, error maps and parameter
 correlations. `--frame N` shows a given frame, `--select worst_frame` or `--select worst_point` picks the worst one.
+`--flip z` (or `yz`, etc) flips axes of the 3D scene.
 
 ## Printing a board
 

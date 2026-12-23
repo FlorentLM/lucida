@@ -265,6 +265,7 @@ def main():
                          help="Profile name or TOML path. Defaults to what this rig was last "
                               "calibrated with, otherwise 'generic'.")
     parser.add_argument("--anchor", default=None, help="Camera to anchor extrinsics to")
+    parser.add_argument("--level", action="store_true", help="Level the calibrated scene: Z up, lowest points at Z = 0")
     parser.add_argument("--step", type=int, default=1, help="Process every Nth frame")
     parser.add_argument("--samples", type=int, default=None,
                          help="Min samples required (overrides the profile's [monocular] and [multiview] min_samples)")
@@ -395,6 +396,9 @@ def main():
         if not ok:
             print('[INFO] Bundle adjustment failed. Rig file left unchanged.')
             return
+
+        if args.level and rig.level(rig.triangulate(observed.reshape(len(rig), -1, 2))) is not None:
+            print('[INFO] Scene levelled (Z up).')
 
         print(format_intrinsics_report(rig))
         print(format_extrinsics_report(rig))

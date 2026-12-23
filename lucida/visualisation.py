@@ -13,9 +13,9 @@ from scipy.sparse import coo_matrix
 
 from lucida import CameraRig, CameraModel, Intrinsics
 from lucida.calibration.covariance import covariance_to_correlation
-from lucida.core.commons import coordinate_systems, dist_coeffs_names, EXTRINSICS_NAMES
+from lucida.core.commons import coordinate_systems, dist_coeffs_names, EXTRINSICS_NAMES, LEVEL_AXES
 from numpy.typing import ArrayLike
-from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax, lookat_matrix
+from lucida.geometry import transform_points, homogenize, safe_nanmean, safe_nanmin, safe_nanmax
 
 if TYPE_CHECKING:
     from lucida.calibration.bundle_adjustment import ParameterLayout
@@ -79,63 +79,6 @@ def _finalize_plot(ax: Axes3D, title: Optional[str] = None) -> Axes3D:
     plt.tight_layout()
 
     return ax
-
-
-def _rig_alignment_matrix(rig: CameraRig, mode: str = 'down') -> np.ndarray:
-    """
-    Computes a 4x4 rotation matrix to align the rig's primary axis with a specific plot orientation.
-    """
-
-    anchor = rig.anchor_camera
-    rig_dir = anchor.T[2, :3] if anchor else rig.directionality[0]
-
-    T_align_z = lookat_matrix(eye=np.zeros(3), target=rig_dir, up=np.array([0., -1., 0.]))
-
-    if mode == 'forward':
-        # Align rig direction with plot forward (inside the screen)
-        return T_align_z
-
-    elif mode == 'down':
-        # Align rig direction with downwards (facing the floor)
-        R_z_to_y = np.array([
-            [1, 0, 0, 0],
-            [0, 0, 1, 0],
-            [0, -1, 0, 0],
-            [0, 0, 0, 1]
-        ], dtype=np.float64)
-        return R_z_to_y @ T_align_z
-
-    elif mode == 'left':
-        # Align rig direction with plot left
-        R_z_to_x = np.array([
-            [0, 0, -1, 0],
-            [0, 1, 0, 0],
-            [1, 0, 0, 0],
-            [0, 0, 0, 1]
-        ], dtype=np.float64)
-        return R_z_to_x @ T_align_z
-
-    elif mode == 'right':
-        # Align rig direction with plot right
-        R_z_to_pos_x = np.array([
-            [0, 0, 1, 0],
-            [0, 1, 0, 0],
-            [-1, 0, 0, 0],
-            [0, 0, 0, 1]
-        ], dtype=np.float64)
-        return R_z_to_pos_x @ T_align_z
-
-    elif mode == 'up':
-        # Align rig direction with up (facing ceiling)
-        R_z_to_neg_y = np.array([
-            [-1, 0, 0, 0],
-            [0, 0, -1, 0],
-            [0, -1, 0, 0],
-            [0, 0, 0, 1]
-        ], dtype=np.float64)
-        return R_z_to_neg_y @ T_align_z
-
-    return np.eye(4, dtype=np.float64)
 
 
 def _generate_ellipsoid(covariance: ArrayLike, center: ArrayLike, scale: float = 1.0):
@@ -653,7 +596,7 @@ def draw_calibration_scene(
         object_pose: Optional[ArrayLike] = None,
         frustum_scale: float = 0.5,
         title: Optional[str] = None,
-        rig_orientation: Optional[str] = None,
+        flip: str = '',
         view_transform: Optional[ArrayLike] = None,
         ax: Optional[Axes3D] = None
 ) -> Axes3D:
@@ -672,22 +615,20 @@ def draw_calibration_scene(
         object_pose: Transform T_o2w (4, 4) of the calibration board
         frustum_scale: Scale of camera frustums in the plot
         title: A title to add to the plot
-        rig_orientation: Optional, how the rig is facing in real life
+        flip: Axes of the plot to flip, e.g. 'z' or 'yz'
         view_transform: Optional transform to override the plot's view orientation
         ax: Existing Axes3D object
     """
 
     ax = _init_plot(ax)
 
-    T_mpl = coordinate_systems.get('matplotlib', np.eye(4))
-
-    if rig_orientation is not None:
-        leveling = _rig_alignment_matrix(rig, mode=rig_orientation)
-        T_view = T_mpl @ leveling
-    elif view_transform is not None:
+    if view_transform is not None:
         T_view = np.asarray(view_transform)
-    else:
-        T_view = T_mpl
+    elif rig.metadata.get('axes') == LEVEL_AXES:
+        T_view = np.eye(4)      # already Z up
+        T_view = coordinate_systems['matplotlib']
+
+    T_view = np.diag([-1.0 if axis in flip.lower() else 1.0 for axis in 'xyz'] + [1.0]) @ T_view
 
     # Draw elements
     center_point = rig.convergence_point

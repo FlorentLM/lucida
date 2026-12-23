@@ -18,6 +18,9 @@ def main():
     parser.add_argument("--select", choices=["", "worst_point", "worst_frame"], default="",
                          help="How to auto-pick a frame when --frame is not given")
 
+    parser.add_argument("--flip", choices=["x", "y", "z", "xy", "xz", "yz", "xyz"], default="",
+                         help="Axes of the 3D scene to flip")
+
     args = parser.parse_args()
     ensure_printable_output()
 
@@ -40,7 +43,7 @@ def main():
     if points2d is None:
         print(f'No detections found ({points_file.name}). Reporting on the cameras only.')
 
-    diagnostics.report(rig, points2d=points2d, frame=args.frame, select=args.select)
+    diagnostics.report(rig, points2d=points2d, frame=args.frame, select=args.select, flip=args.flip)
 
 
 if __name__ == '__main__':

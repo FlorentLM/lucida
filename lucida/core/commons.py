@@ -283,6 +283,9 @@ coordinate_systems: Dict['CoordinateSystem', np.ndarray] = {
     ], dtype=np.float64),
 }
 
+# World axes of a levelled rig
+LEVEL_AXES = 'X-Right, Y-Forward, Z-Up'
+
 # Mapping for metadata descriptions
 systems_axes_desc: Dict['CoordinateSystem', str] = {
 

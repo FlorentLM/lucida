@@ -15,6 +15,7 @@ def report(
         points2d: Optional[np.ndarray] = None,
         frame: Optional[int] = None,
         select: str = '',
+        flip: str = '',
 ) -> dict:
     """
     Prints calibration reports and plots diagnostic figures for a rig.
@@ -24,6 +25,7 @@ def report(
         - points2d: Optional, observed 2D points (e.g. the 'observed_points' (C, P, N, 2) array).
         - frame: Optional frame index to inspect.
         - select: 'worst_point' | 'worst_frame' | '' (most detections). Used when 'frame' is None.
+        - flip: Axes of the 3D scene to flip, e.g. 'z' or 'yz'.
 
     Returns:
         A dict with metrics (empty if points2d is None).
@@ -37,7 +39,7 @@ def report(
         print(lens)
 
     if points2d is None:
-        viz.draw_calibration_scene(rig=rig, title=f'Calibration Setup ({len(rig)} cameras)')
+        viz.draw_calibration_scene(rig=rig, flip=flip, title=f'Calibration Setup ({len(rig)} cameras)')
         plt.show()
 
         if any(cam.intrinsics.has_focus for cam in rig):
@@ -116,7 +118,7 @@ def report(
         point_errors=per_obs_err[:, frame],
         worst_point_idx=worst_point,
         frustum_scale=0.5,
-        rig_orientation='down',
+        flip=flip,
         title=f"3D Scene (Frame {frame})"
     )
     plt.show()

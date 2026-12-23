@@ -9,7 +9,7 @@ from numpy.typing import ArrayLike
 from lucida.core.camera_model import CameraModel
 from lucida.core.extrinsics import Extrinsics
 from lucida.core.intrinsics import Intrinsics
-from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc
+from lucida.core.commons import ExtrinsicsConvention, CoordinateSystem, systems_axes_desc, LEVEL_AXES
 from lucida.geometry import (
     invert_transform,
     unproject,
@@ -2202,9 +2202,74 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         self.transform(invert_transform(M))
 
         self.metadata['origin'] = orig_desc
-        self.metadata['axes'] = systems_axes_desc.get(self.metadata.get('coordinate_system', 'lucida'), 'unknown')
+        axes = systems_axes_desc.get(self.metadata.get('coordinate_system', 'lucida'), 'unknown')
+
+        if isinstance(target, (str, int, CameraModel)):
+            self.metadata['axes'] = axes
+        else:
+            self.metadata.setdefault('axes', axes)    # only moved
 
         return T_old2new if return_transform else None
+
+    @mutates
+    def level(self, points3d: Optional[ArrayLike] = None, max_roll: float = 5.0) -> Optional[np.ndarray]:
+        """
+        Roughly levels the world: Z up, and floor at Z = 0 if points are given.
+
+        This assumes that cameras are panned and tilted but mostly not rolled, so 'up' is the direction
+        most perpendicular to image axes. Note: 2 cameras always agree, a roll can only be noticed with 3+.
+
+        Args:
+            points3d: Optional, points of the scene (..., 3). The floor is their 1st percentile in height
+            max_roll: Largest roll of a camera relative to the common horizon (degrees)
+
+        Returns:
+            T_old2new (4, 4), that maps points from the old coordinate system to the new one.
+            None (and the rig is left unchanged) if no common horizon was found
+        """
+        self._ensure_synced()
+
+        rights = np.asarray(self.rights, dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(rights.T @ rights / len(self))
+        up = eigvecs[:, 0]
+
+        spread = np.degrees(np.arcsin(np.sqrt(np.clip(eigvals[1], 0.0, 1.0))))
+        if spread < 5.0:
+            warnings.warn("Rig not levelled: the cameras' horizontal axes are nearly parallel.")
+            return None
+
+        roll = np.degrees(np.arcsin(np.clip(np.abs(rights @ up), 0.0, 1.0))).max()
+        if roll > max_roll:
+            warnings.warn(f"Rig not levelled: cameras rolled by up to {roll:.1f} deg.")
+            return None
+
+        points = np.empty((0, 3)) if points3d is None else np.asarray(points3d, dtype=np.float64).reshape(-1, 3)
+        points = points[np.isfinite(points).all(axis=-1)]
+
+        # If all cameras look straight up or down, we assume they are above the scene
+        side = float(np.mean(self.ups @ up))
+        if abs(side) < 0.1:
+            scene = np.median(points, axis=0) if len(points) else self.convergence_point
+            side = float((self.centroid - scene) @ up)
+
+        up = up if side >= 0 else -up
+
+        # Keep the heading: new X is the old one but horizontal (or the old Z if X was vertical)
+        x = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        x = x - (x @ up) * up
+        x /= np.linalg.norm(x)
+
+        T_old2new = np.eye(4, dtype=np.float64)
+        T_old2new[:3, :3] = np.stack([x, np.cross(up, x), up])
+        if len(points):
+            T_old2new[2, 3] = -np.percentile(points @ up, 1)
+
+        self.transform(invert_transform(T_old2new))
+
+        self.metadata['origin'] = 'level'
+        self.metadata['axes'] = LEVEL_AXES
+
+        return T_old2new
 
     @mutates
     def reorient(self, direction: ArrayLike, up: ArrayLike = (0, 0, 1)):
