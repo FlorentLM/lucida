@@ -123,6 +123,36 @@ tool.calibrate(points2d, static_points2d=clicked, static_points3d=positions, poi
 print(tool.metrics.get('distance_errors'))
 ```
 
+### Non-synchronised cameras
+
+If the cameras run at the same frame rate but are not triggered exactly together, their time offsets are found from the motion of the points
+(so points need to move, and the intrinsics need to be known / already estimated):
+
+```python
+from lucida.calibration import find_offsets, shift_tracks
+
+# points2d: (cameras, frames, points, 2), consecutive frames
+
+# max_offset: How many frames apart the cameras may be
+
+offsets = find_offsets(rig, points2d, max_offset=12)    # in frames, e.g. [0, 3.4, -7.8]. None if the motion can't tell
+points2d = shift_tracks(points2d, offsets)              # as if triggered with the first camera
+```
+
+For board videos: `calibrate_extrinsics(..., max_offset=12)`, or `lucida-calibrate --max-offset 12`.
+
+Cameras with different or irregular framerates need timestamps lists.
+The motion then corrects what remains (for instance a delay between a frame and its timestamp):
+
+```python
+# times: an array of timestamps per camera, here in seconds (so max_offset and the offsets are also in seconds)
+
+offsets = find_offsets(rig, points2d, max_offset=0.2, times=times)
+points2d = shift_tracks(points2d, offsets, times=times)     # at the frames of the first camera
+```
+
+or `calibrate_extrinsics(..., max_offset=0.2, times=times)`. Without timestamps, videos that drift apart are refused.
+
 ### Videos, from Python
 
 What `lucida-calibrate` does, without the prompts:
@@ -214,6 +244,8 @@ Other options:
 
 - `--mode intrinsics` / `--mode extrinsics`: one pass only (extrinsics needs intrinsics on disk).
 - `--step N`: use every Nth frame.
+- `--max-offset FRAMES`: for non-synchronised cameras, this synchronises the videos from the board's motion. FRAMES is how far
+  apart they may have started. This is slower (the board is detected in every frame).
 - `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
 - `--anchor NAME`: camera at the origin.
 - `--level`: tilts the calibrated scene so that Z is up, with the lowest points at Z = 0. Assumes the cameras are not rolled.
