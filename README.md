@@ -372,6 +372,12 @@ measure a square with calipers: if it differs from `square_length`, put the meas
 1/8 of the page is only printed in its smaller sizes. Cut out the one that fits your field of view,
 and set `square_length` to its printed value (markers scale with it).
 
+<p align="center">
+  <a href="assets/macro_board_multisize.svg"><img src="assets/macro_board_multisize.svg" width="15%" alt="A4 sheet with seven sizes of the same ChArUco board, squares from 6 mm to 0.094 mm"></a>
+</p>
+
+*Multi-size sheet of the board of our macro rig (6x5 squares, 4x4 markers, the one we use is the one with 1.5 mm squares).*
+
 Glue it to something flat and rigid: the calibration treats the board as a plane by default (see below), and a board
 that bends while it is filmed cannot be corrected.
 
