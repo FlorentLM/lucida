@@ -2212,7 +2212,12 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         return T_old2new if return_transform else None
 
     @mutates
-    def level(self, points3d: Optional[ArrayLike] = None, max_roll: float = 5.0) -> Optional[np.ndarray]:
+    def level(
+            self,
+            points3d: Optional[ArrayLike] = None,
+            max_roll: float = 5.0,
+            invert: bool = False
+    ) -> Optional[np.ndarray]:
         """
         Roughly levels the world: Z up, and floor at Z = 0 if points are given.
 
@@ -2222,6 +2227,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         Args:
             points3d: Optional, points of the scene (..., 3). The floor is their 1st percentile in height
             max_roll: Largest roll of a camera relative to the common horizon (degrees)
+            invert: Swap up and down, for cameras that all look straight up at the scene, or are mounted upside down
 
         Returns:
             T_old2new (4, 4), that maps points from the old coordinate system to the new one.
@@ -2252,7 +2258,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
             scene = np.median(points, axis=0) if len(points) else self.convergence_point
             side = float((self.centroid - scene) @ up)
 
-        up = up if side >= 0 else -up
+        up = up if (side >= 0) != invert else -up
 
         # Keep the heading: new X is the old one but horizontal (or the old Z if X was vertical)
         x = np.array([1.0, 0.0, 0.0]) if abs(up[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
