@@ -7,7 +7,7 @@ import numpy as np
 from alive_progress import alive_bar
 
 from lucida import Intrinsics
-from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, offline
+from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, load_timestamps, offline
 from lucida.cli import ensure_printable_output
 from lucida.utils import (
     format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, probe_video
@@ -269,6 +269,9 @@ def main():
     parser.add_argument("--step", type=int, default=1, help="Process every Nth frame")
     parser.add_argument("--max-offset", type=int, default=0, metavar="FRAMES",
                         help="For non synchronised cameras: How many FRAMES apart they may be (default: 0, already synchronised)")
+    parser.add_argument("--timestamps", action="store_true",
+                        help="Use timestamps files next to the videos, for cameras with different or irregular framerates "
+                             "(mokap's files, or a CSV / TXT / NPY per camera, or one CSV for all)")
     parser.add_argument("--samples", type=int, default=None,
                          help="Min samples required (overrides the profile's [monocular] and [multiview] min_samples)")
     parser.add_argument("--coverage", type=float, default=None,
@@ -316,6 +319,21 @@ def main():
     rig, work_dir, videos, existing_board_ref, existing_profile_ref = offline.init_session(target)
     if not bootstrapped:
         print(f"[INFO] Using existing rig: {', '.join(rig.names)}")
+
+    try:
+        times, common_clock = load_timestamps(videos) if args.timestamps else (None, True)
+    except ValueError as e:
+        print(f'[ERROR] {e}.')
+        sys.exit(1)
+
+    max_offset = args.max_offset
+    if not common_clock and not max_offset:
+        max_offset = 30
+        print(f'[INFO] The cameras have separate clocks: aligning them from the motion (up to {max_offset} frames).')
+
+    if times is not None and not max_offset and all(np.array_equal(t, times[0]) for t in times):
+        print('[INFO] The videos are already synchronised.')
+        times = None
 
     board_obj, board_ref = _resolve_board(args, work_dir, existing_board_ref)
     profile, profile_ref = _resolve_profile(args, work_dir, existing_profile_ref)
@@ -391,9 +409,11 @@ def main():
                 min_samples=args.samples,
                 min_coverage=args.coverage,
                 step=args.step,
-                profile=profile, refine=refine,
+                profile=profile,
+                refine=refine,
                 on_progress=_bar_progress(bar),
-                max_offset=args.max_offset
+                max_offset=max_offset,
+                times=times
             )
 
         if not ok:
