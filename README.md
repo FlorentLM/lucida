@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" width="90" alt="Lucida logo">
+</p>
+
 # Lucida
 
 Camera geometry and calibration in Python: camera models, single-camera (intrinsics) calibration, and multi-camera
@@ -433,3 +437,9 @@ updates `tool.calibration_board` in place; call `board.save()` to keep them.
 
 The shape is recovered from the views, the scale is not: `square_length` still has to be measured. Around 1 % suits a
 printed board, much larger values let the board absorb errors that belong to the cameras.
+
+## About
+
+The name Lucida is a nod to the [camera lucida](https://en.wikipedia.org/wiki/Camera_lucida), an optical drawing aid designed by George Dollond in 1830.
+The logo is also inspired by its eyepiece, as depicted in Fig. 2.b of Dollond's paper
+[*Description of the Camera Lucida*](https://collections.library.yale.edu/catalog/2012328).
