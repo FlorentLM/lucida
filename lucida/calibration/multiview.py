@@ -134,7 +134,21 @@ class MultiviewCalibrationTool:
         self._detection_buffer: List[Dict[int, Observation]] = [{} for _ in range(self._nb_cameras)]
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
-        # First-sighting positions of cameras (not yet positioned) waiting for confirmation
+        # In-plane board turns the detector can't disinguish (R, 4, 4)
+        cx, cy = calibration_board.width / 2, calibration_board.height / 2
+        quarter = np.array([
+            [0.0, -1.0,  0.0, cx + cy],
+            [1.0,  0.0,  0.0, cy - cx],
+            [0.0,  0.0,  1.0, 0.0],
+            [0.0,  0.0,  0.0, 1.0]
+        ])
+        self._turns = np.stack([np.linalg.matrix_power(quarter, k) for k in ((0,), (0, 2), (0, 1, 2, 3))[calibration_board.ambiguities]])
+
+        points = np.asarray(calibration_board.object_points, dtype=np.float64)
+        turned = transform_points(points, self._turns)
+        self._turn_orders = np.argmin(np.linalg.norm(turned[:, :, None] - points, axis=-1), axis=-1)
+
+        # First-sighting poses of cameras (not yet positioned) waiting for confirmation: one per turn (R, 4, 4)
         self._pending_positions: Dict[int, np.ndarray] = {}
 
         # Samples for BA
@@ -443,15 +457,15 @@ class MultiviewCalibrationTool:
 
         # Get votes for object-to-world (T_o2w)
         T_c2w = self.rig.T_c2w[active_indices]
-        T_o2c = self._disambiguate_poses(sample, T_c2w, is_known)
+        corrected = self._disambiguate_poses(sample, T_c2w, is_known)
 
         # Consensus
-        T_o2w = self._consensus_poses(T_c2w[is_known] @ T_o2c[is_known])
+        T_o2w = self._consensus_poses(T_c2w[is_known] @ corrected.T_o2c[is_known])
         if T_o2w is None:
             self._keep_if_linking(sample)
             return
 
-        sample.T_o2c = T_o2c
+        sample = corrected
 
         # Calculate new camera extrinsics (T_c2w) based on agreed object pose
         T_c2o_detected = invert_transform(sample.T_o2c)
@@ -504,7 +518,8 @@ class MultiviewCalibrationTool:
                     logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': inconsistent distance to the board.")
                     continue
 
-                self._commit_camera_position(cam_idx, T_c2w_detected[i], positioned_cams[cam_idx])
+                candidates = T_o2w @ invert_transform(sample.T_o2c[i] @ self._turns)
+                self._commit_camera_position(cam_idx, candidates, positioned_cams[cam_idx])
 
         if not should_add:
             return
@@ -532,34 +547,43 @@ class MultiviewCalibrationTool:
             logger.debug(f"[LINK_KEPT] Frame {sample.frame_idx} disagrees with the camera poses, kept for the BA.")
             self._store_sample(sample)
 
-    def _commit_camera_position(self, cam_idx: int, T_c2w_candidate: np.ndarray, already_positioned: bool):
+    def _commit_camera_position(self, cam_idx: int, candidates: np.ndarray, already_positioned: bool):
         """
         Apply a camera position (unless it jumps further than max_position_disagreement).
+
         A camera positioned for the first time needs 2 consistent sightings.
+        One candidate per turn of the board (R, 4, 4). wrong ones follow the board so
+        the camera waits until it has moved enough.
         """
-        new_center = T_c2w_candidate[:3, 3]
+        limit = self._max_position_disagreement
 
         if already_positioned:
             current_center = self.rig[cam_idx].extrinsics.T_c2w[:3, 3]
-            if float(np.linalg.norm(new_center - current_center)) > self._max_position_disagreement:
+            if float(np.linalg.norm(candidates[0, :3, 3] - current_center)) > limit:
                 logger.debug(f"[DEPTH_REJECTED] '{self.rig.get_name(cam_idx)}': position jump above threshold.")
                 return
 
             self._pending_positions.pop(cam_idx, None)
-            self.rig[cam_idx].extrinsics.T_c2w = T_c2w_candidate
+            self.rig[cam_idx].extrinsics.T_c2w = candidates[0]
             return
 
         pending = self._pending_positions.get(cam_idx)
         if pending is None:
-            self._pending_positions[cam_idx] = T_c2w_candidate
+            self._pending_positions[cam_idx] = candidates
             return
 
-        if float(np.linalg.norm(new_center - pending[:3, 3])) > self._max_position_disagreement:
+        jumps = np.linalg.norm(candidates[:, None, :3, 3] - pending[None, :, :3, 3], axis=-1).min(axis=1)
+        best = np.argmin(jumps)
+
+        if jumps[best] > limit:
             logger.debug(f"[DEPTH_PENDING] '{self.rig.get_name(cam_idx)}': first sightings disagree.")
-            self._pending_positions[cam_idx] = T_c2w_candidate
+            self._pending_positions[cam_idx] = candidates
             return
 
-        self.rig[cam_idx].extrinsics.T_c2w = T_c2w_candidate
+        if (np.delete(jumps, best) <= 2 * limit).any():
+            return      # board has not moved enough to know
+
+        self.rig[cam_idx].extrinsics.T_c2w = candidates[best]
         del self._pending_positions[cam_idx]
 
         logger.info(f"Camera '{self.rig.get_name(cam_idx)}' positioned.")
@@ -1389,48 +1413,63 @@ class MultiviewCalibrationTool:
             blur=blur
         )
 
-    def _disambiguate_poses(self, sample: MultiviewSample, T_c2w: np.ndarray, is_known: np.ndarray) -> np.ndarray:
+    def _disambiguate_poses(self, sample: MultiviewSample, T_c2w: np.ndarray, is_known: np.ndarray) -> MultiviewSample:
         """
-        Board poses in the cameras of the sample (C, 4, 4) with the mirrored pose (planar PnP ambiguity) for
-        the positioned cameras that only agree with the others this way.
+        Disambiguate between board turns and flips, only one should get all cameras to agree:
+            - mirrored (planar PnP ambiguity)
+            - turned in the board's plane, and their points reordered (board that looks the same once turned)
+
+        The same sample if there's nothing to correct.
         """
 
         known = np.flatnonzero(is_known)
         T_o2c = np.asarray(sample.T_o2c, dtype=np.float64)
 
-        # Each pose and its mirror, in the world: (2, C, 4, 4)
+        # Each pose and its mirror for each turn: (2 * R, C, 4, 4)
         both = np.stack([T_o2c[known], mirror_transform(T_o2c[known])])
-        q = quaternion_from_matrix(T_c2w[known] @ both)
+        candidates = (both @ self._turns[:, None, None]).reshape(-1, len(known), 4, 4)
 
-        # Angles to each candidate (2, C, 2 * C)
-        angles = quaternion_distance(q[:, :, None], q.reshape(-1, 4)).reshape(2, len(known), -1)
+        q = quaternion_from_matrix(T_c2w[known] @ candidates)
+
+        # Angles to each pose and mirror (2 * R, C, 2 * C)
+        angles = quaternion_distance(q[:, :, None], q[:2].reshape(-1, 4)).reshape(len(q), len(known), -1)
 
         if (angles[0, :, :len(known)] <= self._max_rotation_disagreement_rad).all():
-            return sample.T_o2c
+            return sample
 
         # Candidate closest to one pose of each camera
         ref = np.argmin(angles.min(axis=0).sum(axis=0))
-        use_mirror = angles[1, :, ref] < angles[0, :, ref]
+        best = np.argmin(angles[:, :, ref], axis=0)
+        if not best.any():
+            return sample
 
-        rows = known[use_mirror]
-        if not len(rows):
-            return sample.T_o2c
+        T_o2c[known] = candidates[best, np.arange(len(known))]
+        image_points, blur = sample.image_points, sample.blur
 
-        cams = sample.cam_indices[rows]
-        K, D = self.rig.K[cams], self.rig.D[cams]
+        turned = known[best >= 2]
+        if len(turned):
+            orders = self._turn_orders[best[best >= 2] // 2]
+            image_points = image_points.copy()
+            image_points[turned] = image_points[turned[:, None], orders]
+            if blur is not None:
+                blur = blur.copy()
+                blur[turned] = blur[turned[:, None], orders]
 
-        T_o2c = T_o2c.copy()
+        rows = known[best % 2 == 1]
+        if len(rows):
+            cams = sample.cam_indices[rows]
+            K, D = self.rig.K[cams], self.rig.D[cams]
 
-        T_o2c[rows] = refine_poses(
-            both[1, use_mirror],
-            object_points=self._object_points,
-            points_norm=undistort_to_norm(sample.image_points[rows], K[:, None], D[:, None], self.rig.distortion_model),
-            focal=K[:, [0, 1], [0, 1]]
-        )[0]
+            T_o2c[rows] = refine_poses(
+                T_o2c[rows],
+                object_points=self._object_points,
+                points_norm=undistort_to_norm(image_points[rows], K[:, None], D[:, None], self.rig.distortion_model),
+                focal=K[:, [0, 1], [0, 1]]
+            )[0]
 
-        logger.debug(f"[MIRROR_CORRECTED] Frame {sample.frame_idx}: {len(rows)} PnP poses mirrored to agree with the others.")
+        logger.debug(f"[POSE_CORRECTED] Frame {sample.frame_idx}: {len(rows)} mirrored, {len(turned)} turned.")
 
-        return T_o2c.astype(np.float32)
+        return replace(sample, T_o2c=T_o2c.astype(np.float32), image_points=image_points, blur=blur)
 
     def _consensus_poses(self, T_o2w_votes: np.ndarray) -> Optional[np.ndarray]:
 
@@ -1802,6 +1841,12 @@ class MultiviewCalibrationTool:
         C = self._nb_cameras
         N = self._object_points.shape[0]
         samples = list(self._samples_stack)[-P:]
+
+        if len(self._turns) > 1:    # some were stored before all cameras were positioned
+            samples = [
+                self._disambiguate_poses(s, self.rig.T_c2w[s.cam_indices], self.positioned_mask[s.cam_indices])
+                    for s in samples
+            ]
 
         pts = np.zeros((C, P, N, 2), dtype=np.float32)
         vis = np.zeros((C, P, N), dtype=bool)
