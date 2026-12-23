@@ -804,7 +804,7 @@ class CameraModel(Versioned, IOMixin, CameraMixin):
         """
         depth = np.asarray(depth)
 
-        return self.unproject(self.image_corners[:4], depth)
+        return self.unproject(self.image_corners[:4], depth, remove_distortion=False)
 
     # ──────────────── (De)serialisation and copy ────────────────
 

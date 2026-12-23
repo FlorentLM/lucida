@@ -1028,7 +1028,7 @@ class CameraRig(Versioned, IOMixin, CameraMixin):
         if depth.ndim == 0:
             depth = np.broadcast_to(depth, (len(self),))
 
-        frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None])
+        frustum_bases = self.unproject(self.image_corners[:, :4], depth[:, None], remove_distortion=False)
         return np.concatenate((frustum_bases, self.centers[:, None, :]), axis=1)
 
     # Plural accessors for clarity
