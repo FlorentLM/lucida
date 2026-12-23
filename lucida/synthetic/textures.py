@@ -76,6 +76,23 @@ def load_grey(image: Union[np.ndarray, str, Path]) -> np.ndarray:
     return img.astype(np.float32) / (255.0 if img.dtype == np.uint8 else 1.0)
 
 
+def load_normals(image: Union[np.ndarray, str, Path]) -> np.ndarray:
+    """
+    Normal map (BGR, uint8 or float in [0, 1] or image file, OpenGL's: y up) as x, y, z, flat on average
+    """
+    if isinstance(image, (str, Path)):
+        img = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        if img is None:
+            raise FileNotFoundError(image)
+    else:
+        img = np.asarray(image)
+
+    normals = img[..., ::-1].astype(np.float32) * (2 / 255.0 if img.dtype == np.uint8 else 2.0) - 1
+    normals[..., :2] -= normals[..., :2].mean((0, 1))
+
+    return normals / normals[..., 2].mean()
+
+
 class Pyramid:
 
     def __init__(self, image: np.ndarray):

@@ -16,3 +16,8 @@ example.toml
 docs/
 
 uv.lock
+
+/lucida/synthetic/assets/Paper001_4K-PNG/*
+!/lucida/synthetic/assets/Paper001_4K-PNG/*_Color.png
+!/lucida/synthetic/assets/Paper001_4K-PNG/*_NormalGL.png
+!/lucida/synthetic/assets/Paper001_4K-PNG/*_License_CC0-1.0.txt

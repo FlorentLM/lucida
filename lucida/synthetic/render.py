@@ -10,7 +10,7 @@ from lucida.geometry import (
 )
 from lucida.synthetic.scene import Plane
 from lucida.synthetic.dirt import Dirt
-from lucida.synthetic.textures import Pyramid, load_grey
+from lucida.synthetic.textures import Pyramid, load_grey, load_normals
 from lucida.synthetic.sensor import Sensor
 from lucida.synthetic.motion import Trajectory
 
@@ -142,6 +142,8 @@ class Renderer:
         ink: float = 0.06,       # Reflectance of the print
         paper: float = 0.9,
         texture: Union[np.ndarray, str, Path, None] = None,    # Image of blank paper: the board's is as uneven
+        normals: Union[np.ndarray, str, Path, None] = None,
+        light: Optional[Sequence[float]] = None,    # Towards the light (world), length: strength (ambient light: 1.0)
         dirt: float = 0.0,       # Stains, specks and fibres over the board (0.0 to 1.0)
         background: float = 0.4,        # Where no plane of the scene is
         scene: Sequence[Plane] = (),
@@ -164,6 +166,12 @@ class Renderer:
         if texture is not None:
             grey = load_grey(texture)
             self.texture = Pyramid(grey / np.median(grey))     # `paper` sets the level
+
+        if (normals is None) != (light is None):
+            raise ValueError("Both `normals` and `light` must be passed")
+
+        self.normals = None if normals is None else Pyramid(load_normals(normals))
+        self.light = None if light is None else np.asarray(light, dtype=np.float64)
 
         steps = (np.arange(supersample) + 0.5) / supersample - 0.5
         self.steps = [(a, b) for b in steps for a in steps]
@@ -228,13 +236,14 @@ class Renderer:
 
         return self._backdrop[1:]
 
-    def _levels(self, idx: np.ndarray, H: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _levels(self, idx: np.ndarray, H: np.ndarray, light: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
         """
         Reflectance of the board's ink and paper at each pixel (flat indices).
+        light: x right, y up, z out of the visible side
         """
 
         ink, paper = np.full(len(idx), self.ink), np.full(len(idx), self.paper)
-        if len(idx) == 0 or (self.texture is None and self.dirt is None):
+        if len(idx) == 0 or (self.texture is None and self.normals is None and self.dirt is None):
             return ink, paper
 
         x0, y0, x1, y1 = self.pattern.extent
@@ -261,6 +270,10 @@ class Renderer:
         if self.dirt is not None:
             keep, add = sample(self.dirt).T
             ink, paper = keep * ink + add, keep * paper + add
+
+        if self.normals is not None:
+            shade = (1 + np.maximum(sample(self.normals) @ light, 0)) / (1 + max(light[2], 0))
+            ink, paper = ink * shade, paper * shade
 
         return ink, paper
 
@@ -290,7 +303,10 @@ class Renderer:
         idx = np.flatnonzero(on)
 
         behind, scene = depths[idx], values[idx]
-        ink, paper = self._levels(idx, H)
+        light = None
+        if self.light is not None:      # y down, printed side towards -z
+            light = np.asarray(T_board)[:3, :3].T @ self.light * (1, -1, -1 if front else 1)
+        ink, paper = self._levels(idx, H, light)
 
         def sample(q, hidden=None):
             """Reflectance r at board points q, depth z, board point x,y"""
