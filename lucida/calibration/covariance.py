@@ -25,7 +25,7 @@ def synthetic_prior_covariances(
         fix_pixel_ratio: bool,
         sigma_f: Union[float, np.ndarray],
         sigma_c: Union[float, np.ndarray],
-        sigma_d: float,
+        sigma_d: Union[float, np.ndarray],
         sigma_r: float,
         sigma_t: float
     ) -> Tuple[np.ndarray, np.ndarray]:
@@ -38,7 +38,7 @@ def synthetic_prior_covariances(
         fix_pixel_ratio: Whether the fx/fy ratio is fixed (fx and fy then fully correlated)
         sigma_f: Focal length (px), scalar or one per camera
         sigma_c: Principal point (px), scalar or one per camera
-        sigma_d: Distortion coefficients
+        sigma_d: Distortion coefficients, scalar or (C, nb coefficients)
         sigma_r: Rotation (radians)
         sigma_t: Translation (scene units)
 
@@ -53,7 +53,7 @@ def synthetic_prior_covariances(
 
     sigma_f = np.broadcast_to(np.asarray(sigma_f, dtype=np.float64).reshape(-1, 1), (nb_cameras, 2))
     sigma_c = np.broadcast_to(np.asarray(sigma_c, dtype=np.float64).reshape(-1, 1), (nb_cameras, 2))
-    sigma_d = np.full((nb_cameras, len(dist_coeffs_names(distortion_model))), sigma_d)
+    sigma_d = np.broadcast_to(sigma_d, (nb_cameras, len(dist_coeffs_names(distortion_model))))
     intr_variances = np.concatenate([sigma_f, sigma_c, sigma_d], axis=1) ** 2 + eps
     intrinsics_cov = intr_variances[:, :, None] * np.eye(intr_variances.shape[1])
 

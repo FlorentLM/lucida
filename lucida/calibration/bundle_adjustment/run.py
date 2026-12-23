@@ -256,6 +256,7 @@ def run_bundle_adjustment(
     )
 
     lb, ub = layout.bounds(
+        K=K,
         images_sizes_wh=images_sizes_wh,
         distortion_bounds=bounds if bounds is not None else DistortionBounds()
     )

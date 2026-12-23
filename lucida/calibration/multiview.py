@@ -15,7 +15,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior, rescale_covariance
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
-    run_bundle_adjustment, SolverSettings, scene_scale, DEFAULT_TOLERANCE
+    run_bundle_adjustment, SolverSettings, scene_scale, long_lens_factor, DEFAULT_TOLERANCE
 )
 from lucida.calibration.detectors import Detection
 from lucida.calibration.pnp import solve_pnp
@@ -1080,13 +1080,17 @@ class MultiviewCalibrationTool:
         # Priors and outlier scale given for 1 px of noise: with s px (from an earlier solve), sigmas / s, scale * s
         def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0) -> dict:
 
+            sigma_d = np.full((self._nb_cameras, len(dist_coeffs_names(fit_model))), scenario.distortion_change)
+            if fit_model != 'fisheye':
+                sigma_d[:, 0] *= long_lens_factor(K0, img_sizes_wh)     # k1
+
             synth_extr, synth_intr = synthetic_prior_covariances(
                 nb_cameras=self._nb_cameras,
                 distortion_model=fit_model,
                 fix_pixel_ratio='pixel_ratio' in fixed,
                 sigma_f=sigma_f,
                 sigma_c=sigma_c,
-                sigma_d=scenario.distortion_change,
+                sigma_d=sigma_d,
                 sigma_r=np.deg2rad(scenario.rotation_change),
                 sigma_t=scenario.position_change / 100 * depth
             )

@@ -17,6 +17,16 @@ if TYPE_CHECKING:
     from .priors import PriorInfo
 
 
+# A lens is considered 'long' if k1 = 1.0 moves the image corners by less than that
+MIN_CORNER_EFFECT = 0.1     # 10% of distance to the centre
+
+
+def long_lens_factor(K: ArrayLike, images_sizes_wh: ArrayLike) -> np.ndarray:
+    """k1 grows as f^2 for the same distortion in the image."""
+    r = 0.5 * np.hypot(*np.asarray(images_sizes_wh, dtype=np.float64).T) / np.asarray(K)[:, 0, 0]
+    return np.maximum(1.0, MIN_CORNER_EFFECT / r ** 2)
+
+
 class ParameterLayout:
     """
     Structure of the optimisation vector x in blocks (only the free parameters):
@@ -462,7 +472,7 @@ class ParameterLayout:
 
         return scales
 
-    def bounds(self, images_sizes_wh, distortion_bounds: 'DistortionBounds') -> Tuple[np.ndarray, np.ndarray]:
+    def bounds(self, K, images_sizes_wh, distortion_bounds: 'DistortionBounds') -> Tuple[np.ndarray, np.ndarray]:
 
         lb = np.full(self.size, -np.inf)
         ub = np.full(self.size, np.inf)
@@ -494,10 +504,15 @@ class ParameterLayout:
                 }
                 per_coeff = [by_name[n] for n in self.dist_names]
 
-            bound = np.asarray(per_coeff, dtype=np.float64)[self.d_free]
+            bound = np.tile(np.asarray(per_coeff, dtype=np.float64), (self.nb_cams, 1))
 
-            lb[self._d_index] = -bound
-            ub[self._d_index] = bound
+            if self.distortion_model != 'fisheye':
+                radial = [n in ('k1', 'k2', 'k3') for n in self.dist_names]
+                bound[:, radial] *= long_lens_factor(K, images_sizes_wh)[:, None]
+
+            for i in reversed(range(self.nb_cams)):     # Shared
+                lb[self._d_index[i]] = -bound[i, self.d_free]
+                ub[self._d_index[i]] = bound[i, self.d_free]
 
         return lb, ub
 

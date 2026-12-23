@@ -7,6 +7,6 @@ from .run import (
 )
 from .kernel import cost_function, jax_residual_weights
 from .priors import PriorInfo
-from .layout import ParameterLayout, scene_scale
+from .layout import ParameterLayout, scene_scale, long_lens_factor
 from .solver import color_jacobian_columns, SchurSolver, sparse_least_squares, DENSE_NORMAL_EQUATIONS_MAX_PARAMS
 from .posterior import covariance_from_jacobian, MAX_COVARIANCE_PARAMS
