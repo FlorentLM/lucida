@@ -435,6 +435,7 @@ def _fit_views(
         object_poses=np.concatenate([np.reshape(p, (-1, 4, 4)) for p in poses]),
         object_points=board_points,
         object_points_std=points_std / noise if points_std.any() else None,
+        prior_noise=noise,
         images_sizes_wh=np.array([c.image_size for c in intrinsics], dtype=np.int32),
         points2d_observed=observed,
         visibility_mask=visible,
@@ -550,7 +551,7 @@ def refine_camera(
     )
 
 
-FOCAL_STD_MARGIN = 5.0  # Safety factor on the std dev of f (this std underestimates the real error)
+FOCAL_STD_MARGIN = 5.0  # Safety factor on the std dev of f (it does not include systematic errors, like a bent board)
 MAX_FOCAL_GAIN = 1.02   # Warn about the lens specs if other focals divide the reprojection error by this or more
 
 

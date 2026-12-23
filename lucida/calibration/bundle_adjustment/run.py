@@ -121,6 +121,8 @@ def run_bundle_adjustment(
         shared: Sequence[Tuple[Sequence[str], Optional[Sequence[int]]]] = (),
         covariance_intrinsics: Optional[np.ndarray] = None,
         covariance_extrinsics: Optional[np.ndarray] = None,
+        prior_noise: float = 1.0,
+        pp_std: Optional[np.ndarray] = None,
         prior_K: Optional[np.ndarray] = None,
         object_points_std: Optional[ArrayLike] = None,
         known_distances: Optional[Tuple[np.ndarray, np.ndarray]] = None,
@@ -476,13 +478,26 @@ def run_bundle_adjustment(
     }
 
     # Jacobian at the solution and posterior covariance
+    frames = np.broadcast_to(np.arange(P)[:, None], (C, P, N)).ravel()
+
+    prior_std = np.full(len(res.fun) - 3 * C * P * N, prior_noise)
+    if pp_std is not None and prior_info.intrinsics_srim is not None:
+        first = 0 if prior_info.extrinsics_srim is None else prior_info.extrinsics_srim[..., 0].size
+        names = [layout.k_names[i] if i < layout.nb_k else '' for i in layout.intr_free]
+        rows = first + np.arange(C * len(names)).reshape(C, -1)[:, [n in ('cx', 'cy') for n in names]]
+        used = np.sqrt(np.asarray(covariance_intrinsics)[:, [2, 3], [2, 3]])
+        prior_std[rows] = (np.reshape(pp_std, (-1, 1)) / used)[:, [n in names for n in ('cx', 'cy')]]
+
     try:
         J = jac_wrapped(res.x).tocsr() if use_sparse else jac_wrapped(res.x)
         results['jacobian'] = csr_matrix(J)
         full_cov, cov_intr_final, cov_extr_final = covariance_from_jacobian(
             res, J, layout,
             nb_data=3 * C * P * N,
-            nb_observed=2 * int(n_valid)
+            nb_observed=2 * int(n_valid),
+            frames=np.concatenate([np.repeat(frames, 2), frames]),
+            prior_std=prior_std,
+            board=object_points if object_poses is not None else None
         )
 
         if cov_intr_final is not None:

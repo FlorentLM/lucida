@@ -102,7 +102,7 @@ class MonocularSettings:
     min_area: float = 0.1           # % of the image a view must add to be kept
 
     # Store std devs x this factor (used as the intrinsics covariance in multiview tool)
-    std_inflation: float = 3.0   # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
+    std_inflation: float = 1.0   # 0 = don't store (extrinsics pass re-estimates intrinsics from scratch)
 
     # Whether to use MonocularCalibrationTool.fallback_intrinsics if compute fails
     fallback: bool = True

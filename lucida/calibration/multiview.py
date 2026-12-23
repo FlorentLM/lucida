@@ -80,6 +80,9 @@ MAX_MIRRORED = 0.6
 NB_LAST_POSES = 20
 MIN_PLACING_SAMPLES = 10
 
+# Standard dev of the principal points around the image centre or a first guess (% of largest image side)
+PP_STD = 1.0
+
 
 class MultiviewCalibrationTool:
     """
@@ -1095,12 +1098,12 @@ class MultiviewCalibrationTool:
                 sigma_t=scenario.position_change / 100 * depth
             )
 
-            cov_intr = synth_intr
+            cov_intr, pp_std = synth_intr, PP_STD / 100 * img_sizes_wh.max(axis=1)
 
             # the rig's covariance if usable (same shape and f and pp estimated)
             if (fit_model == model and prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
                     and valid_prior(prior_intr)):
-                cov_intr = np.asarray(prior_intr, dtype=np.float64)
+                cov_intr, pp_std = np.asarray(prior_intr, dtype=np.float64), None
 
             cov_extr = np.asarray(prior_extr, dtype=np.float64) if prior_extr is not None else synth_extr
 
@@ -1116,6 +1119,8 @@ class MultiviewCalibrationTool:
                 ),
                 covariance_intrinsics=cov_intr / noise ** 2,
                 covariance_extrinsics=cov_extr / noise ** 2,
+                prior_noise=noise,
+                pp_std=pp_std,
                 distortion_model=fit_model,
                 title=title
             )
@@ -1143,7 +1148,7 @@ class MultiviewCalibrationTool:
             best = self._keep_extra_coefficients(model, ba_args, best, label, noise=noise_level(best[1]))
 
         # Again with the priors scaled to the noise
-        elif prior_intr is not None or prior_extr is not None:
+        else:
             res = best[1]
             best = run_bundle_adjustment(
                 D=np.asarray(res['D_opt'], dtype=np.float64),

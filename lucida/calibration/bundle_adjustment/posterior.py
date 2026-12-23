@@ -1,7 +1,7 @@
 """
 Posterior covariance of the camera parameters, from the Jacobian at the solution.
 """
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple, Union
 
 import numpy as np
 from scipy.sparse import bsr_matrix, csr_matrix, diags as sparse_diags
@@ -11,37 +11,47 @@ if TYPE_CHECKING:
 
 
 # For the dense posterior covariance
-MAX_COVARIANCE_PARAMS = 6000       # for the dense posterior covariance
+MAX_COVARIANCE_PARAMS = 6000
+
+# Errors last longer than a frame (blur, detection bias in one part of the image, etc): group frames to better estimate
+NB_GROUPS = 30
 
 
-def _camera_block_inverse(JtJ, nc: int, b: int, order: np.ndarray, reg: float) -> Optional[np.ndarray]:
+def _influence(J: csr_matrix, local: Optional[Tuple[int, int, np.ndarray]]) -> np.ndarray:
     """
-    Top-left (nc, nc) block of inv(JtJ + reg * I)
-    Eliminates the trailing part with Schur complement (reordered by 'order' into blocks of size b).
-    None if that part is not block-diagonal.
+    Effect of each residual on the shared parameters: inv(J^T @ J) @ J^T, transposed.
+    The 'local' ones (per frame / point) are eliminated first if they are not coupled to each other.
     """
-    JtJ = csr_matrix(JtJ)
-    n = JtJ.shape[0]
-    idx = np.concatenate([np.arange(nc), nc + order])
-    JtJ = JtJ[idx][:, idx]
-    m = (n - nc) // b
+    n = J.shape[1]
+    reg = 1e-12
 
-    D = JtJ[nc:, nc:].tocoo()
-    if np.any(D.row // b != D.col // b):
-        return None     # Local parameters coupled to each other
+    if local is not None:
+        nc, b, order = local
 
-    D_blocks = np.zeros((m, b, b))
-    np.add.at(D_blocks, (D.row // b, D.row % b, D.col % b), D.data)
-    D_blocks += reg * np.eye(b)
-    D_inv = np.linalg.inv(D_blocks)
+        ordered = J[:, np.concatenate([np.arange(nc), nc + order])]
+        H = (ordered.T @ ordered).tocsr()
+        blocks = H[nc:, nc:].tocoo()
 
-    D_inv_sparse = bsr_matrix((D_inv, np.arange(m), np.arange(m + 1)), shape=(n - nc, n - nc))
-    B = JtJ[:nc, nc:]
-    A = JtJ[:nc, :nc].toarray() + reg * np.eye(nc)
+        if np.all(blocks.row // b == blocks.col // b):
+            m = (n - nc) // b
+            D = np.zeros((m, b, b))
+            np.add.at(D, (blocks.row // b, blocks.row % b, blocks.col % b), blocks.data)
+            D_inv = bsr_matrix((np.linalg.inv(D + reg * np.eye(b)), np.arange(m), np.arange(m + 1)), shape=(n - nc, n - nc))
 
-    S = A - (B @ D_inv_sparse @ B.T).toarray()
+            follow = (D_inv @ H[nc:, :nc]).tocsr()      # How local params follow shared params
+            S = (H[:nc, :nc] - H[:nc, nc:] @ follow).toarray() + reg * np.eye(nc)
 
-    return np.linalg.inv(S)
+            return (ordered[:, :nc] - ordered[:, nc:] @ follow) @ np.linalg.inv(S)
+
+    if n > MAX_COVARIANCE_PARAMS:
+        raise ValueError(f"Too many parameters ({n} > {MAX_COVARIANCE_PARAMS}) for dense covariance estimate")
+
+    JtJ = (J.T @ J).toarray() + reg * np.eye(n)
+
+    try:
+        return J @ np.linalg.inv(JtJ)
+    except np.linalg.LinAlgError:
+        return J @ np.linalg.pinv(JtJ)
 
 
 def covariance_from_jacobian(
@@ -50,15 +60,15 @@ def covariance_from_jacobian(
         layout: 'ParameterLayout',
         nb_data: Optional[int] = None,
         nb_observed: Optional[int] = None,
-        residual_variance: Optional[float] = None
+        frames: Optional[np.ndarray] = None,
+        prior_std: Union[float, np.ndarray] = 1.0,
+        board: Optional[np.ndarray] = None
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
     """
-    Estimates the camera intrinsics and extrinsics covariance from the Jacobian at the solution:
-    Cov = (Jd^T @ Jd / sigma^2 + Jp^T @ Jp)^{-1}, with Jd the rows of the data (noise variance sigma^2,
-        estimated from their residuals) and Jp the rows of the priors.
+    Covariance of the camera intrinsics and extrinsics, from the Jacobian at the solution.
 
-    Per-point / per-frame parameters are eliminated with the Schur complement if possible,
-    otherwise the full matrix is inverted.
+    Nearby frames have similar errors, so it is measured from groups of frames, then averaged with
+    the covariance for independent errors (more stable, but too small on its own).
 
     Args:
         result: scipy.optimize.OptimizeResult from least_squares
@@ -68,7 +78,10 @@ def covariance_from_jacobian(
                  None: all of them.
         nb_observed: Number of actual observations among them (2 per visible point: the rows of points that are
                      not seen are always zero and do not count as degrees of freedom). None: all of them
-        residual_variance: If None, estimated from residuals. Otherwise use this value.
+        frames: Frame of each data row, in order of time. None: all errors are independent
+        prior_std: Actual std dev of the priors' residuals (one value, or one per row)
+        board: Nominal board points (N, 3), if they are optimised: the covariance is then the scene covariance scaled
+               to the size of this board
 
     Returns:
         camera_covariance: Covariance of the camera parameters (the [K, D, extrinsics] part of the vector)
@@ -76,59 +89,59 @@ def covariance_from_jacobian(
         covariance_extrinsics: Optional per-camera extrinsics covariance (C-1, 6, 6) (or (C, 6, 6) without
                                origin camera), or None
     """
-    n_params = len(result.x)
 
-    # Estimate residual variance if not provided
-    nb_data = len(result.fun) if nb_data is None else nb_data
+    fun = np.asarray(result.fun, dtype=np.float64)
+    nb_data = len(fun) if nb_data is None else nb_data
     nb_observed = nb_data if nb_observed is None else nb_observed
 
-    J = csr_matrix(J)
+    J = csr_matrix(J, dtype=np.float64)
+    squares = J.multiply(J)
+    sensitivity = np.sqrt(np.asarray(squares.sum(axis=0)).ravel())
 
-    if residual_variance is None:
-        # (points not seen, held, or free of their prior have empty columns or rows)
-        squares = J.multiply(J)
-        nb_priors = np.count_nonzero(squares[nb_data:].sum(axis=1))
-        dof = max(1, nb_observed + nb_priors - np.count_nonzero(squares.sum(axis=0)))
-        residual_variance = np.sum(result.fun[:nb_data] ** 2) / dof
+    # (points not seen, held, or free of their prior have empty columns or rows)
+    free = sensitivity > 0
+    nb_priors = np.count_nonzero(squares[nb_data:].sum(axis=1))
+    dof = max(1, nb_observed + nb_priors - np.count_nonzero(free))
 
-    # Prior rows (in units of the data rows (x sigma) so that sigma^2 * (J^T @ J)^{-1} is the covariance above)
-    row_scale = np.ones(len(result.fun))
-    row_scale[nb_data:] = np.sqrt(residual_variance)
-    J = J.multiply(row_scale[:, None]).tocsr()
-
-    # J^T @ J (Hessian approximation)
-    JtJ = J.T @ J
-    sensitivity = np.sqrt(JtJ.diagonal())
-    sensitivity[sensitivity == 0] = 1.0
-    units = sparse_diags(1.0 / sensitivity)
-    JtJ = (units @ JtJ @ units).tocsr()
-    reg = 1e-12
-
-    camera_cov = None
-    local = layout.local_blocks()
-    if local is not None:
-        nc, b, order = local
-        try:
-            camera_cov = _camera_block_inverse(JtJ, nc, b, order, reg)
-        except np.linalg.LinAlgError:
-            camera_cov = None
-
-    if camera_cov is None:
-        if n_params > MAX_COVARIANCE_PARAMS:
-            raise ValueError(f"Too many parameters ({n_params} > {MAX_COVARIANCE_PARAMS}) for dense covariance estimate")
-
-        JtJ_reg = JtJ.toarray() + reg * np.eye(n_params)
-        try:
-            camera_cov = np.linalg.inv(JtJ_reg)
-        except np.linalg.LinAlgError:
-            camera_cov = np.linalg.pinv(JtJ_reg)    # fallback to pseudo-inverse
+    units = 1.0 / np.where(free, sensitivity, 1.0)
+    W = _influence((J @ sparse_diags(units)).tocsr(), layout.local_blocks())
+    W = np.asarray(W) * units[:W.shape[1]]
 
     nc = layout.nb_camera_params
-    camera_cov = camera_cov[:nc, :nc]
 
-    sensitivity = sensitivity[:len(camera_cov)]
-    full_cov = residual_variance * camera_cov / (sensitivity[:, None] * sensitivity)
+    if board is not None and 'extrinsics' in layout and 'object_points' in layout:
+        points = layout.blocks['object_points']
+        P = np.asarray(board, dtype=np.float64) - np.mean(board, axis=0)
+        scale = W[:, points] @ (P / np.sum(P ** 2)).ravel()
 
-    intr_cov, extr_cov = layout.split_covariance(full_cov)
+        for i in range(len(layout.optim_cams)):
+            t = layout.extrinsics_indices(i)[3:]
+            W[:, t] -= scale[:, None] * np.asarray(result.x)[t]
 
-    return full_cov, intr_cov, extr_cov
+    W, free = W[:, :nc], free[:nc]
+    data, priors = W[:nb_data], W[nb_data:] * np.reshape(prior_std, (-1, 1))
+
+    cov = np.sum(fun[:nb_data] ** 2) / dof * (data.T @ data)
+
+    if frames is not None:
+        used = np.asarray(squares[:nb_data].sum(axis=1)).ravel() > 0
+        found, rank = np.unique(np.asarray(frames)[used], return_inverse=True)
+
+        G = min(len(found), NB_GROUPS)
+
+        if G > 1:
+            pull = np.zeros((G, nc))
+            np.add.at(pull, rank * G // len(found), data[used] * fun[:nb_data][used, None])
+            grouped = G / (G - 1) * nb_observed / dof * (pull.T @ pull)
+
+            std = np.sqrt(np.diag(cov))[free]
+            corr = lambda c: c[np.ix_(free, free)] / (std[:, None] * std)
+
+            k = np.count_nonzero(free)
+
+            ratio = np.trace(np.linalg.pinv(corr(cov), rcond=1e-10, hermitian=True) @ corr(grouped)) / k
+            cov = (G * grouped + k * max(ratio, 1.0) * cov) / (G + k)
+
+    cov += priors.T @ priors
+
+    return cov, *layout.split_covariance(cov)
