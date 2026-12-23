@@ -13,6 +13,7 @@ from lucida.calibration.monocular import MonocularCalibrationTool
 from lucida.calibration.intrinsics import refine_board
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.profiles import Profile
+from lucida.calibration.sync import find_offsets, shift_tracks
 from lucida.utils import MultiVideoCapture, match_strings, probe_video
 
 logger = logging.getLogger(__name__)
@@ -363,6 +364,8 @@ def calibrate_extrinsics(
         trust_intrinsics: Optional[bool] = None,
         refine: Union[bool, str] = True,
         on_progress: Optional[Callable[[int, dict], None]] = None,
+        max_offset: float = 0,
+        times: Optional[Sequence[np.ndarray]] = None,
 ) -> Tuple[bool, np.ndarray]:
     """
     Runs multiview extrinsics Bundle Adjustment over pre-recorded videos.
@@ -378,6 +381,11 @@ def calibrate_extrinsics(
                           By default, they are trusted if all cameras have an intrinsics covariance.
         on_progress(frame_idx, stats), if given, is called periodically with
         {samples, min_samples, coverage (one value per camera), shared (weakest link), min_shared}.
+        max_offset: For non-synchronised cameras: videos can be off up to this (or by this amount in
+                    unit of 'times'), and are synchronised from the board's motion. This is slower.
+                    0 if they are synchronised already.
+        times: Optional frames timestamps (one array per camera), for cameras with different or irregular
+               framerates. The motion then corrects what remains (if max_offset is not 0).
 
     Returns: (success, observed_points)
     """
@@ -385,15 +393,20 @@ def calibrate_extrinsics(
 
     tool = MultiviewCalibrationTool(rig, board, anchor_cam=anchor, min_samples=min_samples, profile=profile)
     detector = board.get_detector()
+
     if min_coverage is None:
         min_coverage = tool.profile.multiview.min_coverage
+
     min_shared = int(tool.profile.multiview.min_shared_samples) if len(rig) > 1 else 0
+
+    synchronise = bool(max_offset) or times is not None
+    tracks = []     # board points of every frame (C, N, 2) if they have to be synchronised
 
     with MultiVideoCapture(videos) as reader:
         frame_idx = 0
         try:
             while True:
-                if frame_idx % step != 0:
+                if frame_idx % step != 0 and not synchronise:
                     if not reader.grab():
                         break
                     frame_idx += 1
@@ -401,6 +414,9 @@ def calibrate_extrinsics(
                 ok, frames = reader.read()
                 if not ok:
                     break
+
+                if synchronise:
+                    tracks.append(np.full((len(rig), board.points_count, 2), np.nan))
 
                 for cam_idx, frame in enumerate(frames):
                     cam = rig[cam_idx]
@@ -414,7 +430,9 @@ def calibrate_extrinsics(
                         distortion_model=cam.distortion_model
                     )
 
-                    if detection.valid:
+                    if detection.valid and synchronise:
+                        tracks[-1][cam_idx] = detection.image_points
+                    elif detection.valid:
                         tool.register_detection(cam_idx, frame_idx, detection)
 
                 tool.flush(frame_idx)  # all cameras have been read for this frame
@@ -436,6 +454,20 @@ def calibrate_extrinsics(
 
         except KeyboardInterrupt:
             logger.info('[calibrate_extrinsics] Interrupted, using samples so far.')
+
+    if tracks:
+        tracks = np.stack(tracks, axis=1)
+
+        offsets = find_offsets(rig, tracks, max_offset, times) if max_offset else np.zeros(len(rig))
+        if offsets is None:
+            return False, np.asarray(tool.observed_points)
+
+        for frame_idx, points in enumerate(shift_tracks(tracks, offsets, times).swapaxes(0, 1)):
+
+            if frame_idx % step == 0:
+                for cam_idx, uv in enumerate(points):
+                    tool.register_detection(cam_idx, frame_idx, uv)
+                tool.flush(frame_idx)
 
     tool.flush()
 

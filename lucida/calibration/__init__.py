@@ -2,6 +2,7 @@ from .profiles import Profile, RefineSettings, RefineScenarios
 from .monocular import MonocularCalibrationTool
 from .multiview import MultiviewCalibrationTool
 from .points import PointsCalibrationTool
+from .sync import find_offsets, shift_tracks
 from .spheres import find_spheres, fit_sphere, locate_spheres, spheres_as_points
 from .boards import CalibrationTarget, ChessBoard, CharucoBoard, AprilGrid, Markers
 from .detectors import Detector, ChessboardDetector, CharucoDetector, AprilGridDetector, MarkerDetector

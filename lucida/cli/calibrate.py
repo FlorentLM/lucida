@@ -267,6 +267,8 @@ def main():
     parser.add_argument("--anchor", default=None, help="Camera to anchor extrinsics to")
     parser.add_argument("--level", action="store_true", help="Level the calibrated scene: Z up, lowest points at Z = 0")
     parser.add_argument("--step", type=int, default=1, help="Process every Nth frame")
+    parser.add_argument("--max-offset", type=int, default=0, metavar="FRAMES",
+                        help="For non synchronised cameras: How many FRAMES apart they may be (default: 0, already synchronised)")
     parser.add_argument("--samples", type=int, default=None,
                          help="Min samples required (overrides the profile's [monocular] and [multiview] min_samples)")
     parser.add_argument("--coverage", type=float, default=None,
@@ -390,7 +392,8 @@ def main():
                 min_coverage=args.coverage,
                 step=args.step,
                 profile=profile, refine=refine,
-                on_progress=_bar_progress(bar)
+                on_progress=_bar_progress(bar),
+                max_offset=args.max_offset
             )
 
         if not ok:
