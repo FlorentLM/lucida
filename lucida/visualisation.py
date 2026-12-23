@@ -626,6 +626,7 @@ def draw_calibration_scene(
         T_view = np.asarray(view_transform)
     elif rig.metadata.get('axes') == LEVEL_AXES:
         T_view = np.eye(4)      # already Z up
+    else:
         T_view = coordinate_systems['matplotlib']
 
     T_view = np.diag([-1.0 if axis in flip.lower() else 1.0 for axis in 'xyz'] + [1.0]) @ T_view
