@@ -37,6 +37,14 @@ class CalibrationTarget(ABC):
     def copy(self):
         return self.from_dict(self.to_dict())
 
+    @property
+    def ambiguities(self) -> int:
+        """
+        In-plane turns that the detector can't tell apart:
+        0: none, 1: half turn, 2: half turn + quarter turns
+        """
+        return 0
+
     def same_pattern(self, other: 'CalibrationTarget') -> bool:
         """Whether it is the same target (apart from measured or refined points)."""
         mine, theirs = self.to_dict(), other.to_dict()
@@ -73,11 +81,12 @@ class ChessBoard(CalibrationTarget, Versioned, type_name='chess'):
         if rows < 2 or cols < 2:
             raise ValueError(f"{type(self).__name__} must be least 2x2 squares.")
 
-        if type(self) is ChessBoard and (rows + cols) % 2 == 0:
-            warnings.warn(f"{rows}x{cols} chessboard looks the same upside down: prefer odd rows + cols, or ChArUco.")
-
         self.rows = rows
         self.cols = cols
+
+        if self.ambiguities:
+            warnings.warn(f"{rows}x{cols} chessboard looks the same upside down: prefer odd rows + cols, or ChArUco.")
+
         self.square_length = square_length
 
         # Object points in 3D (the ones that are detected)
@@ -105,6 +114,12 @@ class ChessBoard(CalibrationTarget, Versioned, type_name='chess'):
 
     def _repr_char(self, is_black: bool) -> str:
         return '\u2590' + '\u2588' + '\u2589' if is_black else '   '
+
+    @property
+    def ambiguities(self) -> int:
+        if type(self) is not ChessBoard or (self.rows + self.cols) % 2:
+            return 0
+        return 2 if self.rows == self.cols else 1
 
     @property
     def black_parity(self) -> int:
