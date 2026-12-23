@@ -411,7 +411,7 @@ def _fit_views(
     Returns:
         BA results, observed (C, P, N, 2) and their visibility (C, P, N): view p is only seen by its camera
     """
-    from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
+    from lucida.calibration.bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings
     from lucida.calibration.profiles import DistortionBounds
 
     C = len(intrinsics)
@@ -434,14 +434,14 @@ def _fit_views(
         cameras_poses=np.tile(np.eye(4), (C, 1, 1)),
         object_poses=np.concatenate([np.reshape(p, (-1, 4, 4)) for p in poses]),
         object_points=board_points,
-        object_points_std=points_std / noise if points_std.any() else None,
-        prior_noise=noise,
+        priors=Priors(points_std=points_std if points_std.any() else None),
+        noise=noise,
         images_sizes_wh=np.array([c.image_size for c in intrinsics], dtype=np.int32),
         points2d_observed=observed,
         visibility_mask=visible,
         distortion_model=intrinsics[0].distortion_model,
         fixed=fixed | {'extrinsics'} | (set() if points_std.any() else {'points'}),
-        settings=SolverSettings(edge_weight=1.0, outlier_scale=5.0 * noise, jacobian_mode='sparse'),
+        settings=SolverSettings(edge_weight=1.0, outlier_scale=5.0, jacobian_mode='sparse'),
         bounds=DistortionBounds(k_radial=10.0, k_higher=10.0, p_tangential=1.0, s_prism=1.0, tilt=1.0),
         silent=True
     )

@@ -6,7 +6,7 @@ from .sync import find_offsets, shift_tracks
 from .spheres import find_spheres, fit_sphere, locate_spheres, spheres_as_points
 from .boards import CalibrationTarget, ChessBoard, CharucoBoard, AprilGrid, Markers
 from .detectors import Detector, ChessboardDetector, CharucoDetector, AprilGridDetector, MarkerDetector
-from .bundle_adjustment import run_bundle_adjustment, SolverSettings
+from .bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings
 from .covariance import synthetic_prior_covariances
 from .detectors import Detection
 from .pnp import solve_pnp

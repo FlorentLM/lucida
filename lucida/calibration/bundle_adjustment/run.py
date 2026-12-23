@@ -22,7 +22,7 @@ from lucida.geometry.projective import uninvertible_image_fraction, undistort_to
 from jax.typing import ArrayLike
 from lucida.jaxconf import jax, jnp, jit
 from .kernel import cost_function, jax_residual_weights
-from .priors import PriorInfo
+from .priors import PriorInfo, Priors
 from .layout import ParameterLayout, scene_scale
 from .solver import color_jacobian_columns, sparse_least_squares, JacobianPattern, CompressedJacobian
 from .posterior import covariance_from_jacobian
@@ -84,7 +84,7 @@ class SolverSettings:
         edge_weight: Weight of points in the image corners relative to the principal point (1 = uniform)
         edge_falloff: Exponent of the weight falloff with distance to the principal point (2 = quadratic, larger
                       values drop the weights closer to the corners)
-        outlier_scale: Cauchy loss scale in px: residuals above it count as outliers
+        outlier_scale: Cauchy loss scale, times the noise: residuals above it count as outliers
         tolerance: Convergence tolerance
         max_evaluations: Maximum cost function evaluations
         jacobian_mode: 'dense' (full Jacobian + SciPy's least_squares), 'sparse' (coloured Jacobian + custom sparse
@@ -119,20 +119,15 @@ def run_bundle_adjustment(
         distortion_model: 'DistortionModel' = 'standard',
         fixed: Union[str, Sequence[str]] = (),
         shared: Sequence[Tuple[Sequence[str], Optional[Sequence[int]]]] = (),
-        covariance_intrinsics: Optional[np.ndarray] = None,
-        covariance_extrinsics: Optional[np.ndarray] = None,
-        prior_noise: float = 1.0,
-        pp_std: Optional[np.ndarray] = None,
-        prior_K: Optional[np.ndarray] = None,
-        object_points_std: Optional[ArrayLike] = None,
-        known_distances: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+        priors: Priors = Priors(),
+        noise: float = 1.0,
         settings: SolverSettings = SolverSettings(),
         bounds: Optional[DistortionBounds] = None,
         title: Optional[Any] = None,
         silent: bool = False
 ) -> Tuple[bool, Dict]:
     """
-    Run bundle adjustment with optional covariance-based priors.
+    Run bundle adjustment with optional priors.
 
     Args:
         K: Initial camera matrices (C, 3, 3)
@@ -145,7 +140,7 @@ def run_bundle_adjustment(
         object_poses: Initial object poses as T matrices (P, 4, 4), or None
         origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
                         the world frame: fixed 3D points ('points' and 'poses' fixed, or at least 3 with a finite
-                        'object_points_std'), or extrinsics priors
+                        std dev in the priors), or extrinsics priors
         distortion_model: Distortion model type
         fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'pixel_ratio' (fx/fy ratio),
                'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
@@ -154,17 +149,8 @@ def run_bundle_adjustment(
                     Parameters: 'f', 'fx', 'fy', 'cx', 'cy', 'K', 'D', 'intrinsics', single distortion coefficients,
                     or 'lens_focal' (same lens focal length).
                     Each shared intrinsics prior counts 1/n.
-        covariance_intrinsics: Optional intrinsics covariance (C, dim, dim) in the stored layout [fx, fy, cx, cy, d...].
-                               If None, no priors are applied.
-        covariance_extrinsics: Optional covariance matrix for extrinsics. If None, no priors are applied.
-        prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to (how close is set by
-                 covariance_intrinsics). Default: the initial ones
-        object_points_std: Optional, std dev of the optimised 3D points around their initial values (same units):
-                           one value, one per axis (0 = that coordinate stays fixed, e.g. z for a flat board), or
-                           one per point and axis (inf = free).
-                           For a rigid object (points and poses optimised), this is what defines its frame and its
-                           scale: the points end as close to the initial ones as the observations allow
-        known_distances: Optional, between optimised points: indices (M, 2), and the distances with their std dev (M, 2).
+        priors: What is known beforehand (Priors object)
+        noise: Noise of the observations (px per axis): sets how much they weigh against the priors
         settings: Solver tuning
         bounds: Distortion coefficient bounds (the profile's [distortion_bounds]), defaults if None
         title: Optional BA name or label, for progress report only
@@ -190,11 +176,12 @@ def run_bundle_adjustment(
     # Setup (NumPy)
     C, P, N, _ = points2d_observed.shape
     fixed = {fixed} if isinstance(fixed, str) else set(fixed)
+    outlier_scale = settings.outlier_scale * noise
 
     if origin_cam_idx is None:
         fixed_points = object_points is not None and 'poses' in fixed and ('points' in fixed or (
-            np.ndim(object_points_std) == 2 and np.isfinite(object_points_std).all(axis=-1).sum() >= 3))
-        if not ('extrinsics' in fixed or fixed_points or covariance_extrinsics is not None):
+            np.ndim(priors.points_std) == 2 and np.isfinite(priors.points_std).all(axis=-1).sum() >= 3))
+        if not ('extrinsics' in fixed or fixed_points or priors.extrinsics is not None):
             raise ValueError("origin_cam_idx=None needs fixed 3D points or extrinsics priors to define the world frame.")
 
     elif not 0 <= origin_cam_idx < C:
@@ -235,7 +222,7 @@ def run_bundle_adjustment(
         focals=(np.asarray(K)[:, 0, 0] + np.asarray(K)[:, 1, 1]) / 2,
         silent=silent,
         pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1],
-        nb_tied_points=int(np.max(known_distances[0])) + 1 if known_distances is not None else 0
+        nb_tied_points=int(np.max(priors.distances[0])) + 1 if priors.distances is not None else 0
     )
 
     x0 = layout.pack(
@@ -300,9 +287,7 @@ def run_bundle_adjustment(
         **{k: jnp.array(v) for k, v in layout.arrays().items()}
     }
 
-    # Prepare prior information from covariances
-    prior_info = PriorInfo.build(layout, initial_params, covariance_intrinsics, covariance_extrinsics,
-                                 object_points, object_points_std, prior_K, known_distances)
+    prior_info = PriorInfo.build(layout, initial_params, priors, object_points, noise)
 
     # Compiled once per layout structure, data is passed in
     data = (fixed_params, img_pts_jax, points_weights_jax, prior_info)
@@ -337,7 +322,7 @@ def run_bundle_adjustment(
             prior_info.extrinsics_srim is not None,
             prior_info.intrinsics_srim is not None,
             prior_info.points_mean is not None,
-            None if known_distances is None else np.asarray(known_distances[0]).tobytes()
+            None if priors.distances is None else np.asarray(priors.distances[0]).tobytes()
         )
         pattern = _patterns.get(key)
 
@@ -397,7 +382,7 @@ def run_bundle_adjustment(
                 fun_wrapped, jac_wrapped, np.asarray(x0),
                 lb=np.asarray(lb), ub=np.asarray(ub),
                 x_scale=scales,
-                f_scale=settings.outlier_scale,
+                f_scale=outlier_scale,
                 tolerance=settings.tolerance,
                 max_nfev=settings.max_evaluations,
                 local_blocks=layout.local_blocks(),
@@ -413,7 +398,7 @@ def run_bundle_adjustment(
                 bounds=((np.asarray(lb) - x0) / scales, (np.asarray(ub) - x0) / scales),
                 method='trf',
                 loss=reprojection_loss,
-                f_scale=settings.outlier_scale,
+                f_scale=outlier_scale,
                 ftol=settings.tolerance,
                 xtol=settings.tolerance,
                 gtol=settings.tolerance,
@@ -480,13 +465,13 @@ def run_bundle_adjustment(
     # Jacobian at the solution and posterior covariance
     frames = np.broadcast_to(np.arange(P)[:, None], (C, P, N)).ravel()
 
-    prior_std = np.full(len(res.fun) - 3 * C * P * N, prior_noise)
-    if pp_std is not None and prior_info.intrinsics_srim is not None:
+    prior_std = np.full(len(res.fun) - 3 * C * P * N, noise)
+    if priors.pp_std is not None and prior_info.intrinsics_srim is not None:
         first = 0 if prior_info.extrinsics_srim is None else prior_info.extrinsics_srim[..., 0].size
         names = [layout.k_names[i] if i < layout.nb_k else '' for i in layout.intr_free]
         rows = first + np.arange(C * len(names)).reshape(C, -1)[:, [n in ('cx', 'cy') for n in names]]
-        used = np.sqrt(np.asarray(covariance_intrinsics)[:, [2, 3], [2, 3]])
-        prior_std[rows] = (np.reshape(pp_std, (-1, 1)) / used)[:, [n in names for n in ('cx', 'cy')]]
+        used = np.sqrt(np.asarray(priors.intrinsics)[:, [2, 3], [2, 3]]) / noise
+        prior_std[rows] = (np.reshape(priors.pp_std, (-1, 1)) / used)[:, [n in names for n in ('cx', 'cy')]]
 
     try:
         J = jac_wrapped(res.x).tocsr() if use_sparse else jac_wrapped(res.x)
@@ -501,7 +486,7 @@ def run_bundle_adjustment(
         )
 
         if cov_intr_final is not None:
-            results['covariance_intrinsics'] = layout.to_stored(cov_intr_final, covariance_intrinsics)
+            results['covariance_intrinsics'] = layout.to_stored(cov_intr_final, priors.intrinsics)
 
         if cov_extr_final is not None:
             results['covariance_extrinsics'] = cov_extr_final

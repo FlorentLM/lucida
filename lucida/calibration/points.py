@@ -5,7 +5,7 @@ import numpy as np
 
 from lucida.core.camera_rig import CameraRig
 from lucida.calibration.profiles import Profile
-from lucida.calibration.bundle_adjustment import run_bundle_adjustment, SolverSettings
+from lucida.calibration.bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings
 from lucida.calibration.pnp import solve_pnp
 from lucida.calibration.covariance import valid_prior, rescale_covariance
 from lucida.geometry import (
@@ -755,9 +755,11 @@ class PointsCalibrationTool:
                 origin_cam_idx=anchor_idx,
                 distortion_model=self.rig.distortion_model,
                 fixed=fixed,
-                covariance_intrinsics=None if fix_intrinsics else prior_intr,
-                object_points_std=None if points_std is None else np.repeat(points_std.reshape(-1, 1), 3, axis=1),
-                known_distances=None if points_exact else distances,
+                priors=Priors(
+                    intrinsics=None if fix_intrinsics else prior_intr,
+                    points_std=None if points_std is None else np.repeat(points_std.reshape(-1, 1), 3, axis=1),
+                    distances=None if points_exact else distances
+                ),
                 settings=SolverSettings(edge_weight=1.0, tolerance=tolerance, max_evaluations=max_nfev),
                 bounds=self.profile.distortion_bounds,
                 title=title, silent=silent

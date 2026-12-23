@@ -15,7 +15,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior, rescale_covariance
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
-    run_bundle_adjustment, SolverSettings, scene_scale, long_lens_factor, DEFAULT_TOLERANCE
+    run_bundle_adjustment, Priors, SolverSettings, scene_scale, long_lens_factor, DEFAULT_TOLERANCE
 )
 from lucida.calibration.detectors import Detection
 from lucida.calibration.pnp import solve_pnp
@@ -1076,12 +1076,10 @@ class MultiviewCalibrationTool:
             object_points=self._object_points,
             origin_cam_idx=self._anchor_cam_idx,
             shared=shared,
-            prior_K=prior_K,
             bounds=self.profile.distortion_bounds,
         )
 
-        # Priors and outlier scale given for 1 px of noise: with s px (from an earlier solve), sigmas / s, scale * s
-        def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0) -> dict:
+        def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0, points_std=None) -> dict:
 
             sigma_d = np.full((self._nb_cameras, len(dist_coeffs_names(fit_model))), scenario.distortion_change)
             if fit_model != 'fisheye':
@@ -1113,14 +1111,12 @@ class MultiviewCalibrationTool:
                 settings=SolverSettings(
                     edge_weight=scenario.edge_weight,
                     edge_falloff=scenario.edge_falloff,
-                    outlier_scale=scenario.outlier_scale * noise,
+                    outlier_scale=scenario.outlier_scale,
                     tolerance=tolerance,
                     max_evaluations=scenario.solver_max_evaluations
                 ),
-                covariance_intrinsics=cov_intr / noise ** 2,
-                covariance_extrinsics=cov_extr / noise ** 2,
-                prior_noise=noise,
-                pp_std=pp_std,
+                priors=Priors(intrinsics=cov_intr, K=prior_K, pp_std=pp_std, extrinsics=cov_extr, points_std=points_std),
+                noise=noise,
                 distortion_model=fit_model,
                 title=title
             )
@@ -1147,7 +1143,7 @@ class MultiviewCalibrationTool:
         if nested:
             best = self._keep_extra_coefficients(model, ba_args, best, label, noise=noise_level(best[1]))
 
-        # Again with the priors scaled to the noise
+        # Again with the noise
         else:
             res = best[1]
             best = run_bundle_adjustment(
@@ -1155,7 +1151,7 @@ class MultiviewCalibrationTool:
                 **ba_args(model, self._continue_from(res), label, noise=noise_level(res))
             )
 
-        def solve_again(res: Dict, title: str, noise: float, object_poses=None, **extra) -> Tuple[bool, Dict]:
+        def solve_again(res: Dict, title: str, noise: float, object_poses=None, points_std=None, **extra) -> Tuple[bool, Dict]:
 
             D = np.asarray(res['D_opt'], dtype=np.float64)
             fit_model = 'simple' if nested and not D[:, 4:].any() else model    # extra coefficients not kept
@@ -1164,7 +1160,7 @@ class MultiviewCalibrationTool:
             if object_poses is not None:
                 start['object_poses'] = object_poses
 
-            args = {**ba_args(fit_model, start, title, noise=noise), **extra}
+            args = {**ba_args(fit_model, start, title, noise, points_std), **extra}
             ok, new = run_bundle_adjustment(D=D[:, :4] if fit_model != model else D, **args)
             new['D_opt'] = np.pad(new['D_opt'], ((0, 0), (0, D.shape[1] - new['D_opt'].shape[1])))
 
@@ -1186,13 +1182,12 @@ class MultiviewCalibrationTool:
 
         if board_tolerance > 0 or board_flatness > 0:
             res = best[1]
-            noise = noise_level(res)
 
             board_args = dict(
                 title=f'{label} (board)',
-                noise=noise,
+                noise=noise_level(res),
                 fixed=fixed - {'points'},
-                object_points_std=np.array([board_tolerance, board_tolerance, board_flatness]) / noise
+                points_std=np.array([board_tolerance, board_tolerance, board_flatness])
             )
             ok, refined = solve_again(res, **board_args)
 
