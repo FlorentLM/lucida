@@ -72,6 +72,14 @@ MAX_FOCAL_JUMP = 0.05
 # Errors above this many times the median (and above the BA's default outlier scale) are outliers
 MAX_ERROR_RATIO = 5.0
 
+# Samples used for the relative pose of two cameras (for speed)
+MAX_PAIR_SAMPLES = 100
+
+# Online: cameras are placed again if one had more than this share of its last poses mirrored to agree with the others
+MAX_MIRRORED = 0.6
+NB_LAST_POSES = 20
+MIN_PLACING_SAMPLES = 10
+
 
 class MultiviewCalibrationTool:
     """
@@ -150,6 +158,10 @@ class MultiviewCalibrationTool:
 
         # First-sighting poses of cameras (not yet positioned) waiting for confirmation: one per turn (R, 4, 4)
         self._pending_positions: Dict[int, np.ndarray] = {}
+
+        # Keep track of whether the poses had to be mirrored (and keep samples needed to place the cameras again)
+        self._mirrored = [deque(maxlen=NB_LAST_POSES) for _ in range(self._nb_cameras)]
+        self._placing_samples = MIN_PLACING_SAMPLES
 
         # Samples for BA
         self._min_samples = min_samples if min_samples is not None else settings.min_samples
@@ -446,6 +458,8 @@ class MultiviewCalibrationTool:
             positioned_cams = self.positioned_mask
             logger.info(f"Tool bootstrapped origin using camera: {self.rig.get_name(self._anchor_cam_idx)}")
 
+        self._fix_placement()
+
         sample = self._pack_observations(detections)
 
         # Only positioned cameras vote for object pose
@@ -458,6 +472,10 @@ class MultiviewCalibrationTool:
         # Get votes for object-to-world (T_o2w)
         T_c2w = self.rig.T_c2w[active_indices]
         corrected = self._disambiguate_poses(sample, T_c2w, is_known)
+
+        for i in np.flatnonzero(is_known) if np.sum(is_known) > 1 else ():
+            turned = not np.array_equal(corrected.image_points[i], sample.image_points[i], equal_nan=True)
+            self._mirrored[active_indices[i]].append(not turned and not np.array_equal(corrected.T_o2c[i], sample.T_o2c[i]))
 
         # Consensus
         T_o2w = self._consensus_poses(T_c2w[is_known] @ corrected.T_o2c[is_known])
@@ -526,6 +544,26 @@ class MultiviewCalibrationTool:
 
         self._object_poses_stack.append(T_o2w)  # only added to the stack if novel enough
         self._store_sample(sample)
+
+    def _fix_placement(self):
+        """
+        Place the cameras again from all the samples if one was (wrongly) placed from a mirrored board pose.
+        Most of its next (good) poses are then mirrored to agree with it.
+        """
+
+        if self.keep_poses or self._anchor_cam_idx is None or self.sample_count < self._placing_samples:
+            return
+
+        if not any(len(m) == NB_LAST_POSES and np.mean(m) > MAX_MIRRORED for m in self._mirrored):
+            return
+
+        self._placing_samples = 2 * self.sample_count      # less and less often because it takes longer with more samples
+
+        if self._init_poses_from_samples():
+            self._forget_poses()
+
+        for m in self._mirrored:
+            m.clear()
 
     def _store_sample(self, sample: MultiviewSample):
         offsets = np.cumsum([0] + [monitor.grid.size for monitor in self.coverage_monitors])
@@ -1457,19 +1495,24 @@ class MultiviewCalibrationTool:
 
         rows = known[best % 2 == 1]
         if len(rows):
-            cams = sample.cam_indices[rows]
-            K, D = self.rig.K[cams], self.rig.D[cams]
-
-            T_o2c[rows] = refine_poses(
-                T_o2c[rows],
-                object_points=self._object_points,
-                points_norm=undistort_to_norm(image_points[rows], K[:, None], D[:, None], self.rig.distortion_model),
-                focal=K[:, [0, 1], [0, 1]]
-            )[0]
+            T_o2c[rows] = self._refine_poses(T_o2c[rows], image_points[rows], sample.cam_indices[rows])
 
         logger.debug(f"[POSE_CORRECTED] Frame {sample.frame_idx}: {len(rows)} mirrored, {len(turned)} turned.")
 
         return replace(sample, T_o2c=T_o2c.astype(np.float32), image_points=image_points, blur=blur)
+
+    def _refine_poses(self, T_o2c: np.ndarray, image_points: np.ndarray, cams: np.ndarray) -> np.ndarray:
+        """
+        Board poses (V, 4, 4) adjusted to their points (V, N, 2), each in its own camera (V,).
+        """
+        K, D = self.rig.K[cams], self.rig.D[cams]
+
+        return refine_poses(
+            T_o2c,
+            object_points=self._object_points,
+            points_norm=undistort_to_norm(image_points, K[:, None], D[:, None], self.rig.distortion_model),
+            focal=K[:, [0, 1], [0, 1]]
+        )[0]
 
     def _consensus_poses(self, T_o2w_votes: np.ndarray) -> Optional[np.ndarray]:
 
@@ -1729,35 +1772,45 @@ class MultiviewCalibrationTool:
         """
         Camera poses (C, 4, 4, camera-to-world, anchor at origin) from the consensus of all the samples.
 
-        Each sample gives an estimate of the relative pose of each pair of cameras.
-        For each pair, the estimate most others agree with is averaged with them,
-        and the cameras are chained to the anchor through the best supported pairs.
+        For each camera pair, average the relative poses that agree across samples.
+        Both mirror poses of the board are tried in each view, and the ones that reproject best are kept.
+        The cameras are then chained to the anchor through the best pairs.
 
         Cameras that cannot be reached keep their current pose.
         """
 
         C = self._nb_cameras
-        candidates: Dict[Tuple[int, int], List[np.ndarray]] = {}
+        first = np.cumsum([0] + [len(s.cam_indices) for s in samples])      # first view of each sample
+        views: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
 
-        for sample in samples:
-            cams = np.asarray(sample.cam_indices)
-            T_o2c = np.asarray(sample.T_o2c, dtype=np.float64)
-            T_c2o = np.asarray(invert_transform(T_o2c))
+        # same random order for all the pairs, so that they use the same views
+        for s in np.random.default_rng(0).permutation(len(samples)):
 
-            for a in range(len(cams)):
-                for b in range(len(cams)):
-                    if cams[a] < cams[b]:
-                        # pose of camera b in the frame of camera a
-                        candidates.setdefault((int(cams[a]), int(cams[b])), []).append(T_o2c[a] @ T_c2o[b])
+            for a, cam_a in enumerate(samples[s].cam_indices):
+                for b, cam_b in enumerate(samples[s].cam_indices):
+                    pair = views.setdefault((int(cam_a), int(cam_b)), []) if cam_a < cam_b else None
 
-        if not candidates:
+                    if pair is not None and len(pair) < MAX_PAIR_SAMPLES:
+                        pair.append((first[s] + a, first[s] + b))
+
+        if not views:
             return None
+
+        cams = np.concatenate([s.cam_indices for s in samples])
+        image_points = np.concatenate([s.image_points for s in samples])
+        poses = np.concatenate([s.T_o2c for s in samples]).astype(np.float64)[:, None].repeat(2, axis=1)
+
+        used = np.unique(np.concatenate(list(views.values())))
+        poses[used, 1] = self._refine_poses(mirror_transform(poses[used, 0]), image_points[used], cams[used])
 
         edges = {}
 
-        for pair, stack in candidates.items():
+        for (cam_a, cam_b), seen in views.items():
+            in_a, in_b = np.array(seen).T
+            T_a, T_b = poses[in_a], poses[in_b]     # (S, 2, 4, 4)
 
-            M = np.stack(stack)
+            # Pose of camera b in the frame of camera a
+            M = (T_a[:, :, None] @ invert_transform(T_b)[:, None]).reshape(-1, 4, 4)
 
             quats, t = quaternion_from_matrix(np.asarray(M[:, :3, :3])), M[:, :3, 3]
 
@@ -1769,14 +1822,35 @@ class MultiviewCalibrationTool:
                             + self._max_rotation_disagreement_rad * float(np.median(np.linalg.norm(t, axis=-1))))
 
             agree = (d_rot < self._max_rotation_disagreement_rad) & (d_trans < trans_thresh)
-            support = agree.sum(axis=1)
-            members = agree[int(np.argmax(support))]
 
-            q = quaternion_average(quats[members])
-            T = np.asarray(compose_transform_matrix(vector_from_quaternion(q), np.asarray(t[members].mean(axis=0))),
-                           dtype=np.float64)
+            groups = []     # (T, support)
+            free = np.ones(len(M), dtype=bool)
 
-            edges[pair] = (T, int(members.sum()))
+            while free.any():
+                support = (agree & free).sum(axis=1) * free
+                members = agree[int(np.argmax(support))] & free
+
+                if groups and members.sum() < 0.5 * groups[0][1]:
+                    break
+
+                q = quaternion_average(quats[members])
+                T = np.asarray(compose_transform_matrix(vector_from_quaternion(q), np.asarray(t[members].mean(axis=0))),
+                               dtype=np.float64)
+
+                groups.append((T, int(members.sum())))
+                free &= ~members
+
+            if len(groups) > 1:
+                observed = image_points[np.stack([in_a, in_b])]
+                errors = np.array([self._pair_rms((cam_a, cam_b), T, T_a, T_b, observed) for T, _ in groups])
+                best, second = np.argsort(errors)[:2]
+
+                # Less support if choice is unclear
+                T, support = groups[best]
+                edges[cam_a, cam_b] = (T, support * (1.0 - errors[best] / max(errors[second], 1e-9)))
+
+            else:
+                edges[cam_a, cam_b] = groups[0]
 
         # Chain cameras to anchor
         poses = np.asarray(self.rig.T_c2w, dtype=np.float64).copy()
@@ -1806,9 +1880,33 @@ class MultiviewCalibrationTool:
 
         return poses
 
+    def _pair_rms(self, cams, T_b2a, T_a, T_b, observed) -> float:
+        """
+        Median reprojection RMS (px) of a relative pose between 2 cameras.
+        T_a, T_b: both possible board poses in each camera (S, 2, 4, 4). The best one is used for each sample.
+        """
+
+        votes = np.concatenate([T_a, T_b2a @ T_b], axis=1)      # in the first camera (S, 4, 4, 4)
+        cams = list(cams)
+
+        reproj = np.asarray(project_object_to_views(
+            object_points=self._object_points,
+            T_w2c=np.stack([np.eye(4), invert_transform(T_b2a)]),
+            T_o2w=votes.reshape(-1, 4, 4),
+            K=self.rig.K[cams],
+            D=self.rig.D[cams],
+            distortion_model=self.rig.distortion_model
+        ), dtype=np.float64).reshape(2, *votes.shape[:2], -1, 2)
+
+        sq = np.sum((reproj - observed[:, :, None]) ** 2, axis=-1)      # (2, S, 4, N)
+        seen = np.isfinite(observed).all(axis=-1)[:, :, None]
+        sq = np.where(seen, np.where(np.isfinite(sq), sq, np.inf), 0.0)
+
+        return float(np.median(np.sqrt(sq.sum(axis=(0, 3)) / seen.sum(axis=(0, 3))).min(axis=1)))
+
     def _init_poses_from_samples(self) -> bool:
         """
-        Replaces camera poses by their consensus over all samples (if lower median RMS).
+        Replaces camera poses by their consensus over all samples (if lower mean RMS).
         """
 
         samples = list(self._samples_stack)
@@ -1816,15 +1914,25 @@ class MultiviewCalibrationTool:
         if consensus is None:
             return False
 
-        current = np.asarray(self.rig.T_c2w, dtype=np.float64)
-        rms_current = float(np.median([self._sample_object_pose(s, current)[1] for s in samples]))
-        rms_consensus = float(np.median([self._sample_object_pose(s, consensus)[1] for s in samples]))
+        def corrected(T_c2w) -> Tuple[List[MultiviewSample], float]:
+            """The samples, the board poses that correspond to these cameras, and the mean RMS"""
+            everyone = np.ones(self._nb_cameras, dtype=bool)
+            out = [self._disambiguate_poses(s, T_c2w[s.cam_indices], everyone[s.cam_indices]) for s in samples]
+            rms = [self._sample_object_pose(s, T_c2w)[1] for s in out]
+
+            return out, float(np.mean(np.minimum(rms, np.max(self.rig[0].image_size))))
+
+        _, rms_current = corrected(np.asarray(self.rig.T_c2w, dtype=np.float64))
+
+        samples, rms_consensus = corrected(consensus)
 
         if not rms_consensus < rms_current:
-            logger.debug(f"[BA] Starting from online poses ({rms_current:.2f} px, consensus {rms_consensus:.2f} px).")
+            logger.debug(f"Camera poses kept ({rms_current:.2f} px, consensus {rms_consensus:.2f} px).")
             return False
 
-        logger.info(f"[BA] Starting from consensus poses ({rms_consensus:.2f} px, online {rms_current:.2f} px).")
+        logger.info(f"Cameras placed from the consensus of all samples (RMS {rms_current:.2f} -> {rms_consensus:.2f} px).")
+
+        self._samples_stack = deque(samples)
 
         with self.rig.locked():
             for cam_idx in range(self._nb_cameras):
@@ -1970,6 +2078,7 @@ class MultiviewCalibrationTool:
         self._samples_stack.clear()
         self._object_poses_stack.clear()
         self._link_counts[:] = 0
+        self._placing_samples = MIN_PLACING_SAMPLES
 
     @property
     def sample_count(self) -> int:
