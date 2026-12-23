@@ -1,6 +1,7 @@
 import cv2
+from dataclasses import replace
 import numpy as np
-from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence
+from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence, List
 from numpy.typing import ArrayLike
 from lucida.geometry import project_full, reprojection_metrics, compose_transform_matrix, undistort_points, are_collinear
 
@@ -283,3 +284,52 @@ def solve_poses(
             poses[i], rms[i] = T, metrics['rms_euclidean']
 
     return poses, rms
+
+
+def drop_outliers(
+        intrinsics: 'Intrinsics',
+        board_points: np.ndarray,
+        views: Sequence['Detection']
+    ) -> Tuple[List['Detection'], int]:
+    """
+    Views of a camera with known intrinsics, without the wonrg corners
+
+    Returns:
+        The views without wrong corners, and number of corners dropped
+    """
+
+    kept, dropped = [], 0
+
+    for view in views:
+        ok, T, metrics = solve_pnp(
+            *view.get_correspondences(board_points),
+            K=intrinsics.K,
+            D=intrinsics.D,
+            refine_method='VVS',
+            distortion_model=intrinsics.distortion_model
+        )
+
+        if ok and metrics['nb_outliers']:
+
+            reprojected = project_full(
+                points_world=np.asarray(board_points, dtype=np.float64),
+                T_w2c=T,
+                K=np.asarray(intrinsics.K, dtype=np.float64),
+                D=np.asarray(intrinsics.D, dtype=np.float64),
+                distortion_model=intrinsics.distortion_model
+            )
+            errors = np.linalg.norm(np.asarray(reprojected) - view.image_points, axis=-1)
+
+            # (not the points of a fisheye, PnP can't use)
+            median = np.median(errors[view.detected_ids[metrics['inliers']]])
+            far = errors > max(5.0, 5.0 * median)
+
+            if far.any():
+                points = np.array(view.image_points)
+                points[far] = np.nan
+                view = replace(view, image_points=points)
+                dropped += int(far.sum())
+
+        kept.append(view)
+
+    return kept, dropped

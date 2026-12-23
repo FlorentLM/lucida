@@ -10,7 +10,7 @@ from lucida.calibration.boards import ChessBoard, CharucoBoard
 from lucida.calibration.profiles import Profile, SQUARE_TOLERANCE
 from lucida.calibration.detectors import Detection
 from lucida.calibration.coverage import CoverageMonitor
-from lucida.calibration.pnp import solve_poses
+from lucida.calibration.pnp import solve_poses, drop_outliers
 from lucida.calibration.intrinsics import (
     CalibrateCameraResult, calibrate_camera, fixed_intrinsics, plausible_intrinsics, search_focal, refine_camera, focal_px,
     holds_focal, MAX_FOLD, MAX_RMS_BOARD, MAX_RMS_NOT_SQUARE
@@ -259,40 +259,54 @@ class MonocularCalibrationTool:
 
             starts.append((start, fixed_fit - {'f'}))
 
-        calib_results, no_k3 = None, False
+        # (nothing to calibrate: only the poses are unknown)
+        all_fixed = has_guess and fixed >= {'f', 'cx', 'cy', *dist_coeffs_names(guess.distortion_model)}
 
-        if has_guess and fixed >= {'f', 'cx', 'cy', *dist_coeffs_names(guess.distortion_model)}:
-            # Nothing to calibrate, only the poses are unknown
-            poses, rms = solve_poses(guess, points3d, self._samples)
+        views = list(self._samples)
 
-            calib_results = CalibrateCameraResult(
-                success=bool(np.isfinite(rms).all()),
-                intrinsics=guess,
-                poses=poses,
-                board_points=points3d,
-                rms_euclidean=float(np.sqrt(np.average(rms ** 2, weights=[s.nb_detected for s in self._samples]))),
-                rms_per_view=rms,
-                error_message="Some views have no pose."
-            )
-            starts = []
+        for attempts_left in (2, 1, 0):
+            calib_results, no_k3 = None, False
 
-        for start, fixed_start in starts:
-            res = calibrate_camera(start, points3d, self._samples, fixed=fixed_start)
+            if all_fixed:
+                poses, rms = solve_poses(guess, points3d, views)
 
-            # k3 only kept if the views can determine it. Within a few std devs of zero it fits mostly noise
-            # so solve again without it.
-            # (Note: OpenCV's std devs assume independent pixel noise, hence the high bar)
-            drop_k3 = False
-            if res.success and self.camera.distortion_model == 'standard' and 'k3' not in fixed:
-                k3, k3_std = res.intrinsics.D[4], res.intrinsics.std_err[8]
-                drop_k3 = bool(0 < abs(k3) < K3_MIN_SIGMAS * k3_std)
+                calib_results = CalibrateCameraResult(
+                    success=bool(np.isfinite(rms).all()),
+                    intrinsics=guess,
+                    poses=poses,
+                    board_points=points3d,
+                    rms_euclidean=float(np.sqrt(np.average(rms ** 2, weights=[v.nb_detected for v in views]))),
+                    rms_per_view=rms,
+                    error_message="Some views have no pose."
+                )
 
-            if drop_k3:
-                logger.info(f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f}: not determined, dropped.")
-                res = calibrate_camera(start, points3d, self._samples, fixed=fixed_start | {'k3'})
+            for start, fixed_start in () if all_fixed else starts:
+                res = calibrate_camera(start, points3d, views, fixed=fixed_start)
 
-            if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
-                calib_results, no_k3 = res, drop_k3
+                # k3 only kept if the views can determine it. Within a few std devs of zero it fits mostly noise
+                # so solve again without it.
+                # (Note: OpenCV's std devs assume independent pixel noise, hence the high bar)
+                drop_k3 = False
+                if res.success and self.camera.distortion_model == 'standard' and 'k3' not in fixed:
+                    k3, k3_std = res.intrinsics.D[4], res.intrinsics.std_err[8]
+                    drop_k3 = bool(0 < abs(k3) < K3_MIN_SIGMAS * k3_std)
+
+                if drop_k3:
+                    logger.info(f"[{self.camera.name}] k3 = {k3:.2f} +- {k3_std:.2f}: not determined, dropped.")
+                    res = calibrate_camera(start, points3d, views, fixed=fixed_start | {'k3'})
+
+                if calib_results is None or res.rms_euclidean < calib_results.rms_euclidean:
+                    calib_results, no_k3 = res, drop_k3
+
+            if not calib_results.success or not attempts_left:
+                break
+
+            # Again without any obviously wrong corners
+            views, dropped = drop_outliers(calib_results.intrinsics, points3d, views)
+            if not dropped:
+                break
+
+            logger.info(f"[{self.camera.name}] {dropped} wrong corners dropped.")
 
         # What OpenCV can't do: refine the printed board points and impose pixel shape
         if calib_results.success:
@@ -308,7 +322,7 @@ class MonocularCalibrationTool:
                 return refine_camera(
                     intrinsics=intrinsics,
                     board_points=points3d,
-                    views=self._samples,
+                    views=views,
                     poses=calib_results.poses,
                     rms=calib_results.rms_euclidean,
                     fixed=kept,
@@ -434,7 +448,7 @@ class MonocularCalibrationTool:
         # Only in final solve: warning if the model folds over observations (these points cant be undistorted)
         #   Note: folding in corners without observations is generally fine
         if update and not keep_samples:
-            pts = np.concatenate([np.asarray(s.detected_points, dtype=np.float64) for s in self._samples])
+            pts = np.concatenate([np.asarray(s.detected_points, dtype=np.float64) for s in views])
 
             if len(pts):
                 norm = np.asarray(

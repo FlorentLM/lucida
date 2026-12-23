@@ -13,7 +13,7 @@ from lucida.calibration.covariance import intrinsics_covariance_from_opencv
 from lucida.core.commons import dist_coeffs_names
 from lucida.core.intrinsics import Intrinsics
 from lucida.calibration.detectors import Detection
-from lucida.calibration.pnp import solve_poses, pnp_pose
+from lucida.calibration.pnp import solve_poses, pnp_pose, drop_outliers
 from lucida.calibration.profiles import SQUARE_TOLERANCE
 
 if TYPE_CHECKING:
@@ -690,11 +690,12 @@ def refine_board(
 
     board_points = np.asarray(board.object_points, dtype=np.float64)
 
-    # Starting poses (omitting views PnP can't solve)
+    # Starting poses (omitting wrong corners, and views PnP can't solve)
     kept = []
     poses = []
     for intr, cam_views in zip(intrinsics, views):
-        cam_poses, cam_rms = solve_poses(intr, board_points, cam_views, reject_outliers=True)
+        cam_views, _ = drop_outliers(intr, board_points, cam_views)
+        cam_poses, cam_rms = solve_poses(intr, board_points, cam_views)
         solved = np.isfinite(cam_rms)
 
         kept.append([view for view, ok in zip(cam_views, solved) if ok])
