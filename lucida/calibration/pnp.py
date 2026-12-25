@@ -3,12 +3,17 @@ from dataclasses import replace
 import numpy as np
 from typing import TYPE_CHECKING, Tuple, Optional, Literal, Union, Sequence, List
 from numpy.typing import ArrayLike
-from lucida.geometry import project_full, reprojection_metrics, compose_transform_matrix, undistort_points, are_collinear
+from lucida.geometry import (project_full, reprojection_metrics, compose_transform_matrix, undistort_points, are_collinear,
+                             mirror_transform, quaternion_distance, quaternion_from_matrix)
 
 if TYPE_CHECKING:
     from lucida.core.commons import DistortionModel
     from lucida.core.intrinsics import Intrinsics
     from lucida.calibration.detectors import Detection
+
+
+# Views whose poses are tried as the common one (for speed)
+MAX_REFERENCES = 50
 
 
 def _in_front(points3d, rvec, tvec) -> bool:
@@ -22,6 +27,48 @@ def _in_front(points3d, rvec, tvec) -> bool:
 
     n = len(depths)
     return bool((depths[n // 2] if n % 2 else 0.5 * (depths[n // 2 - 1] + depths[n // 2])) > 0)
+
+
+def pose_alternatives(T_o2c: np.ndarray, turns: np.ndarray) -> np.ndarray:
+    """
+    The poses in which a flat board has (nearly) the same image: turned in its plane, and mirrored (planar PnP ambiguity).
+
+    Args:
+        T_o2c: Board poses (V, 4, 4)
+        turns: Turns of the board that look the same (R, 4, 4)
+
+    Returns:
+        Alternatives (2 * R, V, 4, 4): for each turn, the pose then its mirror
+    """
+
+    both = np.stack([T_o2c, mirror_transform(T_o2c)])
+    return (both @ turns[:, None, None]).reshape(-1, *T_o2c.shape)
+
+
+def agreeing_alternatives(alternatives: np.ndarray, nb_references: int = 2, tolerance: float = 0.0) -> np.ndarray:
+    """
+    Which alternative of each view makes all the views agree (on the rotation of the board, or of a camera).
+
+    Args:
+        alternatives: What each view says for each of its alternatives (K, V, 4, 4) (first is the current one)
+        nb_references: The common rotation is one of the views' first nb_references alternatives
+        tolerance: Keep the current ones if they all agree within this angle (radians)
+
+    Returns:
+        Index of the alternative for each view (V,)
+    """
+
+    q = quaternion_from_matrix(alternatives)
+    references = q[:nb_references, ::1 + (q.shape[1] - 1) // MAX_REFERENCES]
+
+    # Angles to each reference (K, V, nb_references * views)
+    angles = quaternion_distance(q[:, :, None], references.reshape(-1, 4)).reshape(*q.shape[:2], -1)
+
+    if (angles[0, :, :references.shape[1]] <= tolerance).all():
+        return np.zeros(q.shape[1], dtype=int)
+
+    ref = np.argmin(angles.min(axis=0).sum(axis=0))
+    return np.argmin(angles[:, :, ref], axis=0)
 
 
 def pnp_pose(

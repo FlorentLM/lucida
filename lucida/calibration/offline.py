@@ -573,8 +573,12 @@ def calibrate_hand_eye(
     seen = np.isfinite(points2d).any(axis=(0, 2, 3))
     points2d = points2d[:, seen]
 
-    success = HandEyeCalibrationTool(rig, board, profile=profile).calibrate(
-        points2d, robot_poses[seen], robot_std=robot_std, refine_intrinsics=refine_intrinsics
+    tool = HandEyeCalibrationTool(rig, board, profile=profile)
+
+    success = tool.calibrate(
+        points2d, robot_poses[seen],
+        robot_std=robot_std,
+        refine_intrinsics=refine_intrinsics,
     )
 
-    return success, points2d
+    return success, tool.points2d if success else points2d

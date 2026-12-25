@@ -345,11 +345,8 @@ class ChessboardDetector(Detector):
         if chessboard_points is None and refine_points and downsampled:
             # Small or very tilted boards can be lost when downsampling (full resolution is too slow though)
             for max_size in (int(1.5 * self._downsample_size), 2 * self._downsample_size):
-                if max_size >= max_dim:
-                    break
-
                 chessboard_points = self._find_corners(frame, max_size, self._detection_flags)
-                if chessboard_points is not None:
+                if chessboard_points is not None or max_size >= max_dim:
                     break
 
         if chessboard_points is None:

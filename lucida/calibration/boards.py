@@ -7,6 +7,7 @@ import numpy as np
 import rtoml
 from numpy.typing import ArrayLike
 from lucida.core.mixins import Versioned, mutates
+from lucida.geometry import transform_points
 
 
 class CalibrationTarget(ABC):
@@ -44,6 +45,30 @@ class CalibrationTarget(ABC):
         0: none, 1: half turn, 2: half turn + quarter turns
         """
         return 0
+
+    @property
+    def turns(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        In-plane turns that the detector can't tell apart (R, 4, 4), and for each, the points order (R, N).
+        """
+
+        points = np.asarray(self.object_points, dtype=np.float64)
+        if not self.ambiguities:
+            return np.eye(4)[None], np.arange(len(points))[None]
+
+        cx, cy, _ = points.mean(axis=0)
+        quarter = np.array([
+            [0.0, -1.0,  0.0, cx + cy],
+            [1.0,  0.0,  0.0, cy - cx],
+            [0.0,  0.0,  1.0, 0.0],
+            [0.0,  0.0,  0.0, 1.0]
+        ])
+        turns = np.stack([np.linalg.matrix_power(quarter, k) for k in ((0, 2), (0, 1, 2, 3))[self.ambiguities - 1]])
+
+        turned = transform_points(points, turns)
+        orders = np.argmin(np.linalg.norm(turned[:, :, None] - points, axis=-1), axis=-1)
+
+        return turns, orders
 
     def same_pattern(self, other: 'CalibrationTarget') -> bool:
         """Whether it is the same target (apart from measured or refined points)."""

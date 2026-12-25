@@ -10,7 +10,7 @@ from lucida.core.camera_rig import CameraRig
 from lucida.calibration.boards import CalibrationTarget
 from lucida.calibration.bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings, loose_priors
 from lucida.calibration.covariance import valid_prior
-from lucida.calibration.pnp import solve_pnp
+from lucida.calibration.pnp import agreeing_alternatives, pose_alternatives, solve_pnp
 from lucida.calibration.profiles import Profile
 from lucida.geometry import (
     invert_transform, project_to_views, project_to_views_multi, reprojection_metrics, rotation_vector, transform_points
@@ -198,6 +198,7 @@ class HandEyeCalibrationTool:
         self._hand_eye: Optional[np.ndarray] = None         # (4, 4)
         self._object_poses: Optional[np.ndarray] = None     # (P, 4, 4)
         self._frames: Optional[np.ndarray] = None           # (P,)
+        self._points2d: Optional[np.ndarray] = None         # (C, P, N, 2)
 
         self._metrics: Dict[str, Any] = {}
 
@@ -271,7 +272,14 @@ class HandEyeCalibrationTool:
         start = self._find_start(uv, vis, A, board_points, K, D)
         if start is None:
             return False
-        T_w2c, X = start
+        T_w2c, X, turned = start
+
+        if turned.any():
+            logger.info(f"[HandEye] {int((turned > 0).sum())} views of the board turned the right way up.")
+
+            orders = self.board.turns[1][turned]        # (C, P, N)
+            uv = np.take_along_axis(uv, orders[..., None], axis=2)
+            vis = np.take_along_axis(vis, orders, axis=2)
 
         depth = float(np.median(np.linalg.norm(
             np.asarray(invert_transform(T_w2c))[:, None, :3, 3] - (A @ X)[None, :, :3, 3], axis=-1
@@ -461,31 +469,49 @@ class HandEyeCalibrationTool:
         self._hand_eye = X
         self._object_poses = T_o2w
         self._frames = frames
+        self._points2d = uv
         self._metrics = metrics
 
         logger.info(f"[HandEye] Calibrated {len(self.rig)} cameras from {len(frames)} poses (RMS {metrics['rms']:.2f} px).")
 
         return True
 
-    def _find_start(self, uv, vis, A, board_points, K, D) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    def _find_start(self, uv, vis, A, board_points, K, D) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
         """
-        Initial camera poses (and of the end effector and board).
+        Initial camera poses (and of the board on the end effector).
 
         Each camera estimates where the board is on the end effector, cameras are then placed from that estimate,
         and the estimate with the lowest reprojection error is kept.
 
         Returns:
-            T_w2c (C, 4, 4) and board to end effector (4, 4), or None if it failed
+            T_w2c (C, 4, 4), board to end effector (4, 4), and which of the board's turns each view is (C, P).
+            None if it failed
         """
 
         model = self.rig.distortion_model
         rng = np.random.default_rng(0)
+        turns, orders = self.board.turns
+
+        # Board poses, NaN without a view
+        T_o2c = np.full((*vis.shape[:2], 4, 4), np.nan)
+
+        for c, p in np.argwhere(vis.any(axis=-1)):
+            ok, T, _ = solve_pnp(
+                points3d=board_points[vis[c, p]],
+                points2d=uv[c, p][vis[c, p]],
+                K=K[c],
+                D=D[c],
+                refine_method='VVS',
+                distortion_model=model
+            )
+            if ok:
+                T_o2c[c, p] = T
 
         best, best_error = None, np.inf
 
         for c, cam in enumerate(self.rig):
 
-            X = self._solve_camera(uv[c], vis[c], A, board_points, K[c], D[c], rng)
+            X = self._solve_camera(T_o2c[c], A, board_points, turns, rng)
             if X is None:
                 logger.debug(f"[HandEye] No start from '{cam.name}'.")
                 continue
@@ -495,9 +521,23 @@ class HandEyeCalibrationTool:
             T_w2c = np.zeros((len(self.rig), 4, 4))
             errors = np.full(len(self.rig), np.inf)
 
+            turned = np.zeros(vis.shape[:2], dtype=int)
+
             for i in range(len(self.rig)):
+                uv_i, vis_i = uv[i], vis[i]
+
+                if len(turns) > 1:
+                    # Only the correct turns put the camera at the same place in all views
+                    seen = np.flatnonzero(np.isfinite(T_o2c[i]).all(axis=(1, 2)))
+
+                    placed = (A[seen] @ X) @ np.linalg.inv(pose_alternatives(T_o2c[i, seen], turns))
+                    turned[i, seen] = agreeing_alternatives(placed, nb_references=len(placed)) // 2
+
+                    uv_i = np.take_along_axis(uv_i, orders[turned[i]][..., None], axis=1)
+                    vis_i = np.take_along_axis(vis_i, orders[turned[i]], axis=1)
+
                 ok, T, _ = solve_pnp(
-                    points[vis[i]], uv[i][vis[i]], K[i], D[i],
+                    points[vis_i], uv_i[vis_i], K[i], D[i],
                     refine_method='LM', distortion_model=model, collinearity_tolerance=0.0
                 )
                 if not ok:
@@ -506,18 +546,18 @@ class HandEyeCalibrationTool:
                 T_w2c[i] = T
 
                 projected = np.asarray(project_to_views(
-                    points_world=points[vis[i]],
+                    points_world=points[vis_i],
                     T_w2c=T[None],
                     K=K[i][None],
                     D=D[i][None],
                     distortion_model=model
                 ))[0]
 
-                distances = np.linalg.norm(projected - uv[i][vis[i]], axis=-1)
+                distances = np.linalg.norm(projected - uv_i[vis_i], axis=-1)
                 errors[i] = np.median(np.where(np.isfinite(distances), distances, np.inf)) / K[i, 0, 0]
 
             if errors.max() < best_error:
-                best, best_error = (T_w2c, X), float(errors.max())
+                best, best_error = (T_w2c, X, turned), float(errors.max())
 
         if best is None or best_error > MAX_START_ERROR:
             logger.error("[HandEye] Robot poses don't match the views.")
@@ -527,42 +567,29 @@ class HandEyeCalibrationTool:
 
         return best
 
-    def _solve_camera(self, uv, vis, A, board_points, K, D, rng) -> Optional[np.ndarray]:
+    def _solve_camera(self, T_o2c, A, board_points, turns, rng) -> Optional[np.ndarray]:
         """
-        Pose of the board on the end effector (4, 4) from one camera.
+        Pose of the board on the end effector (4, 4) from the board poses in one camera (P, 4, 4).
 
         Some board poses can be mirrored, so this works like RANSAC: random subsets of views, then all the views
-        that agree with the best one.
+        that agree with the best one. If the board looks the same once turned, X is for one of its turns.
         """
 
-        frames = []
-        T_o2c = []
-
-        for p in np.flatnonzero(vis.any(axis=-1)):
-            ok, T, _ = solve_pnp(
-                points3d=board_points[vis[p]],
-                points2d=uv[p][vis[p]],
-                K=K,
-                D=D,
-                refine_method='VVS',
-                distortion_model=self.rig.distortion_model
-            )
-            if ok:
-                frames.append(p)
-                T_o2c.append(T)
-
-        if len(frames) < MIN_VIEWS:
+        valid = np.isfinite(T_o2c).all(axis=(1, 2))
+        if valid.sum() < MIN_VIEWS:
             return None
 
-        T_o2c = np.stack(T_o2c)
-        A = A[frames]
+        T_o2c = T_o2c[valid] @ turns[:, None]       # (R, V, 4, 4)
+        A = A[valid]
+        views = np.arange(len(A))
 
         corners = board_points[[0, -1, len(board_points) // 2]]
-        seen = np.asarray(transform_points(corners, T_o2c))      # (V, 3, 3)
-        depths = np.median(seen[..., 2], axis=1)
+        seen = np.asarray(transform_points(corners, T_o2c))      # (R, V, 3, 3)
+        depths = np.median(seen[0, ..., 2], axis=1)
 
         best = None
         off = None
+        turned = np.zeros(len(A), dtype=int)
         best_score = np.inf
 
         for attempt in range(self._nb_attempts + 3):
@@ -571,19 +598,28 @@ class HandEyeCalibrationTool:
 
             if is_random:
                 idx = rng.choice(len(A), min(self._subset_size, len(A)), replace=False)
+
+                # Between two views, the board turns by the same angle as the robot
+                robot_cos = np.einsum('ij,vij->v', A[idx[0], :3, :3], A[idx, :3, :3])
+                board_cos = np.einsum('ij,rvij->rv', T_o2c[0, idx[0], :3, :3], T_o2c[:, idx, :3, :3])
+                turn = np.argmin(np.abs(board_cos - robot_cos), axis=0)
+
             elif best is not None:
                 idx = np.flatnonzero(off <= 3.0 * np.median(off))
             else:
                 return None
 
             # AX = ZB with the board as the fixed frame
-            R_e2o, t_e2o, R_b2c, t_b2c = cv2.calibrateRobotWorldHandEye(
-                R_world2cam=list(T_o2c[idx, :3, :3]),
-                t_world2cam=list(T_o2c[idx, :3, 3:]),
-                R_base2gripper=list(A[idx, :3, :3]),
-                t_base2gripper=list(A[idx, :3, 3:]),
-                method=cv2.CALIB_ROBOT_WORLD_HAND_EYE_SHAH
-            )
+            try:
+                R_e2o, t_e2o, R_b2c, t_b2c = cv2.calibrateRobotWorldHandEye(
+                    R_world2cam=list(T_o2c[turn, idx, :3, :3]),
+                    t_world2cam=list(T_o2c[turn, idx, :3, 3:]),
+                    R_base2gripper=list(A[idx, :3, :3]),
+                    t_base2gripper=list(A[idx, :3, 3:]),
+                    method=cv2.CALIB_ROBOT_WORLD_HAND_EYE_SHAH
+                )
+            except cv2.error:       # rotations too similar
+                continue
 
             T_e2o = np.eye(4)
             T_b2c = np.eye(4)
@@ -596,11 +632,13 @@ class HandEyeCalibrationTool:
             # Between the board's corners seen by the camera and by the robot (relative to the depth)
             X = np.linalg.inv(T_e2o)
             predicted = np.asarray(transform_points(corners, T_b2c @ A @ X))
-            distances = np.linalg.norm(predicted - seen, axis=-1).mean(axis=1) / depths
+            distances = np.linalg.norm(predicted - seen, axis=-1).mean(axis=-1) / depths     # (R, V)
+            closest = np.argmin(distances, axis=0)
+            distances = distances[closest, views]
 
             score = float(np.median(distances))
             if not is_random or score < best_score:
-                best, off, best_score = X, distances, score
+                best, off, turned, best_score = X, distances, closest, score
 
         return best
 
@@ -615,15 +653,20 @@ class HandEyeCalibrationTool:
 
     @property
     def hand_eye(self) -> Optional[np.ndarray]:
-        """Board to end effector (4, 4)."""
+        """Board to end effector (4, 4). Camera in hand: board to robot base."""
         return self._hand_eye
 
     @property
     def object_poses(self) -> Optional[np.ndarray]:
-        """Board to robot base, for each pose in `frames` (P, 4, 4)."""
+        """Board to robot base, for each pose in `frames` (P, 4, 4). Camera in hand: board to end effector."""
         return self._object_poses
 
     @property
     def frames(self) -> Optional[np.ndarray]:
         """Indices of the robot poses used."""
         return self._frames
+
+    @property
+    def points2d(self) -> Optional[np.ndarray]:
+        """Board points for each pose in `frames` (C, P, N, 2), in the same order in all views if the board looks the same once turned."""
+        return self._points2d

@@ -18,7 +18,7 @@ from lucida.calibration.bundle_adjustment import (
     run_bundle_adjustment, Priors, SolverSettings, loose_priors, scene_scale, DEFAULT_TOLERANCE
 )
 from lucida.calibration.detectors import Detection
-from lucida.calibration.pnp import solve_pnp
+from lucida.calibration.pnp import agreeing_alternatives, pose_alternatives, solve_pnp
 from lucida.calibration.focus import fit_focus, fit_blur_noise
 from lucida.calibration.coverage import CoverageMonitor
 from lucida.calibration.intrinsics import plausible_intrinsics, normalize_board, focal_px
@@ -142,19 +142,8 @@ class MultiviewCalibrationTool:
         self._detection_buffer: List[Dict[int, Observation]] = [{} for _ in range(self._nb_cameras)]
         self._current_frame_indices = np.full(self._nb_cameras, -1, dtype=int)
 
-        # In-plane board turns the detector can't disinguish (R, 4, 4)
-        cx, cy = calibration_board.width / 2, calibration_board.height / 2
-        quarter = np.array([
-            [0.0, -1.0,  0.0, cx + cy],
-            [1.0,  0.0,  0.0, cy - cx],
-            [0.0,  0.0,  1.0, 0.0],
-            [0.0,  0.0,  0.0, 1.0]
-        ])
-        self._turns = np.stack([np.linalg.matrix_power(quarter, k) for k in ((0,), (0, 2), (0, 1, 2, 3))[calibration_board.ambiguities]])
-
-        points = np.asarray(calibration_board.object_points, dtype=np.float64)
-        turned = transform_points(points, self._turns)
-        self._turn_orders = np.argmin(np.linalg.norm(turned[:, :, None] - points, axis=-1), axis=-1)
+        # In-plane board turns the detector can't distinguish (R, 4, 4), and the order of the points (R, N)
+        self._turns, self._turn_orders = calibration_board.turns
 
         # First-sighting poses of cameras (not yet positioned) waiting for confirmation: one per turn (R, 4, 4)
         self._pending_positions: Dict[int, np.ndarray] = {}
@@ -1458,21 +1447,8 @@ class MultiviewCalibrationTool:
         known = np.flatnonzero(is_known)
         T_o2c = np.asarray(sample.T_o2c, dtype=np.float64)
 
-        # Each pose and its mirror for each turn: (2 * R, C, 4, 4)
-        both = np.stack([T_o2c[known], mirror_transform(T_o2c[known])])
-        candidates = (both @ self._turns[:, None, None]).reshape(-1, len(known), 4, 4)
-
-        q = quaternion_from_matrix(T_c2w[known] @ candidates)
-
-        # Angles to each pose and mirror (2 * R, C, 2 * C)
-        angles = quaternion_distance(q[:, :, None], q[:2].reshape(-1, 4)).reshape(len(q), len(known), -1)
-
-        if (angles[0, :, :len(known)] <= self._max_rotation_disagreement_rad).all():
-            return sample
-
-        # Candidate closest to one pose of each camera
-        ref = np.argmin(angles.min(axis=0).sum(axis=0))
-        best = np.argmin(angles[:, :, ref], axis=0)
+        candidates = pose_alternatives(T_o2c[known], self._turns)
+        best = agreeing_alternatives(T_c2w[known] @ candidates, tolerance=self._max_rotation_disagreement_rad)
         if not best.any():
             return sample
 
