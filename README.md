@@ -242,6 +242,16 @@ lucida-calibrate my_rig --rows 6 --cols 5 --square 20 --marker 4 \
     --image-size 1440x1080 --focal 25 --pixel-pitch 3.45 --profile generic
 ```
 
+Images work too:
+
+```
+my_rig/                                 my_rig/
+├── camA_0001.png, camA_0002.png, ...   ├── camA/0001.png, 0002.png, ...
+└── camB_0001.png, camB_0003.png, ...   └── camB/0001.png, 0003.png, ...
+```
+
+Images taken at the same time must have the same number (the last one in the name). A camera can miss some. All the images of a camera must have the same dimensions.
+
 > [!NOTE]
 > 
 > - `--focal`: the focal length written on the lens, in mm. Don't add extension rings.
@@ -284,7 +294,7 @@ Other options:
 - `--max-offset FRAMES`: for non-synchronised cameras, this synchronises the videos from the board's motion. FRAMES is how far
   apart they may have started. This is slower (the board is detected in every frame).
 - `--timestamps`: for cameras with different or irregular framerates, or dropped frames. Finds the timestamps files next to the
-  videos (see [Cameras without a trigger](#cameras-without-a-trigger)).
+  videos (see [Cameras without a trigger](#cameras-without-a-trigger)). Not for images.
 - `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
 - `--keep-intrinsics`: use the intrinsics of `camera_rig.toml` as they are (no intrinsics pass, and not refined).
 - `--anchor NAME`: camera at the origin.
@@ -311,8 +321,12 @@ The file has the pose of the end effector in the robot's base frame, in the unit
 - a CSV or TXT with the columns `x, y, z, qx, qy, qz, qw`, and optionally `frame` (the frame of each pose in the videos, other frames are ignored)
 - or 3x4 or 4x4 matrices: one per line, written row by row (CSV or TXT, no header), or an NPY of shape (poses, 4, 4)
 
-Without a `frame` column, there must be one pose per frame. The videos must be synchronised, and the robot has to turn the board around
-more than one axis.
+Without a `frame` column, there must be one pose per frame. The videos must be synchronised, and the robot has to turn
+the board around more than one axis.
+
+With images, `frame` (or `image`) is the name of the image or its number: `0012.png`, `0012` or `12`.
+
+Poses without an image are ignored (and so are images without a pose). Without this column, there must be one pose per image, in the order of the names.
 
 - `--robot-std DEG DISTANCE`: accuracy of the robot's poses (default: 0.1 degree, and 0.1 % of the distance to the cameras).
 
