@@ -311,18 +311,21 @@ Several rigs can share one board file by passing the same `--board`.
 If a robot arm carries the board in front of fixed cameras, the robot's poses can also be used. The cameras then don't need to see the
 board together. The rig ends up in the robot's base frame.
 
+Pass `--in-hand` if the robot carries the camera(s), and the calibration board is fixed. The rig then ends up in the end effector's frame.
+
 ```bash
 lucida-calibrate my_rig --robot poses.csv
 lucida-calibrate my_rig --robot poses.csv --mode extrinsics     # with the intrinsics already in camera_rig.toml
+lucida-calibrate my_rig --robot poses.csv --in-hand             # cameras on the arm, fixed board
 ```
 
-The file has the pose of the end effector in the robot's base frame, in the units of the board (e.g. both in mm):
+The file has the pose of the end effector in the robot's base frame (also with `--in-hand`), in the units of the board (e.g. both in mm):
 
 - a CSV or TXT with the columns `x, y, z, qx, qy, qz, qw`, and optionally `frame` (the frame of each pose in the videos, other frames are ignored)
 - or 3x4 or 4x4 matrices: one per line, written row by row (CSV or TXT, no header), or an NPY of shape (poses, 4, 4)
 
 Without a `frame` column, there must be one pose per frame. The videos must be synchronised, and the robot has to turn
-the board around more than one axis.
+around more than one axis.
 
 With images, `frame` (or `image`) is the name of the image or its number: `0012.png`, `0012` or `12`.
 
@@ -340,6 +343,8 @@ from lucida.calibration import HandEyeCalibrationTool
 
 tool = HandEyeCalibrationTool(rig, board)
 tool.calibrate(points2d, robot_poses)       # (cameras, poses, board points, 2), NaN where not seen, and (poses, 4, 4)
+tool.calibrate(points2d, robot_poses, in_hand=True)
+tool.hand_eye                               # Board to end effector (if camera in hand: board to robot base)
 ```
 
 ### Focus and aperture
