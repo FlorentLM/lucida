@@ -1,6 +1,7 @@
 import logging
+import re
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -25,18 +26,66 @@ MIN_AXES_ANGLE = 5.0        # Spread of the robot's rotation axes x rotation (de
 MAX_START_ERROR = 0.02      # of the focal length (median error of a usable start)
 
 
-def load_robot_poses(path: Union[str, Path], nb_frames: int) -> np.ndarray:
+def _match_labels(labels: Sequence[str], images: Sequence[Sequence[Optional[Path]]]) -> np.ndarray:
+    """
+    Position of each label (name of an image, or the (last) number in that name) in the matched images, or -1."""
+
+    names = {}
+    numbers = {}
+
+    for files in images:
+        for i, file in enumerate(files):
+            if file is not None:
+                names[file.stem] = i
+
+                for number in re.findall(r'\d+', file.stem)[-1:]:
+                    numbers.setdefault(int(number), set()).add(i)
+
+    def find(label):
+        name = re.split(r'[/\\]', label)[-1]
+
+        for candidate in (name, Path(name).stem):
+            if candidate in names:
+                return names[candidate]
+            try:
+                found = numbers.get(float(candidate), ())
+            except ValueError:
+                continue
+
+            if len(found) > 1:
+                raise ValueError(f"several images have the number {label}")
+            if found:
+                return next(iter(found))
+
+        return -1
+
+    return np.array([find(label) for label in labels])
+
+
+def load_robot_poses(
+        path: Union[str, Path],
+        nb_frames: int,
+        images: Optional[List[List[Optional[Path]]]] = None
+) -> np.ndarray:
     """
     Load the robot's poses (end effector to base) from a file.
 
+    Formats:
         - NPY: (P, 4, 4) or (P, 3, 4)
-        - CSV / TXT, no header: one matrix per line, row by row (12 or 16 values)
-        - CSV / TXT, with header: x, y, z, qx, qy, qz, qw, and optionally 'frame'
+        - CSV / TXT without header: one matrix per line, row by row (12 or 16 values)
+        - CSV / TXT with header: x, y, z, qx, qy, qz, qw, and optionally a column indicating which frame each pose is for:
+            - for videos: 'frame' number
+            - for images: 'image' (or 'frame') with the image's name and/or number
 
-    Without the 'frame' column the file must have one pose per video frame.
+    Without this column, there must be exactly one pose per frame (in order).
+
+    Args:
+        path: The file path
+        nb_frames: Number of frames in the videos, or of matched images
+        images: Only for images, from match_images
 
     Returns:
-        Poses (nb_frames, 4, 4), NaN where a frame has none
+        Poses (nb_frames, 4, 4), NaN for frames without a pose
     """
 
     path = Path(path)
@@ -54,6 +103,13 @@ def load_robot_poses(path: Union[str, Path], nb_frames: int) -> np.ndarray:
         if not rows or any(len(row) != len(header or rows[0]) for row in rows):
             raise ValueError(f"{path.name}: empty, or uneven lines")
 
+        labels = None
+
+        column = next((name for name in ('image', 'frame') if name in (header or ())), None) if images else None
+        if column:
+            labels = [row.pop(header.index(column)) for row in rows]
+            header.remove(column)
+
         values = np.array(rows, dtype=np.float64)
 
         if header is not None:
@@ -62,7 +118,10 @@ def load_robot_poses(path: Union[str, Path], nb_frames: int) -> np.ndarray:
             if missing:
                 raise ValueError(f"{path.name}: no column {', '.join(missing)}")
 
-            if 'frame' in header:
+            if labels is not None:
+                frames = _match_labels(labels, images)
+
+            elif 'frame' in header:
                 frames = values[:, header.index('frame')]
                 if frames.min() == 1 or (frames.min() > 0 and frames.max() == nb_frames):
                     frames = frames - 1     # count from 1
@@ -85,8 +144,21 @@ def load_robot_poses(path: Union[str, Path], nb_frames: int) -> np.ndarray:
 
     if frames is None:
         if len(values) != nb_frames:
-            raise ValueError(f"{len(values)} robot poses for {nb_frames} frames")
+            raise ValueError(f"{len(values)} robot poses for {nb_frames} {'images' if images else 'frames'}")
         frames = np.arange(nb_frames)
+
+    elif images:
+
+        found = frames >= 0
+        if not found.any():
+            raise ValueError(f"{path.name}: no pose has the name (or number) as an image")
+
+        alone = nb_frames - len(np.unique(frames[found]))
+        if alone or not found.all():
+            logger.warning(f"[HandEye] {(~found).sum()} poses without an image, {alone} images without a pose.")
+
+        frames = frames[found]
+        values = values[found]
 
     if not (np.isin(frames, np.arange(nb_frames)).all() and len(np.unique(frames)) == len(frames)):
         raise ValueError(f"{path.name}: duplicate frames, or not in the video ({nb_frames} frames)")

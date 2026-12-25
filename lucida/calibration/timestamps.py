@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
-from lucida.utils import probe_video, read_text_table, to_numbers
+from lucida.utils import is_images, probe_video, read_text_table, to_numbers
 
 
 EXTENSIONS = ('.csv', '.tsv', '.txt', '.npy')
@@ -31,6 +31,10 @@ def load_timestamps(
     """
 
     videos = [Path(v) for v in videos]
+
+    if any(is_images(v) for v in videos):
+        raise ValueError("Timestamps can't be used with images")
+
     folders = [Path(folder)] if folder else [videos[0].parent, videos[0].parent / 'timestamps']
     files = sorted(f for d in folders if d.is_dir() for f in d.iterdir() if f.suffix.lower() in EXTENSIONS)
 

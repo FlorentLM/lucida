@@ -1,4 +1,4 @@
-"""CLI: offline camera calibration from a folder of pre-recorded videos."""
+"""CLI: offline camera calibration from a folder of pre-recorded videos (or images)."""
 import argparse
 import sys
 from pathlib import Path
@@ -10,7 +10,8 @@ from lucida import Intrinsics
 from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, load_robot_poses, load_timestamps, offline
 from lucida.cli import ensure_printable_output
 from lucida.utils import (
-    format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, probe_video
+    format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, is_images,
+    match_images, probe_video, source_name
 )
 
 RIG_FILE = 'camera_rig.toml'
@@ -68,13 +69,18 @@ def _bootstrap_rig(args, work_dir, rig_file):
     Init a fresh camera_rig.toml file from a folder of videos
     """
 
-    video_paths = offline.find_videos(work_dir)
-    if not video_paths:
-        print(f'[ERROR] No videos found in {work_dir}.')
+    try:
+        video_paths = offline.find_videos(work_dir)
+    except ValueError as e:
+        print(f'[ERROR] {e}.')
         sys.exit(1)
 
-    stems = [v.stem for v in video_paths]
-    print(f"[INFO] Found {len(video_paths)} videos: {', '.join(stems)}")
+    if not video_paths:
+        print(f'[ERROR] No videos or images found in {work_dir}.')
+        sys.exit(1)
+
+    stems = [source_name(v) for v in video_paths]
+    print(f"[INFO] Found {'images of ' if is_images(video_paths[0]) else ''}{len(video_paths)} {'cameras' if is_images(video_paths[0]) else 'videos'}: {', '.join(stems)}")
 
     if args.names:
         cam_names = [n.strip() for n in args.names.split(',')]
@@ -261,7 +267,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="Offline camera calibration from pre-recorded videos.")
 
-    parser.add_argument("videos", help="Folder (or file) containing calibration videos")
+    parser.add_argument("videos", help="Folder (or file) containing calibration videos, or images")
     parser.add_argument("--mode", choices=["intrinsics", "extrinsics", "both"], default="both")
     parser.add_argument("--keep-intrinsics", action="store_true",
                         help="Keep the rig's intrinsics as they are: no intrinsics pass, and not refined with the extrinsics")
@@ -289,7 +295,7 @@ def main():
 
     robot = parser.add_argument_group("robot (fixed cameras, board carried by a robot arm)")
     robot.add_argument("--robot", default=None, metavar="POSES",
-                       help="Pose of the robot's end effector at each frame (CSV, TXT or NPY), in the units of the board. "
+                       help="Pose of the robot's end effector at each frame or image (CSV, TXT or NPY), in the units of the board. "
                             "The rig ends up in the robot's base frame.")
     robot.add_argument("--robot-std", type=float, nargs=2, default=None, metavar=("DEG", "DISTANCE"),
                        help="Accuracy of these poses (default: 0.1 deg, and 0.1%% of the distance to the cameras)")
@@ -356,15 +362,15 @@ def main():
         sys.exit(1)
 
     if args.robot:
-        lengths = {probe_video(v)['num_frames'] for v in videos}
+        images = match_images(videos) if is_images(videos[0]) else None
+        lengths = {len(images[0])} if images else {probe_video(v)['num_frames'] for v in videos}
 
         if len(lengths) > 1:
             print('[ERROR] --robot needs videos of the same length.')
             sys.exit(1)
 
-
         try:
-            robot_poses = load_robot_poses(args.robot, lengths.pop())
+            robot_poses = load_robot_poses(args.robot, lengths.pop(), images)
         except (OSError, ValueError) as e:
             print(f'[ERROR] {e}.')
             sys.exit(1)

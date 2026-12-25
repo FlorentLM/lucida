@@ -15,13 +15,17 @@ from lucida.calibration.intrinsics import refine_board
 from lucida.calibration.multiview import MultiviewCalibrationTool
 from lucida.calibration.profiles import Profile
 from lucida.calibration.sync import find_offsets, shift_tracks
-from lucida.utils import MultiVideoCapture, match_strings, probe_video
+from lucida.utils import (
+    MultiVideoCapture, find_images, is_images, match_strings, probe_video, source_name, split_images
+)
+from lucida.utils.general import VIDEO_EXTS
 
 logger = logging.getLogger(__name__)
 
 Board = Union[ChessBoard, CharucoBoard]
 
-_VIDEO_EXTS = {'.mp4', '.avi', '.mov', '.mkv', '.wmv'}
+
+ENOUGH_SAMPLES = 50         # good enough if videos shorter than the profile's [multiview] min_samples
 
 
 def resolve_path(work_dir: Union[str, Path], ref: Union[str, Path]) -> Path:
@@ -44,11 +48,11 @@ def ref_for(path: Union[str, Path], work_dir: Union[str, Path]) -> str:
 
 def find_videos(videos: Union[str, Path, Sequence[Union[str, Path]]]) -> List[Path]:
     """
-    Resolves input into a list of video paths. A directory is searched
-    (preferring its 'calibration' subfolder if present).
+    Resolves input into a list of video paths, or images. A directory
+    is searched (preferring its 'calibration' subfolder if present) for videos first.
     """
     if not isinstance(videos, (str, Path)) and isinstance(videos, Sequence):
-        return [Path(p) for p in videos if Path(p).suffix.lower() in _VIDEO_EXTS]
+        return [Path(p) for p in videos if Path(p).suffix.lower() in VIDEO_EXTS or is_images(p)]
 
     p = Path(videos)
     if p.is_file():
@@ -56,12 +60,22 @@ def find_videos(videos: Union[str, Path, Sequence[Union[str, Path]]]) -> List[Pa
 
     if p.is_dir():
         calib_dir = p / 'calibration'
-        search_dir = calib_dir if calib_dir.is_dir() else p
 
-        found = sorted(f for f in search_dir.glob('*') if f.suffix.lower() in _VIDEO_EXTS)
-        if not found and search_dir == calib_dir:
-            found = sorted(f for f in p.glob('*') if f.suffix.lower() in _VIDEO_EXTS)
-        return found
+        for search_dir in (calib_dir, p):
+            if search_dir.is_dir():
+                paths = sorted(f for f in search_dir.glob('*') if f != calib_dir and f.name[0] != '.')
+
+                found = [f for f in paths if f.suffix.lower() in VIDEO_EXTS]
+                if found:
+                    return found
+
+                folders = [f for f in paths if f.is_dir() and find_images(f)]
+                if len(find_images(search_dir)) > sum(len(find_images(f)) for f in folders):
+                    folders = split_images(search_dir)
+
+                if folders:
+                    return folders
+        return []
 
     raise FileNotFoundError(f"Could not resolve video path: {videos}")
 
@@ -82,7 +96,7 @@ def match_videos(
         names = [str(c) for c in cameras]
 
     video_paths = find_videos(videos)
-    video_map = {p.stem: p for p in video_paths}
+    video_map = {source_name(p): p for p in video_paths}
 
     if not names or not video_map:
         return {}
@@ -179,7 +193,7 @@ def init_session(
     cam_tomls = [f for f in all_tomls if f.name != rig_file.name]  # TODO: load + identify instead
 
     video_paths = find_videos(videos or work_dir)
-    video_stems = [v.stem for v in video_paths]
+    video_stems = [source_name(v) for v in video_paths]
     video_meta = [probe_video(v) for v in video_paths]
 
     rig = None
@@ -235,7 +249,7 @@ def calibrate_intrinsics(
         on_progress: Optional[Callable[[int, List[dict]], None]] = None,
 ) -> bool:
     """
-    Runs per-camera intrinsics calibration over pre-recorded videos
+    Runs per-camera intrinsics calibration over pre-recorded videos (or images)
     The rig is refined in place.
 
     Views are collected until every camera has min_samples views covering min_coverage of its image and none has
@@ -272,6 +286,8 @@ def calibrate_intrinsics(
                     break
 
                 for i, tool in enumerate(tools):
+                    if frames[i] is None:
+                        continue
 
                     detection = detector.detect(
                         frame=frames[i],
@@ -370,7 +386,7 @@ def calibrate_extrinsics(
         refine_intrinsics: bool = True
 ) -> Tuple[bool, np.ndarray]:
     """
-    Runs multiview extrinsics Bundle Adjustment over pre-recorded videos.
+    Runs multiview extrinsics Bundle Adjustment over pre-recorded videos (or images).
     Rig is refined in place (and optionally the board's points).
 
     Collection stops once there are min_samples samples, all cameras are linked by min_shared_samples samples,
@@ -422,6 +438,9 @@ def calibrate_extrinsics(
                     tracks.append(np.full((len(rig), board.points_count, 2), np.nan))
 
                 for cam_idx, frame in enumerate(frames):
+                    if frame is None:
+                        continue
+
                     cam = rig[cam_idx]
 
                     detection = detector.detect(
@@ -478,6 +497,10 @@ def calibrate_extrinsics(
         logger.error('[calibrate_extrinsics] Not enough samples for Bundle Adjustment.')
         return False, np.asarray(tool.observed_points)
 
+    if min_samples is None and ENOUGH_SAMPLES <= tool.sample_count < tool.min_samples:
+        logger.warning(f"[calibrate_extrinsics] Only {tool.sample_count} samples ({tool.min_samples} wanted).")
+        tool._min_samples = ENOUGH_SAMPLES
+
     success = tool.refine(trust_intrinsics=trust_intrinsics, refine_intrinsics=refine_intrinsics)
     return success, np.asarray(tool.observed_points)
 
@@ -495,7 +518,7 @@ def calibrate_hand_eye(
         on_progress: Optional[Callable[[int, dict], None]] = None
 ) -> Tuple[bool, np.ndarray]:
     """
-    Calibrates cameras from synchronised videos of a board moved by a robot arm.
+    Calibrates cameras from synchronised videos (or images) of a board moved by a robot arm.
     Rig is refined in place and ends up in the robot's base frame.
 
     Args:
@@ -527,6 +550,9 @@ def calibrate_hand_eye(
                     break
 
                 for cam_idx, cam in enumerate(rig):
+                    if frames[cam_idx] is None:
+                        continue
+
                     detection = detector.detect(
                         frame=frames[cam_idx],
                         K=cam.K,

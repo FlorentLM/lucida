@@ -1,4 +1,5 @@
 import csv
+import logging
 import os
 import re
 import sys
@@ -8,6 +9,12 @@ import cv2
 import numpy as np
 
 from lucida import CameraModel, CameraRig
+
+
+logger = logging.getLogger(__name__)
+
+IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.tif', '.tiff', '.bmp', '.webp', '.pgm'}
+VIDEO_EXTS = {'.mp4', '.avi', '.mov', '.mkv', '.wmv'}
 
 
 class CallbackOutputStream:
@@ -133,9 +140,81 @@ def to_numbers(values: Sequence) -> np.ndarray:
     return np.array([convert(value) for value in values], dtype=np.float64)
 
 
+def _natural_key(name: str) -> list:
+    return [(0, int(s), '') if s.isdecimal() else (1, 0, s) for s in re.findall(r'\d+|\D+', name)]
+
+
+def is_images(path: Union[Path, str]) -> bool:
+    """Images of a camera (and not a video): a folder, or a pattern like folder/camA_* (* is the image's number)."""
+    return Path(path).is_dir() or '*' in Path(path).name
+
+
+def source_name(path: Union[Path, str]) -> str:
+    """Name of a camera's video or images."""
+    path = Path(path)
+
+    if path.is_dir():
+        return path.name
+    if '*' in path.name:
+        return '_'.join(filter(None, (part.strip('_-. ') for part in path.name.split('*')))) or path.parent.name
+    return path.stem
+
+
+def find_images(path: Union[Path, str]) -> List[Path]:
+    """Images of a folder or of a camera-name-pattern, naturally sorted."""
+
+    path = Path(path)
+    folder, pattern = (path, r'.*') if path.is_dir() else (path.parent, re.escape(path.name).replace(r'\*', r'\d+'))
+
+    return sorted((f for f in folder.iterdir()
+                   if f.suffix.lower() in IMAGE_EXTS and f.name[0] != '.' and re.fullmatch(pattern, f.stem)),
+                  key=lambda f: _natural_key(f.stem))
+
+
+def split_images(folder: Union[Path, str]) -> List[Path]:
+    """One pattern per camera for the images of several cameras in the same folder (camA_001.png, camB_001.png)."""
+
+    names = [re.fullmatch(r'(.*?)(\d+)(\D*)', f.stem) for f in find_images(folder)]
+    patterns = sorted({f'{n[1]}*{n[3]}' for n in names if n})
+
+    if len(patterns) > max(1, len({int(n[2]) for n in names if n})):
+        raise ValueError(f"More cameras than images each in {folder}: the last number in the names must be the image's")
+
+    return [Path(folder) / p for p in patterns]
+
+
+def match_images(paths: Sequence[Union[Path, str]]) -> List[List[Optional[Path]]]:
+    """
+    Matches the images of several cameras by name or number
+
+    Returns:
+        Images of each camera, None for missing images
+    """
+
+    def all_linked():
+        return all(any(t.keys() & other.keys() for other in tables if other is not t) for t in tables)
+
+    tables = [{f.stem: f for f in find_images(path)} for path in paths]
+
+    if len(tables) > 1 and not all_linked():
+        numbers = [[re.findall(r'\d+', name)[-1:] for name in t] for t in tables]
+
+        if any([] in ns or len({int(n) for n, in ns}) < len(ns) for ns in numbers):
+            raise ValueError("Images can't be matched between cameras: they need the same names, or a number each")
+
+        tables = [{str(int(n)): f for (n,), f in zip(ns, t.values())} for ns, t in zip(numbers, tables)]
+
+        if not all_linked():
+            logger.warning("[match_images] Some cameras have no image in common with the others.")
+
+    names = sorted(set().union(*tables), key=_natural_key)
+
+    return [[t.get(name) for name in names] for t in tables]
+
+
 def probe_video(video_path: Union[Path, str]) -> Dict[str, Any]:
     """
-    Extracts metadata from a video file.
+    Extracts metadata from a video file (or images: no fps, codec or duration).
 
     Returns:
         A dictionary containing width, height, frame count, fps, fourcc codec,
@@ -144,8 +223,24 @@ def probe_video(video_path: Union[Path, str]) -> Dict[str, Any]:
 
     video_path = Path(video_path)
 
-    if not video_path.exists():
+    if not video_path.exists() and not is_images(video_path):
         raise FileNotFoundError(f"Video file not found: {video_path.resolve()}")
+
+    if is_images(video_path):
+        images = find_images(video_path)
+        first = cv2.imread(str(images[0])) if images else None
+
+        if first is None:
+            raise IOError(f"No readable images in {video_path.resolve()}")
+
+        return {
+            'width': first.shape[1],
+            'height': first.shape[0],
+            'num_frames': len(images),
+            'fps': 0.0,
+            'fourcc': '',
+            'duration': 0
+        }
 
     cap = cv2.VideoCapture(video_path.as_posix())
     if not cap.isOpened():
@@ -178,11 +273,61 @@ def probe_video(video_path: Union[Path, str]) -> Dict[str, Any]:
         cap.release()
 
 
+class ImageSequence:
+    """Reads images like a cv2.VideoCapture."""
+
+    def __init__(self, images: Sequence[Optional[Path]]):
+        self.images = images
+        self.position = -1
+        self.shape = None
+
+    def isOpened(self) -> bool:
+        return self.position < len(self.images)
+
+    def set(self, _, frame_number: int):
+        self.position = frame_number - 1
+
+    def grab(self) -> bool:
+        self.position += 1
+        return self.position < len(self.images)
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        if not self.grab():
+            return False, None
+
+        path = self.images[self.position]
+        if path is None:
+            return True, None
+
+        img = cv2.imread(str(path))
+        if img is None:
+            logger.warning(f"Unreadable image: {path}")
+            return True, None
+
+        self.shape = self.shape or img.shape
+        if img.shape != self.shape:
+            raise ValueError(f"{path}: not the same size as the other images of this camera")
+
+        return True, img
+
+    def release(self):
+        pass
+
+
 class MultiVideoCapture:
-    """Mini wrapper for reading multiple video files."""
+    """
+    Mini wrapper for reading multiple video files, or images.
+    """
 
     def __init__(self, paths: Sequence[Union[Path, str]]):
-        self.caps = [cv2.VideoCapture(str(p)) for p in paths]
+        images = [is_images(p) for p in paths]
+
+        if any(images):
+            if not all(images):
+                raise ValueError("Videos and images can't be mixed")
+            self.caps = [ImageSequence(images) for images in match_images(paths)]
+        else:
+            self.caps = [cv2.VideoCapture(str(p)) for p in paths]
 
     def __enter__(self):
         return self
