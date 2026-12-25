@@ -387,7 +387,8 @@ def remove_distortion(
     top = np.minimum(rho_max, np.nanmax(rho))
     rho_j = top * np.linspace(0.0, 1.0, M, dtype=dtype)                                  # (..., M)
 
-    k = np.clip(np.sum(rho_s[..., None, :] < rho_j[..., :, None], axis=-1), 1, S - 1)
+    k = np.stack([np.searchsorted(s, j) for s, j in zip(rho_s.reshape(-1, S), rho_j.reshape(-1, M))])
+    k = np.clip(k.reshape(rho_j.shape), 1, S - 1)
     lo, hi = np.take_along_axis(rho_s, k - 1, axis=-1), np.take_along_axis(rho_s, k, axis=-1)
     r_j = r[k - 1] + (rho_j - lo) / np.maximum(hi - lo, _tiny) * (r[k] - r[k - 1])
 

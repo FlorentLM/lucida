@@ -1,5 +1,4 @@
 import logging
-import re
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 import cv2
@@ -15,6 +14,7 @@ from lucida.calibration.profiles import Profile
 from lucida.geometry import (
     invert_transform, project_to_views, project_to_views_multi, reprojection_metrics, rotation_vector, transform_points
 )
+from lucida.utils import read_text_table
 
 
 logger = logging.getLogger(__name__)
@@ -49,11 +49,7 @@ def load_robot_poses(path: Union[str, Path], nb_frames: int) -> np.ndarray:
             raise ValueError(f"{path.name}: expected (P, 4, 4) or (P, 3, 4), got {values.shape}")
 
     else:
-        lines = [line for line in path.read_text(encoding='utf-8-sig').splitlines() if line.strip() and line[0] != '#']
-        rows = [re.split(r'\s*[,;]\s*|\s+', line.strip()) for line in lines]
-
-        header = [name.strip('"').lower() for name in rows.pop(0)] if rows and re.match(r'"?[a-z]', rows[0][0], re.I) \
-            and rows[0][0].lower() != 'nan' else None
+        header, rows = read_text_table(path, spaces=True)
 
         if not rows or any(len(row) != len(header or rows[0]) for row in rows):
             raise ValueError(f"{path.name}: empty, or uneven lines")

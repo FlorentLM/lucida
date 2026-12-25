@@ -1,10 +1,9 @@
-import csv
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
-from lucida.utils import probe_video
+from lucida.utils import probe_video, read_text_table, to_numbers
 
 
 EXTENSIONS = ('.csv', '.tsv', '.txt', '.npy')
@@ -141,25 +140,16 @@ def _read_table(path: Path) -> Dict[str, np.ndarray]:
         names, columns = None, list(array if array.shape[0] < array.shape[1] else array.T)
 
     else:
-        text = path.read_text(encoding='utf-8-sig', errors='replace')
-        lines = [line for line in text.splitlines() if line.strip() and not line.startswith('#')]
-
-        if not lines:
+        names, rows = read_text_table(path)
+        if not rows:
             return {}
-
-        delimiter = next((d for d in '\t;,' if d in lines[0]), '\t')
-        rows = [[value.strip() for value in row] for row in csv.reader(lines, delimiter=delimiter)]
-
-        names = None
-        if np.isnan(_to_numbers(rows[0])).all():
-            names = [re.sub(r'\W+', '_', name.lower()) for name in rows.pop(0)]
 
         rows = [row for row in rows if len(row) == len(rows[0])]
         columns = [np.array(column) for column in zip(*rows)]
 
     if names is None:
         # No header: only the column that increases (besides frame numbers)
-        columns = [_to_numbers(column) for column in columns]
+        columns = [to_numbers(column) for column in columns]
         times = [c for c in columns if len(c) > 1 and (np.diff(c) > 0).all()]
 
         if len(times) > 1:
@@ -172,29 +162,11 @@ def _read_table(path: Path) -> Dict[str, np.ndarray]:
                 next((n for n in names if 'time' in n), None))
     camera = next((n for n in names if re.match(r'cam(era)?(_|$)', n)), None)
 
-    out = {n: _to_numbers(table[n]) for n in ('trigger_index', 'sync_index') if n in table}
+    out = {n: to_numbers(table[n]) for n in ('trigger_index', 'sync_index') if n in table}
 
     if time is not None:
-        out['time'] = _to_numbers(table[time])
+        out['time'] = to_numbers(table[time])
     if camera is not None:
         out['camera'] = table[camera]
 
     return out
-
-
-def _to_numbers(values: Sequence) -> np.ndarray:
-    """Numbers, dates or times of day (in s) to floats. or NaN."""
-
-    def convert(value):
-        try:
-            return float(value)
-        except ValueError:
-            value = re.sub(r'(Z|[+-]\d\d:?\d\d)$', '', value)       # timezone
-            if re.match(r'\d+:\d', value):
-                value = f'1970-01-01T{value.zfill(8)}'
-            try:
-                return (np.datetime64(value, 'ns') - np.datetime64(0, 's')) / np.timedelta64(1, 's')
-            except ValueError:
-                return np.nan
-
-    return np.array([convert(value) for value in values], dtype=np.float64)

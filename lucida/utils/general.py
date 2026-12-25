@@ -1,3 +1,4 @@
+import csv
 import os
 import re
 import sys
@@ -80,6 +81,56 @@ class CallbackOutputStream:
 
     def flush(self):
         self.original_stdout.flush()
+
+
+def read_text_table(path: Union[Path, str], spaces: bool = False) -> Tuple[Optional[List[str]], List[List[str]]]:
+    """
+    Reads a CSV / TSV / TXT table, without the empty lines and comments.
+
+    Args:
+        spaces: Spaces also separate columns (not for tables with dates)
+
+    Returns:
+        names: Column names (lowercase, with _ for anything else than letters and digits), None without a header
+        rows: Cells of each line, as text (lines can be uneven)
+    """
+
+    text = Path(path).read_text(encoding='utf-8-sig', errors='replace')
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith('#')]
+
+    if not lines:
+        return None, []
+
+    if spaces:
+        rows = [re.split(r'\s*[,;]\s*|\s+', line.strip()) for line in lines]
+    else:
+        rows = csv.reader(lines, delimiter=next((d for d in '\t;,' if d in lines[0]), '\t'))
+
+    rows = [[cell.strip(' "') for cell in row] for row in rows]
+
+    # A header has no numbers (but a line of NaNs is not a header)
+    if np.isnan(to_numbers(rows[0])).all() and not {cell.lower() for cell in rows[0]} <= {'nan', ''}:
+        return [re.sub(r'\W+', '_', name.lower()) for name in rows[0]], rows[1:]
+
+    return None, rows
+
+
+def to_numbers(values: Sequence) -> np.ndarray:
+    """Numbers, dates or times of day (in s) to floats. or NaN."""
+
+    def convert(value):
+        try:
+            return float(value)
+        except ValueError:
+            value = re.sub(r'(Z|[+-]\d\d:?\d\d)$', '', value)       # timezone
+            if re.match(r'\d+:\d', value):
+                value = f'1970-01-01T{value.zfill(8)}'
+            try:
+                return (np.datetime64(value, 'ns') - np.datetime64(0, 's')) / np.timedelta64(1, 's')
+            except ValueError:
+                return np.nan
+
+    return np.array([convert(value) for value in values], dtype=np.float64)
 
 
 def probe_video(video_path: Union[Path, str]) -> Dict[str, Any]:
