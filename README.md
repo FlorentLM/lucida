@@ -23,6 +23,26 @@ pip install "lucida @ git+https://github.com/FlorentLM/lucida"
 
 ## Using it as a library
 
+### tldr
+
+In short, the `lucida-calibrate` command does more or less this:
+
+```python
+from lucida.calibration import (CharucoBoard, Profile, init_session,
+                                calibrate_intrinsics, calibrate_extrinsics, report)
+
+rig, work_dir, videos, _, _ = init_session('my_rig')    # loads or builds the rig, matches cameras to videos
+
+board = CharucoBoard.load('board.toml')
+profile = Profile.load('generic')
+
+calibrate_intrinsics(rig, board, videos, profile=profile)
+ok, points2d = calibrate_extrinsics(rig, board, videos, profile=profile)
+
+rig.save(work_dir / 'camera_rig.toml')
+report(rig, points2d)
+```
+
 ### Camera models
 
 ```python
@@ -102,7 +122,7 @@ if tool.refine():
 
 ### Camera rig, from points (no board)
 
-From synchronised 2D observations of anything: a waved LED, a wand, tracked features, etc
+From synchronised 2D observations of anything: a waved known object, tracked features, etc
 
 ```python
 from lucida.calibration import PointsCalibrationTool
@@ -154,17 +174,17 @@ points2d = shift_tracks(points2d, offsets)              # as if triggered with t
 For board videos: `calibrate_extrinsics(..., max_offset=12)`, or `lucida-calibrate --max-offset 12`.
 
 Cameras with different or irregular framerates (or dropped frames) need timestamps. `lucida-calibrate --timestamps` finds them
-next to the videos (or in a `timestamps` folder there):
+next to the videos (or in a `timestamps` subfolder):
 
 - **[Mokap](https://github.com/FlorentLM/mokap)'s** `_frames.csv` files: with a hardware trigger, the trigger count is used (to place dropped frames).
   Without one, the timestamps give a rough alignment and the motion does the rest.
 - **A file per video**: `cam_A.csv`, `cam_A_timestamps.txt`, `cam_A.npy`...
 - **A table for all cameras** (like [Caliscope](https://github.com/mprib/caliscope)'s `timestamps.csv` for instance)
 
-One row per frame. Times can be in any unit, or dates. If the cameras have separate clocks, the videos are assumed to start within
+Times can be in any unit, or dates. If the cameras have separate clocks, the videos are assumed to start within
 `--max-offset` frames of each other, and then are aligned from the motion.
 
-The same from Python:
+From Python:
 
 ```python
 from lucida.calibration import load_timestamps
@@ -178,25 +198,6 @@ points2d = shift_tracks(points2d, offsets, times=times)     # at the frames of t
 
 or `calibrate_extrinsics(..., max_offset=6, times=times)`. Without timestamps, videos that drift apart are refused.
 
-### Videos, from Python
-
-What `lucida-calibrate` does, without the prompts:
-
-```python
-from lucida.calibration import (CharucoBoard, Profile, init_session,
-                                calibrate_intrinsics, calibrate_extrinsics, report)
-
-rig, work_dir, videos, _, _ = init_session('my_rig')    # loads or builds the rig, matches cameras to videos
-
-board = CharucoBoard.load('board.toml')
-profile = Profile.load('generic')
-
-calibrate_intrinsics(rig, board, videos, profile=profile)
-ok, points2d = calibrate_extrinsics(rig, board, videos, profile=profile)
-
-rig.save(work_dir / 'camera_rig.toml')
-report(rig, points2d)
-```
 
 ### Profiles
 
