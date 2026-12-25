@@ -37,6 +37,7 @@ class Priors:
         distances: Known distances between optimised points: indices (M, 2), and distances with their std dev (M, 2)
         robot: For an object carried by a robot: poses of the end effector in the world (P, 4, 4), and their std devs
                (rotation, translation)
+        in_hand: The robot carries the cameras: the world is the end effector, and 'robot' has its poses in the robot's base
     """
     intrinsics: Optional[np.ndarray] = None
     K: Optional[np.ndarray] = None
@@ -45,6 +46,7 @@ class Priors:
     points_std: Optional[ArrayLike] = None
     distances: Optional[Tuple[np.ndarray, np.ndarray]] = None
     robot: Optional[Tuple[np.ndarray, Tuple[float, float]]] = None
+    in_hand: bool = False
 
 
 def loose_priors(
@@ -107,8 +109,9 @@ class PriorInfo:
     points_std: Optional[jnp.ndarray] = None        # (3,) per axis or (nb_points_to_optim, 3), 0 = held at the mean, inf = free
     distance_pairs: Optional[jnp.ndarray] = None    # (M, 2) indices of the points
     distances: Optional[jnp.ndarray] = None         # (M, 2) distance, std dev
-    robot_w2e: Optional[jnp.ndarray] = None         # (P, 4, 4) world to end effector
+    robot_w2e: Optional[jnp.ndarray] = None         # (P, 4, 4) world to end effector (or to robot base, camera in hand)
     robot_std: Optional[jnp.ndarray] = None         # (6,) rotation, translation
+    in_hand: bool = False
 
     @classmethod
     def build(cls,
@@ -185,14 +188,16 @@ class PriorInfo:
 
         if priors.robot is not None and 'hand_eye' in layout:
             poses, std = priors.robot
-            prior.robot_w2e = jnp.array(np.linalg.inv(np.asarray(poses, dtype=np.float64)))
+            poses = np.asarray(poses, dtype=np.float64)
+            prior.robot_w2e = jnp.array(poses if priors.in_hand else np.linalg.inv(poses))
+            prior.in_hand = priors.in_hand
             prior.robot_std = jnp.array(np.repeat(np.asarray(std, dtype=np.float64) / noise, 3))
 
         return prior
 
 
 jax.tree_util.register_dataclass(
-    PriorInfo, meta_fields=[],
+    PriorInfo, meta_fields=['in_hand'],
     data_fields=[
         'intrinsics_srim',
         'intrinsics_mean',

@@ -293,10 +293,12 @@ def main():
                         help="Corner refinement: edges (fit of the squares' edges, most accurate but slowest), subpix "
                              "(OpenCV cornerSubPix, less accurate but a bit faster), none (the detector's corners, fastest but least accurate).")
 
-    robot = parser.add_argument_group("robot (fixed cameras, board carried by a robot arm)")
+    robot = parser.add_argument_group("robot (board or cameras carried by a robot arm)")
     robot.add_argument("--robot", default=None, metavar="POSES",
                        help="Pose of the robot's end effector at each frame or image (CSV, TXT or NPY), in the units of the board. "
                             "The rig ends up in the robot's base frame.")
+    robot.add_argument("--in-hand", action="store_true",
+                       help="The robot carries the cameras, and the board is fixed. The rig ends up in the end effector's frame.")
     robot.add_argument("--robot-std", type=float, nargs=2, default=None, metavar=("DEG", "DISTANCE"),
                        help="Accuracy of these poses (default: 0.1 deg, and 0.1%% of the distance to the cameras)")
 
@@ -324,6 +326,10 @@ def main():
                                       ('--timestamps', args.timestamps), ('--mode intrinsics', args.mode == 'intrinsics')) if given]
     if args.robot and clash:
         print(f"[ERROR] --robot can't be used with {', '.join(clash)}.")
+        sys.exit(1)
+
+    if args.in_hand and not args.robot:
+        print('[ERROR] --in-hand needs --robot.')
         sys.exit(1)
 
     if args.robot_std and (not args.robot or min(args.robot_std) <= 0):
@@ -456,6 +462,7 @@ def main():
                 ok, observed = offline.calibrate_hand_eye(
                     rig, board_obj, videos, robot_poses,
                     robot_std=args.robot_std,
+                    in_hand=args.in_hand,
                     step=args.step,
                     profile=profile,
                     refine=refine,

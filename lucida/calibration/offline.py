@@ -515,11 +515,13 @@ def calibrate_hand_eye(
         step: int = 1,
         profile: Optional[Profile] = None,
         refine: Union[bool, str] = True,
-        on_progress: Optional[Callable[[int, dict], None]] = None
+        on_progress: Optional[Callable[[int, dict], None]] = None,
+        in_hand: bool = False
 ) -> Tuple[bool, np.ndarray]:
     """
-    Calibrates cameras from synchronised videos (or images) of a board moved by a robot arm.
-    Rig is refined in place and ends up in the robot's base frame.
+    Calibrates cameras from synchronised videos (or images) of a board moved by a robot arm, or from cameras on the arm
+    and a fixed board.
+    Rig is refined in place and ends up in the robot's base frame (with in_hand: in the end effector's frame).
 
     Args:
         robot_poses: Pose of the end effector (in the robot's base frame) at each frame (P, 4, 4), in the units of the board.
@@ -528,6 +530,7 @@ def calibrate_hand_eye(
         refine_intrinsics: Also refine the intrinsics. Otherwise they are kept unchanged.
         refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
         on_progress(frame_idx, stats): if given, is called periodically with {views (one value per camera)}
+        in_hand: The robot carries the cameras, and the board is fixed
 
     Returns: (success, observed_points)
     """
@@ -579,6 +582,7 @@ def calibrate_hand_eye(
         points2d, robot_poses[seen],
         robot_std=robot_std,
         refine_intrinsics=refine_intrinsics,
+        in_hand=in_hand
     )
 
     return success, tool.points2d if success else points2d

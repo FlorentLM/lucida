@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 MIN_POINTS = 6              # Per view
 MIN_VIEWS = 6               # Per camera
-MIN_AXES_ANGLE = 5.0        # Spread of the robot's rotation axes x rotation (degrees)
+MIN_AXES_ANGLE = 1.5        # Spread of the robot's rotation axes x rotation (degrees)
+MAX_POSITION_STD = 0.01     # of the distance to the board (warning only)
 MAX_START_ERROR = 0.02      # of the focal length (median error of a usable start)
 
 
@@ -181,8 +182,10 @@ def load_robot_poses(
 
 class HandEyeCalibrationTool:
     """
-    Calibrates cameras with a board moved by a robot arm.
-    The camera poses end up in the robot's frame.
+    Calibrates cameras with a robot arm.
+        - Fixed cameras, robot moving a calibration board: camera poses end up in the robot's base frame
+        - Robot has the camera(s) in_hand, calibration board is fixed: camera poses end up in the end effector's frame
+
     Needs initial intrinsics.
     """
 
@@ -211,6 +214,7 @@ class HandEyeCalibrationTool:
             robot_poses: np.ndarray,
             robot_std: Optional[Tuple[float, float]] = None,
             refine_intrinsics: bool = True,
+            in_hand: bool = False,
             silent: bool = False
     ) -> bool:
         """
@@ -222,6 +226,7 @@ class HandEyeCalibrationTool:
             robot_std: Accuracy of robot_poses (degrees, board units). Default: 0.1 deg, 0.1% of the distance to the cameras
             refine_intrinsics: Also refine the intrinsics. Their covariance is the prior. Without one they are only a
                                starting guess. False: they are kept unchanged.
+            in_hand: Robot carries the camera(s), calibration board is fixed
             silent: Silence the progress report
 
         Returns:
@@ -256,7 +261,10 @@ class HandEyeCalibrationTool:
             return False
 
         frames = np.flatnonzero(vis.any(axis=(0, 2)))
-        uv, vis, A = uv[:, frames], vis[:, frames], A[frames]
+        uv, vis, robot = uv[:, frames], vis[:, frames], A[frames]
+
+        # Where the board is attached (end effector, or robot base) -> cameras frame (i.e. the other one)
+        A = np.linalg.inv(robot) if in_hand else robot
 
         # If the robot only turns around 1 axis, camera positions along that axis can't be determined
         rvecs = np.asarray(rotation_vector(A[0, :3, :3].T @ A[:, :3, :3]), dtype=np.float64).reshape(-1, 3)
@@ -340,7 +348,12 @@ class HandEyeCalibrationTool:
                 origin_cam_idx=None,
                 distortion_model=self.rig.distortion_model,
                 fixed=fixed,
-                priors=Priors(intrinsics=None if fixed is poses_only else prior, pp_std=pp_std, robot=(A, robot_std)),
+                priors=Priors(
+                    intrinsics=None if fixed is poses_only else prior,
+                    pp_std=pp_std,
+                    robot=(robot, robot_std),
+                    in_hand=in_hand
+                ),
                 noise=noise,
                 settings=SolverSettings(edge_weight=1.0),
                 bounds=self.profile.distortion_bounds,
@@ -399,8 +412,8 @@ class HandEyeCalibrationTool:
             logger.warning(f"[HandEye] {int(outliers.sum())} of {int(vis.sum())} points are outliers.")
         vis = vis & ~outliers
 
-        # How far is the board from where robot says?
-        off = np.linalg.inv(A @ X) @ T_o2w
+        # How far is the board from where robot says? (camera in hand: how far is the end effector?)
+        off = T_o2w @ np.linalg.inv(A @ X) if in_hand else np.linalg.inv(A @ X) @ T_o2w
         rotation = np.linalg.norm(np.asarray(rotation_vector(off[:, :3, :3])).reshape(-1, 3), axis=1)
         distance = np.linalg.norm(off[:, :3, 3], axis=1)
 
@@ -410,6 +423,12 @@ class HandEyeCalibrationTool:
 
         cov_intr = res.get('covariance_intrinsics')
         cov_extr = res.get('covariance_extrinsics')
+
+        if cov_extr is not None:
+            position_std = np.sqrt(np.trace(np.asarray(cov_extr)[:, 3:, 3:], axis1=1, axis2=2))
+            uncertain = int((~(position_std <= MAX_POSITION_STD * depth)).sum())
+            if uncertain:
+                logger.warning(f"[HandEye] {uncertain} cameras are poorly placed (std dev up to {position_std.max():.3g}).")
 
         with self.rig.locked():
 
@@ -429,7 +448,7 @@ class HandEyeCalibrationTool:
                     _ = cam.extrinsics.std_err
 
         self.rig.set_uncertainty(res.get('covariance_cameras'), None)
-        self.rig.metadata['origin'] = 'robot'
+        self.rig.metadata['origin'] = 'end effector' if in_hand else 'robot'
 
         observed = np.where(vis[..., None], uv, np.nan)
 
@@ -606,6 +625,8 @@ class HandEyeCalibrationTool:
 
             elif best is not None:
                 idx = np.flatnonzero(off <= 3.0 * np.median(off))
+                turn = turned[idx]
+
             else:
                 return None
 
