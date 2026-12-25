@@ -412,8 +412,9 @@ class HandEyeCalibrationTool:
             logger.warning(f"[HandEye] {int(outliers.sum())} of {int(vis.sum())} points are outliers.")
         vis = vis & ~outliers
 
-        # How far is the board from where robot says? (camera in hand: how far is the end effector?)
-        off = T_o2w @ np.linalg.inv(A @ X) if in_hand else np.linalg.inv(A @ X) @ T_o2w
+        # How far is the end effector from where robot says?
+        placed = T_o2w @ np.linalg.inv(X)
+        off = placed @ robot if in_hand else np.linalg.inv(robot) @ placed
         rotation = np.linalg.norm(np.asarray(rotation_vector(off[:, :3, :3])).reshape(-1, 3), axis=1)
         distance = np.linalg.norm(off[:, :3, 3], axis=1)
 

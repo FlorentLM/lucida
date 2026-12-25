@@ -294,22 +294,21 @@ def cost_function(
         all_residuals.append(r * jnp.where(small, 1.0 - z / 4, jnp.sqrt(jnp.log1p(z_safe) / z_safe)))
 
     # Hand-eye: the object is always at the same place in the end effector's frame (or in the robot's base, if the robot
-    # holds the cameras)
+    # holds the cameras). Compared at the end effector: from the object, the robot's rotation errors would also be translations
     if prior_info.robot_std is not None:
         hand_eye = params[layout.blocks['hand_eye']]
-
         T_o2e = _jax_compose_transform(hand_eye[:3], hand_eye[3:])
-        T_o2e_frames = jnp.matmul(prior_info.robot_w2e, T_o2w)      # (P, 4, 4)
+
+        R_e2w = jnp.matmul(T_o2w[:, :3, :3], T_o2e[:3, :3].T)
+        t_e2w = T_o2w[:, :3, 3] - jnp.einsum('pij,j->pi', R_e2w, T_o2e[:3, 3])
+        R_w2e, t_w2e = prior_info.robot_w2e[:, :3, :3], prior_info.robot_w2e[:, :3, 3]
 
         if prior_info.in_hand:
-            # Compared at the end effector. From the object, the robot's rotation errors would also be translations
-            R_e2o = T_o2e[:3, :3].T
-            R = jnp.matmul(jnp.matmul(T_o2w[:, :3, :3], R_e2o), prior_info.robot_w2e[:, :3, :3])
-            translation = (jnp.einsum('pij,jk,pk->pi', T_o2w[:, :3, :3], R_e2o, prior_info.robot_w2e[:, :3, 3] - T_o2e[:3, 3])
-                           + T_o2w[:, :3, 3])
+            R = jnp.matmul(R_e2w, R_w2e)
+            translation = jnp.einsum('pij,pj->pi', R_e2w, t_w2e) + t_e2w
         else:
-            R = jnp.matmul(T_o2e[:3, :3].T, T_o2e_frames[:, :3, :3])
-            translation = T_o2e_frames[:, :3, 3] - T_o2e[:3, 3]
+            R = jnp.matmul(R_w2e, R_e2w)
+            translation = jnp.einsum('pij,pj->pi', R_w2e, t_e2w) + t_w2e
 
         rotation = 0.5 * jnp.stack([
             R[:, 2, 1] - R[:, 1, 2],
