@@ -65,7 +65,7 @@ class PointsCalibrationTool:
             points2d: np.ndarray,
             points3d: Optional[np.ndarray] = None,
             distances: Optional[Dict[Tuple[int, int], Any]] = None,
-            refine_intrinsics: bool = False,
+            refine_intrinsics: bool = True,
             tolerance: float = 1e-8,
             max_nfev: int = 500,
             silent: bool = False,
@@ -85,9 +85,9 @@ class PointsCalibrationTool:
             distances: Optional, known 3D distances between points that move together:
                        {(i, j): distance} or {(i, j): (distance, std dev)} (default std dev: 0.5%)
                        Ignored if known 3D points are given.
-            refine_intrinsics: Also refine the intrinsics, with their covariance as prior. For unknown points without
-                               the prior, the refined intrinsics are only kept if all their focal lengths are well
-                               determined.
+            refine_intrinsics: Also refine the intrinsics. Their covariance is the prior. Without one they are only a
+                               starting guess, and with unknown points they are only refined if all the focal lengths
+                               are well determined. False: they are kept unchanged.
             tolerance: BA convergence tolerance
             max_nfev: BA max function evaluations
             silent: Silence the progress report
@@ -721,9 +721,12 @@ class PointsCalibrationTool:
         T_c2w = np.asarray(invert_transform(T_w2c))
         img_sizes_wh = np.stack([cam.image_size for cam in self.rig]).astype(np.int32)
 
-        prior_intr = self._intrinsics_prior() if refine_intrinsics else None
-
+        prior_intr = None
         if refine_intrinsics:
+            covs = [cam.intrinsics.covariance for cam in self.rig]
+            if all(cov is not None for cov in covs) and valid_prior(covs):
+                prior_intr = np.stack(covs).astype(np.float64)
+
             logger.info(f"[PointsTool] Refining intrinsics {'with' if prior_intr is not None else 'without'} a prior.")
 
         stages = {'Points: extrinsics': True}
@@ -791,15 +794,6 @@ class PointsCalibrationTool:
                 results = {**fixed_results, 'intrinsics_refined': False}
 
         return True, results
-
-    def _intrinsics_prior(self) -> Optional[np.ndarray]:
-        """(C, n, n) intrinsics covariances, if all the cameras have a valid one."""
-        if any(cam.intrinsics.covariance is None for cam in self.rig):
-            return None
-
-        prior = np.stack([cam.intrinsics.covariance for cam in self.rig]).astype(np.float64)
-
-        return prior if valid_prior(prior) else None
 
     def _apply_results(self,
         K_stack,

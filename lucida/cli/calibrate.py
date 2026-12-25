@@ -263,6 +263,8 @@ def main():
 
     parser.add_argument("videos", help="Folder (or file) containing calibration videos")
     parser.add_argument("--mode", choices=["intrinsics", "extrinsics", "both"], default="both")
+    parser.add_argument("--keep-intrinsics", action="store_true",
+                        help="Keep the rig's intrinsics as they are: no intrinsics pass, and not refined with the extrinsics")
     parser.add_argument("--profile", default=None,
                          help="Profile name or TOML path. Defaults to what this rig was last "
                               "calibrated with, otherwise 'generic'.")
@@ -322,6 +324,10 @@ def main():
         print('[ERROR] --robot-std needs --robot and positive values.')
         sys.exit(1)
 
+    if args.keep_intrinsics and args.mode == 'intrinsics':
+        print("[ERROR] --keep-intrinsics can't be used with --mode intrinsics.")
+        sys.exit(1)
+
     target = Path(args.videos)
 
     if not target.exists():
@@ -345,6 +351,10 @@ def main():
         print(f'[ERROR] {e}.')
         sys.exit(1)
 
+    if (args.keep_intrinsics or args.mode == 'extrinsics') and not all(c.intrinsics.is_set for c in rig):
+        print('[ERROR] The rig has no intrinsics.')
+        sys.exit(1)
+
     if args.robot:
         lengths = {probe_video(v)['num_frames'] for v in videos}
 
@@ -352,9 +362,6 @@ def main():
             print('[ERROR] --robot needs videos of the same length.')
             sys.exit(1)
 
-        if args.mode == 'extrinsics' and not all(c.intrinsics.is_set for c in rig):
-            print('[ERROR] The rig has no intrinsics.')
-            sys.exit(1)
 
         try:
             robot_poses = load_robot_poses(args.robot, lengths.pop())
@@ -391,7 +398,7 @@ def main():
 
     rig.save(work_dir / RIG_FILE)  # checkpoint the choice now so a failed run doesn't lose it
 
-    if args.mode in ('intrinsics', 'both'):
+    if args.mode in ('intrinsics', 'both') and not args.keep_intrinsics:
 
         print('[INFO] Collecting intrinsics...')
 
@@ -446,6 +453,7 @@ def main():
                     step=args.step,
                     profile=profile,
                     refine=refine,
+                    refine_intrinsics=not args.keep_intrinsics,
                     on_progress=_bar_progress(bar)
                 )
             else:
@@ -459,7 +467,8 @@ def main():
                     refine=refine,
                     on_progress=_bar_progress(bar),
                     max_offset=max_offset,
-                    times=times
+                    times=times,
+                    refine_intrinsics=not args.keep_intrinsics
                 )
 
         if not ok:

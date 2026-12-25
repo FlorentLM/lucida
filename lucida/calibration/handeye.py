@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from lucida.core.camera_rig import CameraRig
 from lucida.calibration.boards import CalibrationTarget
-from lucida.calibration.bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings
+from lucida.calibration.bundle_adjustment import run_bundle_adjustment, Priors, SolverSettings, loose_priors
 from lucida.calibration.covariance import valid_prior
 from lucida.calibration.pnp import solve_pnp
 from lucida.calibration.profiles import Profile
@@ -141,7 +141,7 @@ class HandEyeCalibrationTool:
             points2d: np.ndarray,
             robot_poses: np.ndarray,
             robot_std: Optional[Tuple[float, float]] = None,
-            refine_intrinsics: bool = False,
+            refine_intrinsics: bool = True,
             silent: bool = False
     ) -> bool:
         """
@@ -151,7 +151,8 @@ class HandEyeCalibrationTool:
             points2d: Board points (C, P, N, 2). NaN when missing
             robot_poses: End effector to robot base (P, 4, 4), in board units
             robot_std: Accuracy of robot_poses (degrees, board units). Default: 0.1 deg, 0.1% of the distance to the cameras
-            refine_intrinsics: Also refine the intrinsics. The covariances are the prior (if all have it)
+            refine_intrinsics: Also refine the intrinsics. Their covariance is the prior. Without one they are only a
+                               starting guess. False: they are kept unchanged.
             silent: Silence the progress report
 
         Returns:
@@ -213,20 +214,33 @@ class HandEyeCalibrationTool:
         robot_std = (np.deg2rad(robot_std[0]), robot_std[1])
 
         # First poses, then with the intrinsics, then with the measured noise
-        prior = None
-        if refine_intrinsics:
-            covs = [cam.intrinsics.covariance for cam in self.rig]
-            if all(cov is not None for cov in covs) and valid_prior(np.stack(covs)):
-                prior = np.stack(covs).astype(np.float64)
-
-            logger.info(f"[HandEye] Refining intrinsics {'with' if prior is not None else 'without'} a prior.")
-
         free = set(self.profile.fixed.multiview) | {'points'}
         intrinsics = [cam.intrinsics.copy() for cam in self.rig]
 
         if refine_intrinsics and not {'f', 'K', 'intrinsics'} & free and self.profile.fix_pixel_ratio(*intrinsics):
             free.add('pixel_ratio')
             K = np.stack([i.K for i in intrinsics]).astype(np.float64)
+
+        sizes = np.stack([cam.image_size for cam in self.rig]).astype(np.int32)
+
+        prior = None
+        pp_std = None
+
+        if refine_intrinsics:
+            covs = [i.covariance for i in intrinsics]
+            if all(cov is not None for cov in covs) and valid_prior(covs):
+                prior = np.stack(covs).astype(np.float64)
+
+            logger.info(f"[HandEye] Refining intrinsics {'with' if prior is not None else 'without'} a prior.")
+
+            if prior is None:
+                _, prior, pp_std = loose_priors(
+                    settings=self.profile.refine.from_scratch,
+                    K=K,
+                    images_sizes_wh=sizes,
+                    distortion_model=self.rig.distortion_model,
+                    fix_pixel_ratio='pixel_ratio' in free
+                )
 
         poses_only = {'points', 'intrinsics'}
         stages = [('poses', poses_only)] + [('intrinsics', free)] * refine_intrinsics
@@ -241,7 +255,7 @@ class HandEyeCalibrationTool:
             ok, res = run_bundle_adjustment(
                 K=K, D=D,
                 cameras_poses=T_c2w,
-                images_sizes_wh=np.stack([cam.image_size for cam in self.rig]).astype(np.int32),
+                images_sizes_wh=sizes,
                 points2d_observed=np.where(vis[..., None], uv, 0.0),
                 visibility_mask=vis,
                 object_points=board_points,
@@ -250,7 +264,7 @@ class HandEyeCalibrationTool:
                 origin_cam_idx=None,
                 distortion_model=self.rig.distortion_model,
                 fixed=fixed,
-                priors=Priors(intrinsics=None if fixed is poses_only else prior, robot=(A, robot_std)),
+                priors=Priors(intrinsics=None if fixed is poses_only else prior, pp_std=pp_std, robot=(A, robot_std)),
                 noise=noise,
                 settings=SolverSettings(edge_weight=1.0),
                 bounds=self.profile.distortion_bounds,

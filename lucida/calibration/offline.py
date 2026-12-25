@@ -367,6 +367,7 @@ def calibrate_extrinsics(
         on_progress: Optional[Callable[[int, dict], None]] = None,
         max_offset: float = 0,
         times: Optional[Sequence[np.ndarray]] = None,
+        refine_intrinsics: bool = True
 ) -> Tuple[bool, np.ndarray]:
     """
     Runs multiview extrinsics Bundle Adjustment over pre-recorded videos.
@@ -387,6 +388,7 @@ def calibrate_extrinsics(
                     0 if they are synchronised already.
         times: Optional frames timestamps (one array per camera), for cameras with different or irregular
                framerates. The motion then corrects what remains (if max_offset is not 0).
+        refine_intrinsics: Also refine the intrinsics. Otherwise they are kept unchanged.
 
     Returns: (success, observed_points)
     """
@@ -476,7 +478,7 @@ def calibrate_extrinsics(
         logger.error('[calibrate_extrinsics] Not enough samples for Bundle Adjustment.')
         return False, np.asarray(tool.observed_points)
 
-    success = tool.refine(trust_intrinsics=trust_intrinsics)
+    success = tool.refine(trust_intrinsics=trust_intrinsics, refine_intrinsics=refine_intrinsics)
     return success, np.asarray(tool.observed_points)
 
 
@@ -486,7 +488,7 @@ def calibrate_hand_eye(
         videos: Sequence[Union[str, Path]],
         robot_poses: np.ndarray,
         robot_std: Optional[Tuple[float, float]] = None,
-        refine_intrinsics: Optional[bool] = None,
+        refine_intrinsics: bool = True,
         step: int = 1,
         profile: Optional[Profile] = None,
         refine: Union[bool, str] = True,
@@ -500,7 +502,7 @@ def calibrate_hand_eye(
         robot_poses: Pose of the end effector (in the robot's base frame) at each frame (P, 4, 4), in the units of the board.
                      Frames with NaN are skipped
         robot_std: Accuracy of robot_poses (degrees, board units). Default: 0.1 deg, 0.1% of the distance to the cameras
-        refine_intrinsics: Also refine the intrinsics. The covariances are the prior (if all have it)
+        refine_intrinsics: Also refine the intrinsics. Otherwise they are kept unchanged.
         refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
         on_progress(frame_idx, stats): if given, is called periodically with {views (one value per camera)}
 
@@ -508,9 +510,6 @@ def calibrate_hand_eye(
     """
 
     detector = board.get_detector()
-
-    if refine_intrinsics is None:
-        refine_intrinsics = all(cam.intrinsics.covariance is not None for cam in rig)
 
     used = np.isfinite(robot_poses).all(axis=(1, 2)) & (np.arange(len(robot_poses)) % step == 0)
     points2d = np.full((len(rig), len(robot_poses), board.points_count, 2), np.nan)

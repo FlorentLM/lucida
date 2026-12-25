@@ -7,10 +7,18 @@ from typing import TYPE_CHECKING, Dict, Optional, Tuple
 import numpy as np
 from jax.typing import ArrayLike
 
+from lucida.calibration.covariance import synthetic_prior_covariances
+from lucida.core.commons import dist_coeffs_names
 from lucida.jaxconf import jax, jnp
+from .layout import long_lens_factor
 
 if TYPE_CHECKING:
+    from lucida import DistortionModel
+    from lucida.calibration.profiles import RefineSettings
     from .layout import ParameterLayout
+
+# Standard dev of the principal points around the image centre or a first guess (% of largest image side)
+PP_STD = 1.0
 
 
 @dataclass
@@ -37,6 +45,52 @@ class Priors:
     points_std: Optional[ArrayLike] = None
     distances: Optional[Tuple[np.ndarray, np.ndarray]] = None
     robot: Optional[Tuple[np.ndarray, Tuple[float, float]]] = None
+
+
+def loose_priors(
+        settings: 'RefineSettings',
+        K: np.ndarray,
+        images_sizes_wh: np.ndarray,
+        distortion_model: 'DistortionModel',
+        fix_pixel_ratio: bool,
+        sigma_f: Optional[np.ndarray] = None,
+        depth: float = 1.0
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Priors for cameras without covariances (i.e. how far the BA can move from the starting values).
+
+    Args:
+        settings: Settings of the scenario (its *_change values)
+        K: Starting camera matrices (C, 3, 3)
+        images_sizes_wh: (C, 2)
+        sigma_f: Focal length (px), one per camera. Default: from the settings
+        depth: Typical distance from the cameras to the board
+
+    Returns:
+        Extrinsics covariance (C-1, 6, 6), intrinsics covariance (C, dim, dim), and pp_std (px, per camera): how far off
+        the principal points can really be. The covariance holds them tighter, so they don't drift
+    """
+
+    sizes = np.max(images_sizes_wh, axis=1)
+    if sigma_f is None:
+        sigma_f = settings.focal_change / 100 * (K[:, 0, 0] + K[:, 1, 1]) / 2
+
+    sigma_d = np.full((len(K), len(dist_coeffs_names(distortion_model))), settings.distortion_change)
+    if distortion_model != 'fisheye':
+        sigma_d[:, 0] *= long_lens_factor(K, images_sizes_wh)     # k1
+
+    cov_extr, cov_intr = synthetic_prior_covariances(
+        nb_cameras=len(K),
+        distortion_model=distortion_model,
+        fix_pixel_ratio=fix_pixel_ratio,
+        sigma_f=sigma_f,
+        sigma_c=settings.pp_change / 100 * sizes,
+        sigma_d=sigma_d,
+        sigma_r=np.deg2rad(settings.rotation_change),
+        sigma_t=settings.position_change / 100 * depth
+    )
+
+    return cov_extr, cov_intr, PP_STD / 100 * sizes
 
 
 @dataclass

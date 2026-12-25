@@ -12,10 +12,10 @@ from lucida.core.camera_rig import CameraRig
 from lucida.core.extrinsics import Extrinsics
 from lucida.core.commons import dist_coeffs_names
 from lucida.calibration.boards import ChessBoard, CharucoBoard
-from lucida.calibration.covariance import synthetic_prior_covariances, valid_prior, rescale_covariance
+from lucida.calibration.covariance import valid_prior, rescale_covariance
 from lucida.calibration.profiles import Profile, RefineSettings
 from lucida.calibration.bundle_adjustment import (
-    run_bundle_adjustment, Priors, SolverSettings, scene_scale, long_lens_factor, DEFAULT_TOLERANCE
+    run_bundle_adjustment, Priors, SolverSettings, loose_priors, scene_scale, DEFAULT_TOLERANCE
 )
 from lucida.calibration.detectors import Detection
 from lucida.calibration.pnp import solve_pnp
@@ -79,9 +79,6 @@ MAX_PAIR_SAMPLES = 100
 MAX_MIRRORED = 0.6
 NB_LAST_POSES = 20
 MIN_PLACING_SAMPLES = 10
-
-# Standard dev of the principal points around the image centre or a first guess (% of largest image side)
-PP_STD = 1.0
 
 
 class MultiviewCalibrationTool:
@@ -670,7 +667,11 @@ class MultiviewCalibrationTool:
 
         return prior_cov_intr, prior_cov_extr
 
-    def refine(self, trust_intrinsics: Optional[bool] = None, trust_extrinsics: bool = False) -> bool:
+    def refine(self,
+            trust_intrinsics: Optional[bool] = None,
+            trust_extrinsics: bool = False,
+            refine_intrinsics: bool = True
+    ) -> bool:
         """
         Runs Bundle Adjustment.
 
@@ -678,6 +679,7 @@ class MultiviewCalibrationTool:
             trust_intrinsics: If True, uses existing intrinsics covariance (if available) as a strong prior.
                               Trusted by default if all cameras have a covariance.
             trust_extrinsics: If True, uses existing extrinsics covariance (if available) as a strong prior.
+            refine_intrinsics: Also refine the intrinsics. Otherwise they are kept unchanged.
 
         Returns:
             True if the result was kept. Otherwise the rig, the board (and the tool) are left unchanged.
@@ -719,6 +721,8 @@ class MultiviewCalibrationTool:
         else:
             scenario = self.profile.refine.from_scratch           # nothing trusted, from scratch
 
+        fixed = set(self.profile.fixed.multiview) | (set() if refine_intrinsics else {'K', 'D'})
+
         scenario_label = scenario.label or 'Bundle adjustment'
         logger.info(f"[BA] {scenario_label}.")
 
@@ -745,7 +749,7 @@ class MultiviewCalibrationTool:
                 median_start = float(np.median(self._ba_data_rms(per_sample=True)))
 
                 prior_K = None
-                if prior_intr is None and not {'f', 'K'} & set(self.profile.fixed.multiview):
+                if prior_intr is None and not {'f', 'K'} & fixed:
                     prior_K = self._init_focals()
 
                 if (prior_extr is None and self._init_poses_from_samples()) or prior_K is not None:
@@ -756,7 +760,7 @@ class MultiviewCalibrationTool:
                 img_sizes_wh = np.stack([c.image_size for c in self.rig], dtype=np.int32)
                 initial_K = np.array(self.rig.K)    # reference for the plausibility guard
 
-                success, results = self._run_ba(scenario, scenario_label, prior_intr, prior_extr, prior_K)
+                success, results = self._run_ba(scenario, scenario_label, fixed, prior_intr, prior_extr, prior_K)
                 if not success:
                     logger.warning("[BA] The bundle adjustment reported failure/no-convergence.")
 
@@ -879,11 +883,11 @@ class MultiviewCalibrationTool:
                         return give_up("Rig modified during the BA.")
 
                     self._apply_results(
-                        K_stack=current_K,
-                        D_stack=current_D,
+                        K_stack=current_K if refine_intrinsics else None,
+                        D_stack=current_D if refine_intrinsics else None,
                         T_c2w_stack=current_T_c2w,
                         metrics=metrics,
-                        cov_intr_stack=cov_intr_final,
+                        cov_intr_stack=cov_intr_final if refine_intrinsics else None,
                         cov_extr_stack=cov_extr_final,
                     )
 
@@ -1008,6 +1012,7 @@ class MultiviewCalibrationTool:
     def _run_ba(self,
             scenario: RefineSettings,
             label: str,
+            fixed: set,
             prior_intr: Optional[np.ndarray],
             prior_extr: Optional[np.ndarray],
             prior_K: Optional[np.ndarray] = None
@@ -1018,6 +1023,7 @@ class MultiviewCalibrationTool:
         Args:
             scenario: Settings of the BA
             label: Name of the scenario, for the logs
+            fixed: Intrinsics that are not refined
             prior_intr: Intrinsics covariance (C, dim, dim), None if not trusted
             prior_extr: Extrinsics covariance (C-1, 6, 6), None if not trusted
             prior_K: Expected camera matrices (C, 3, 3), that the result should stay close to. Default: the initial ones
@@ -1026,7 +1032,7 @@ class MultiviewCalibrationTool:
         """
 
         model = self.rig.distortion_model
-        fixed = set(self.profile.fixed.multiview)
+        fixed = set(fixed)
 
         intrinsics = [cam.intrinsics.copy() for cam in self.rig]
         if not {'f', 'K'} & fixed and self.profile.fix_pixel_ratio(*intrinsics):
@@ -1039,11 +1045,9 @@ class MultiviewCalibrationTool:
         K0 = np.asarray(start['K'])
         depth = scene_scale(start['cameras_poses'], self._object_points, start['object_poses'],
                             self._ba_visibility) or 1.0
-        sigma_f = scenario.focal_change / 100 * (K0[:, 0, 0] + K0[:, 1, 1]) / 2
+        sigma_f = None
         if prior_K is not None:
             sigma_f = self.profile.multiview.lens_tolerance / 100 * (prior_K[:, 0, 0] + prior_K[:, 1, 1]) / 2
-
-        sigma_c = scenario.pp_change / 100 * img_sizes_wh.max(axis=1)
 
         # Shared intrinsics: camera names -> indices
         names = [self.rig.get_name(c) for c in range(self._nb_cameras)]
@@ -1068,7 +1072,6 @@ class MultiviewCalibrationTool:
 
         tolerance = scenario.solver_tolerance if scenario.solver_tolerance is not None else DEFAULT_TOLERANCE
 
-
         common = dict(
             images_sizes_wh=img_sizes_wh,
             points2d_observed=self._ba_points2d,
@@ -1081,22 +1084,9 @@ class MultiviewCalibrationTool:
 
         def ba_args(fit_model: str, start: dict, title: str, noise: float = 1.0, points_std=None) -> dict:
 
-            sigma_d = np.full((self._nb_cameras, len(dist_coeffs_names(fit_model))), scenario.distortion_change)
-            if fit_model != 'fisheye':
-                sigma_d[:, 0] *= long_lens_factor(K0, img_sizes_wh)     # k1
-
-            synth_extr, synth_intr = synthetic_prior_covariances(
-                nb_cameras=self._nb_cameras,
-                distortion_model=fit_model,
-                fix_pixel_ratio='pixel_ratio' in fixed,
-                sigma_f=sigma_f,
-                sigma_c=sigma_c,
-                sigma_d=sigma_d,
-                sigma_r=np.deg2rad(scenario.rotation_change),
-                sigma_t=scenario.position_change / 100 * depth
+            synth_extr, cov_intr, pp_std = loose_priors(
+                scenario, K0, img_sizes_wh, fit_model, 'pixel_ratio' in fixed, sigma_f=sigma_f, depth=depth
             )
-
-            cov_intr, pp_std = synth_intr, PP_STD / 100 * img_sizes_wh.max(axis=1)
 
             # the rig's covariance if usable (same shape and f and pp estimated)
             if (fit_model == model and prior_intr is not None and np.shape(prior_intr) == np.shape(cov_intr)
@@ -1371,15 +1361,16 @@ class MultiviewCalibrationTool:
         cov_extr_stack=None
     ):
         """
-        Updates the CameraRig with optimised parameters.
+        Updates the CameraRig with optimised parameters (intrinsics only if K_stack is given).
         """
         with self.rig.locked():
 
             optim_indices = [i for i in range(self._nb_cameras) if i != self._anchor_cam_idx]
 
             for i, cam in enumerate(self.rig):
-                cam.intrinsics.K = K_stack[i]
-                cam.intrinsics.D = D_stack[i]
+                if K_stack is not None:
+                    cam.intrinsics.K = K_stack[i]
+                    cam.intrinsics.D = D_stack[i]
                 cam.extrinsics.T_c2w = T_c2w_stack[i]
 
                 if cov_intr_stack is not None:
