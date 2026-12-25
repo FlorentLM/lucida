@@ -133,7 +133,7 @@ tool = PointsCalibrationTool(rig)
 
 tool.calibrate(points2d, distances={(42, 43): 0.5})    # unknown 3D, points 42 and 43 0.5 apart: these set the scale
 tool.calibrate(points2d, points3d=points3d)     # known 3D (e.g. motion capture): rig ends up in that frame
-tool.calibrate(points2d, distances={(42, 43): 0.5}, refine_intrinsics=True)
+tool.calibrate(points2d, distances={(42, 43): 0.5}, refine_intrinsics=False)    # intrinsics kept as they are
 
 print(tool.metrics['rms'])
 ```
@@ -286,13 +286,47 @@ Other options:
 - `--timestamps`: for cameras with different or irregular framerates, or dropped frames. Finds the timestamps files next to the
   videos (see [Cameras without a trigger](#cameras-without-a-trigger)).
 - `--samples`, `--coverage`, `--mono-coverage`: how much data a pass collects before solving.
+- `--keep-intrinsics`: use the intrinsics of `camera_rig.toml` as they are (no intrinsics pass, and not refined).
 - `--anchor NAME`: camera at the origin.
+- `--robot POSES`: for a board carried by a robot arm (see [Hand-eye calibration](#hand-eye-calibration)).
 - `--level`: tilts the calibrated scene so that Z is up, with the lowest points at Z = 0. Assumes the cameras are not rolled.
 - `--names a,b,c`: camera names, in video order.
 - `--yes`: no prompts.
 
 Board and profile paths are stored relative to the rig folder when they are inside it, so the folder can be moved.
 Several rigs can share one board file by passing the same `--board`.
+
+### Hand-eye calibration
+
+If a robot arm carries the board in front of fixed cameras, the robot's poses can also be used. The cameras then don't need to see the
+board together. The rig ends up in the robot's base frame.
+
+```bash
+lucida-calibrate my_rig --robot poses.csv
+lucida-calibrate my_rig --robot poses.csv --mode extrinsics     # with the intrinsics already in camera_rig.toml
+```
+
+The file has the pose of the end effector in the robot's base frame, in the units of the board (e.g. both in mm):
+
+- a CSV or TXT with the columns `x, y, z, qx, qy, qz, qw`, and optionally `frame` (the frame of each pose in the videos, other frames are ignored)
+- or 3x4 or 4x4 matrices: one per line, written row by row (CSV or TXT, no header), or an NPY of shape (poses, 4, 4)
+
+Without a `frame` column, there must be one pose per frame. The videos must be synchronised, and the robot has to turn the board around
+more than one axis.
+
+- `--robot-std DEG DISTANCE`: accuracy of the robot's poses (default: 0.1 degree, and 0.1 % of the distance to the cameras).
+
+> [!TIP]
+> `robot-std` is worth setting if your robot is very accurate. A value that is too small costs more than one that is too large.
+
+Or in Python (with the board's points already detected):
+
+```python
+from lucida.calibration import HandEyeCalibrationTool
+
+tool = HandEyeCalibrationTool(rig, board)
+tool.calibrate(points2d, robot_poses)       # (cameras, poses, board points, 2), NaN where not seen, and (poses, 4, 4)
+```
 
 ### Focus and aperture
 
@@ -383,6 +417,14 @@ Glue it to something flat and rigid: the calibration treats the board as a plane
 that bends while it is filmed cannot be corrected.
 
 ## Fixing intrinsics
+
+All the multi-camera calibrations (board, tracked points, robot) refine the intrinsics by default. Their covariance says how much
+the current values can be trusted. Without covariance (e.g. lens specs, or values from another tool), they are only a starting guess.
+
+If you know that they are accurate, you can keep them unchanged with `--keep-intrinsics`, or in Python with `refine_intrinsics=False`
+(`tool.refine`, `tool.calibrate`, `calibrate_extrinsics`, `calibrate_hand_eye`).
+
+To fix only some of them, use a profile.
 
 Intrinsics that a profile lists in `[fixed]` are not estimated and keep their starting values, for each pass:
 
