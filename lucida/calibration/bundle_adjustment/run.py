@@ -115,6 +115,7 @@ def run_bundle_adjustment(
         visibility_mask: jnp.ndarray,
         object_points: Optional[jnp.ndarray] = None,
         object_poses: Optional[jnp.ndarray] = None,
+        hand_eye: Optional[np.ndarray] = None,
         origin_cam_idx: Optional[int] = 0,
         distortion_model: 'DistortionModel' = 'standard',
         fixed: Union[str, Sequence[str]] = (),
@@ -138,9 +139,10 @@ def run_bundle_adjustment(
         visibility_mask: Visibility mask (C, P, N)
         object_points: Initial 3D points (N, 3), or None
         object_poses: Initial object poses as T matrices (P, 4, 4), or None
+        hand_eye: For hand-eye calibration: initial pose (4, 4) of the object (in the end effector's frame). Needs the robot's poses in the priors.
         origin_cam_idx: Optional, index of camera used as world origin (fixed pose). None if something else defines
                         the world frame: fixed 3D points ('points' and 'poses' fixed, or at least 3 with a finite
-                        std dev in the priors), or extrinsics priors
+                        std dev in the priors), extrinsics priors, or a robot
         distortion_model: Distortion model type
         fixed: What is not optimised: 'extrinsics', 'points' (3D points), 'poses' (object poses), 'pixel_ratio' (fx/fy ratio),
                'intrinsics' (all), 'K' (focal and principal point), 'D' (distortion), or single intrinsics: 'f' (or
@@ -162,6 +164,7 @@ def run_bundle_adjustment(
         - camera_poses_opt: Optimized camera poses (C, 4, 4)
         - object_poses_opt: Optimized object poses (P, 4, 4), or None
         - object_points_opt: Optimized 3D points, or None
+        - hand_eye_opt: Optimized pose of the object in the end effector's frame (4, 4), if given
         - covariance_intrinsics: Posterior intrinsics covariance, stored layout [fx, fy, cx, cy, d...] (fixed
                                  parameters: their prior covariance, or the placeholder variance)
         - covariance_extrinsics: Posterior extrinsics covariance (C-1, 6, 6), or (C, 6, 6) without origin camera
@@ -178,11 +181,14 @@ def run_bundle_adjustment(
     fixed = {fixed} if isinstance(fixed, str) else set(fixed)
     outlier_scale = settings.outlier_scale * noise
 
+    if (hand_eye is None) != (priors.robot is None) or (hand_eye is not None and (object_poses is None or 'poses' in fixed)):
+        raise ValueError("A robot needs 'hand_eye', its poses in the priors, and free object poses.")
+
     if origin_cam_idx is None:
         fixed_points = object_points is not None and 'poses' in fixed and ('points' in fixed or (
             np.ndim(priors.points_std) == 2 and np.isfinite(priors.points_std).all(axis=-1).sum() >= 3))
-        if not ('extrinsics' in fixed or fixed_points or priors.extrinsics is not None):
-            raise ValueError("origin_cam_idx=None needs fixed 3D points or extrinsics priors to define the world frame.")
+        if not ('extrinsics' in fixed or fixed_points or priors.extrinsics is not None or hand_eye is not None):
+            raise ValueError("origin_cam_idx=None needs fixed 3D points, extrinsics priors or a robot to define the world frame.")
 
     elif not 0 <= origin_cam_idx < C:
         raise ValueError(f"origin_cam_idx must be in [0, {C - 1}] or None, got {origin_cam_idx}.")
@@ -222,7 +228,8 @@ def run_bundle_adjustment(
         focals=(np.asarray(K)[:, 0, 0] + np.asarray(K)[:, 1, 1]) / 2,
         silent=silent,
         pixel_ratio=np.asarray(K)[:, 0, 0] / np.asarray(K)[:, 1, 1],
-        nb_tied_points=int(np.max(priors.distances[0])) + 1 if priors.distances is not None else 0
+        nb_tied_points=int(np.max(priors.distances[0])) + 1 if priors.distances is not None else 0,
+        hand_eye=hand_eye is not None
     )
 
     x0 = layout.pack(
@@ -232,7 +239,8 @@ def run_bundle_adjustment(
         camera_tvecs=camera_tvecs,
         object_points=object_points,
         object_rvecs=object_rvecs,
-        object_tvecs=object_tvecs
+        object_tvecs=object_tvecs,
+        hand_eye=None if hand_eye is None else np.concatenate(decompose_transform_matrix(hand_eye))
     )
 
     depth = scene_scale(cameras_poses, object_points, object_poses, visibility_mask) or 1.0
@@ -461,6 +469,10 @@ def run_bundle_adjustment(
         'message': res.message,
         'layout': layout
     }
+
+    if hand_eye is not None:
+        rvec, tvec = np.split(np.asarray(res.x)[layout.blocks['hand_eye']], 2)
+        results['hand_eye_opt'] = np.asarray(compose_transform_matrix(rvec, tvec))
 
     # Jacobian at the solution and posterior covariance
     frames = np.broadcast_to(np.arange(P)[:, None], (C, P, N)).ravel()

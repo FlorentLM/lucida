@@ -27,6 +27,8 @@ class Priors:
                     0 = that coordinate stays fixed (e.g. z of a flat board), inf = free.
                     This is what sets the frame and scale of a refined board
         distances: Known distances between optimised points: indices (M, 2), and distances with their std dev (M, 2)
+        robot: For an object carried by a robot: poses of the end effector in the world (P, 4, 4), and their std devs
+               (rotation, translation)
     """
     intrinsics: Optional[np.ndarray] = None
     K: Optional[np.ndarray] = None
@@ -34,6 +36,7 @@ class Priors:
     extrinsics: Optional[np.ndarray] = None
     points_std: Optional[ArrayLike] = None
     distances: Optional[Tuple[np.ndarray, np.ndarray]] = None
+    robot: Optional[Tuple[np.ndarray, Tuple[float, float]]] = None
 
 
 @dataclass
@@ -50,6 +53,8 @@ class PriorInfo:
     points_std: Optional[jnp.ndarray] = None        # (3,) per axis or (nb_points_to_optim, 3), 0 = held at the mean, inf = free
     distance_pairs: Optional[jnp.ndarray] = None    # (M, 2) indices of the points
     distances: Optional[jnp.ndarray] = None         # (M, 2) distance, std dev
+    robot_w2e: Optional[jnp.ndarray] = None         # (P, 4, 4) world to end effector
+    robot_std: Optional[jnp.ndarray] = None         # (6,) rotation, translation
 
     @classmethod
     def build(cls,
@@ -124,6 +129,11 @@ class PriorInfo:
             prior.distance_pairs = jnp.array(pairs)
             prior.distances = jnp.array(np.asarray(distances) / (1.0, noise))
 
+        if priors.robot is not None and 'hand_eye' in layout:
+            poses, std = priors.robot
+            prior.robot_w2e = jnp.array(np.linalg.inv(np.asarray(poses, dtype=np.float64)))
+            prior.robot_std = jnp.array(np.repeat(np.asarray(std, dtype=np.float64) / noise, 3))
+
         return prior
 
 
@@ -137,6 +147,8 @@ jax.tree_util.register_dataclass(
         'points_mean',
         'points_std',
         'distance_pairs',
-        'distances'
+        'distances',
+        'robot_w2e',
+        'robot_std'
     ]
 )

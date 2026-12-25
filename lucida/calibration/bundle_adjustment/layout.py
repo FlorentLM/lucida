@@ -30,7 +30,7 @@ def long_lens_factor(K: ArrayLike, images_sizes_wh: ArrayLike) -> np.ndarray:
 class ParameterLayout:
     """
     Structure of the optimisation vector x in blocks (only the free parameters):
-        [K (per intrinsics set) | D (per set) | extrinsics (rvecs, tvecs) | object poses (rvecs, tvecs) | object points]
+        [K (per intrinsics set) | D (per set) | extrinsics (rvecs, tvecs) | hand-eye (rvec, tvec) | object poses (rvecs, tvecs) | object points]
 
     Object poses is the only per-frame block.
     """
@@ -47,7 +47,8 @@ class ParameterLayout:
              silent: bool = False,
              pixel_ratio: ArrayLike = 1.0,    # fx / fy where it is fixed (scalar, or one per camera)
              focals: Optional[ArrayLike] = None,         # (C,) Starting focals (= the ratios kept by 'lens_focal')
-             nb_tied_points: int = 0     # The first optimised points can depend on each other (known distances)
+             nb_tied_points: int = 0,    # The first optimised points can depend on each other (known distances)
+             hand_eye: bool = False      # Pose of the object on the robot that carries it
          ):
 
         fixed = {fixed} if isinstance(fixed, str) else set(fixed)
@@ -146,6 +147,9 @@ class ParameterLayout:
         if 'extrinsics' not in self.fixed:
             sizes['extrinsics'] = 6 * len(self.optim_cams)
 
+        if hand_eye:
+            sizes['hand_eye'] = 6
+
         local = {}
         if 'poses' not in self.fixed and nb_frames > 0:
             local['object_poses'] = 6 * nb_frames
@@ -228,7 +232,7 @@ class ParameterLayout:
 
     @property
     def nb_camera_params(self) -> int:
-        """Size of the camera part (intrinsics, extrinsics) before per-frame / per-point blocks."""
+        """Size of the shared part (intrinsics, extrinsics, hand-eye) before per-frame / per-point blocks."""
         return min((self.blocks[k].start for k in ('object_poses', 'object_points') if k in self), default=self.size)
 
     # Index helpers
@@ -269,6 +273,10 @@ class ParameterLayout:
             for k, c in enumerate(self.optim_cams):
                 for i, name in zip(self.extrinsics_indices(k), EXTRINSICS_NAMES):
                     out[i] = ('Cameras', cams[c], name)
+
+        if 'hand_eye' in self:
+            for i, name in enumerate(EXTRINSICS_NAMES):
+                out[self.blocks['hand_eye'].start + i] = ('Robot', 'Hand-eye', name)
 
         if 'object_poses' in self:
             b = self.blocks['object_poses']
@@ -342,7 +350,7 @@ class ParameterLayout:
 
         return cov
 
-    def pack(self, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs) -> np.ndarray:
+    def pack(self, K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs, hand_eye=None) -> np.ndarray:
         """Initial parameters -> x0 (NumPy, once at setup)."""
         K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs, object_tvecs = (
             None if a is None else np.asarray(a) for a in (K, D, camera_rvecs, camera_tvecs, object_points, object_rvecs,
@@ -363,6 +371,9 @@ class ParameterLayout:
             optim_cams = list(self.optim_cams)
             parts.append(camera_rvecs[optim_cams].ravel())
             parts.append(camera_tvecs[optim_cams].ravel())
+
+        if 'hand_eye' in self:
+            parts.append(np.asarray(hand_eye).ravel())
 
         local = {}
         if 'object_poses' in self:
@@ -462,6 +473,9 @@ class ParameterLayout:
                 t_scales[:] = max(spread, 0.01 * depth)
 
             scales[self.blocks['extrinsics']] = np.concatenate([np.full(3 * nb_optim_cams, 0.1), t_scales])
+
+        if 'hand_eye' in self:
+            scales[self.blocks['hand_eye']] = np.repeat([0.1, 0.01 * depth], 3)
 
         if 'object_poses' in self:
             P = self.nb_frames
@@ -701,6 +715,18 @@ class ParameterLayout:
             S.resize(curr_row + len(pairs), self.size)
             cols = self.blocks['object_points'].start + 3 * pairs[:, :, None] + np.arange(3)    # (M, 2, 3)
             S[curr_row + np.arange(len(pairs))[:, None], cols.reshape(len(pairs), 6)] = True
+
+            curr_row += len(pairs)
+
+        if prior_info.robot_std is not None:
+            poses, b = self.blocks['object_poses'].start, self.blocks['hand_eye']
+
+            S.resize(curr_row + 6 * P, self.size)
+            for p in range(P):
+                rows = slice(curr_row + 6 * p, curr_row + 6 * p + 6)
+                S[rows, b] = True
+                S[rows, poses + 3 * p:poses + 3 * p + 3] = True
+                S[rows, poses + 3 * (P + p):poses + 3 * (P + p) + 3] = True
 
         return S.tocsr()
 

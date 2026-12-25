@@ -293,4 +293,21 @@ def cost_function(
         z_safe = jnp.where(small, 1.0, z)
         all_residuals.append(r * jnp.where(small, 1.0 - z / 4, jnp.sqrt(jnp.log1p(z_safe) / z_safe)))
 
+    # Hand-eye: in the end effector's frame it's always at the same place
+    if prior_info.robot_std is not None:
+        hand_eye = params[layout.blocks['hand_eye']]
+
+        T_o2e = _jax_compose_transform(hand_eye[:3], hand_eye[3:])
+        T_o2e_frames = jnp.matmul(prior_info.robot_w2e, T_o2w)      # (P, 4, 4)
+
+        R = jnp.matmul(T_o2e[:3, :3].T, T_o2e_frames[:, :3, :3])
+        rotation = 0.5 * jnp.stack([
+            R[:, 2, 1] - R[:, 1, 2],
+            R[:, 0, 2] - R[:, 2, 0],
+            R[:, 1, 0] - R[:, 0, 1]
+        ], axis=-1)
+        translation = T_o2e_frames[:, :3, 3] - T_o2e[:3, 3]
+
+        all_residuals.append((jnp.concatenate([rotation, translation], axis=-1) / prior_info.robot_std).ravel())
+
     return jnp.concatenate(all_residuals)

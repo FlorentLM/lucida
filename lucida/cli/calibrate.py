@@ -7,7 +7,7 @@ import numpy as np
 from alive_progress import alive_bar
 
 from lucida import Intrinsics
-from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, load_timestamps, offline
+from lucida.calibration import CalibrationTarget, CharucoBoard, ChessBoard, Profile, load_robot_poses, load_timestamps, offline
 from lucida.cli import ensure_printable_output
 from lucida.utils import (
     format_report, format_intrinsics_report, format_extrinsics_report, format_lens_report, probe_video
@@ -51,6 +51,8 @@ def _bar_progress(bar):
     def cb(frame_idx, stats):
         if isinstance(stats, list):  # intrinsics: one dict per camera
             text = " | ".join(f"{c['name']}: {c['state']} ({c['coverage']:.0f}%)" for c in stats)
+        elif 'views' in stats:  # hand-eye
+            text = f"views {stats['views']}"
         else:  # extrinsics: one summary dict
             cov = ", ".join(f"{c:.0f}%" for c in stats['coverage'])
             text = f"samples {stats['samples']}/{stats['min_samples']} | coverage [{cov}]"
@@ -283,6 +285,13 @@ def main():
                         help="Corner refinement: edges (fit of the squares' edges, most accurate but slowest), subpix "
                              "(OpenCV cornerSubPix, less accurate but a bit faster), none (the detector's corners, fastest but least accurate).")
 
+    robot = parser.add_argument_group("robot (fixed cameras, board carried by a robot arm)")
+    robot.add_argument("--robot", default=None, metavar="POSES",
+                       help="Pose of the robot's end effector at each frame (CSV, TXT or NPY), in the units of the board. "
+                            "The rig ends up in the robot's base frame.")
+    robot.add_argument("--robot-std", type=float, nargs=2, default=None, metavar=("DEG", "DISTANCE"),
+                       help="Accuracy of these poses (default: 0.1 deg, and 0.1%% of the distance to the cameras)")
+
     board = parser.add_argument_group("board (no defaults -- your board is your board)")
     board.add_argument("--board", default=None, help="Path to a saved board TOML")
     board.add_argument("--rows", type=int, default=None)
@@ -302,6 +311,16 @@ def main():
 
     args = parser.parse_args()
     ensure_printable_output()
+
+    clash = [flag for flag, given in (('--anchor', args.anchor), ('--level', args.level), ('--max-offset', args.max_offset),
+                                      ('--timestamps', args.timestamps), ('--mode intrinsics', args.mode == 'intrinsics')) if given]
+    if args.robot and clash:
+        print(f"[ERROR] --robot can't be used with {', '.join(clash)}.")
+        sys.exit(1)
+
+    if args.robot_std and (not args.robot or min(args.robot_std) <= 0):
+        print('[ERROR] --robot-std needs --robot and positive values.')
+        sys.exit(1)
 
     target = Path(args.videos)
 
@@ -325,6 +344,23 @@ def main():
     except ValueError as e:
         print(f'[ERROR] {e}.')
         sys.exit(1)
+
+    if args.robot:
+        lengths = {probe_video(v)['num_frames'] for v in videos}
+
+        if len(lengths) > 1:
+            print('[ERROR] --robot needs videos of the same length.')
+            sys.exit(1)
+
+        if args.mode == 'extrinsics' and not all(c.intrinsics.is_set for c in rig):
+            print('[ERROR] The rig has no intrinsics.')
+            sys.exit(1)
+
+        try:
+            robot_poses = load_robot_poses(args.robot, lengths.pop())
+        except (OSError, ValueError) as e:
+            print(f'[ERROR] {e}.')
+            sys.exit(1)
 
     max_offset = args.max_offset
     if not common_clock and not max_offset:
@@ -369,12 +405,12 @@ def main():
         if not ok:
             missing = [c.name for c in rig if 'rms_per_view' not in c.intrinsics.stats]
 
-            if args.mode == 'both' and all(c.intrinsics.is_set for c in rig):
+            if args.mode == 'both' and not args.robot and all(c.intrinsics.is_set for c in rig):
                 # Extrinsics pass can still estimate the intrinsics from the initial values
                 print(f"[WARNING] No usable intrinsics for: {', '.join(missing)}. "
                       f"They will be estimated together with the extrinsics.")
             else:
-                print('[INFO] Intrinsics computation failed. Aborting.')
+                print(f"[INFO] Intrinsics computation failed ({', '.join(missing)}). Aborting.")
                 return
 
         errors = {
@@ -403,18 +439,28 @@ def main():
 
         with alive_bar(title='Extrinsics', unknown='waves') as bar:
 
-            ok, observed = offline.calibrate_extrinsics(
-                rig, board_obj, videos,
-                anchor=args.anchor,
-                min_samples=args.samples,
-                min_coverage=args.coverage,
-                step=args.step,
-                profile=profile,
-                refine=refine,
-                on_progress=_bar_progress(bar),
-                max_offset=max_offset,
-                times=times
-            )
+            if args.robot:
+                ok, observed = offline.calibrate_hand_eye(
+                    rig, board_obj, videos, robot_poses,
+                    robot_std=args.robot_std,
+                    step=args.step,
+                    profile=profile,
+                    refine=refine,
+                    on_progress=_bar_progress(bar)
+                )
+            else:
+                ok, observed = offline.calibrate_extrinsics(
+                    rig, board_obj, videos,
+                    anchor=args.anchor,
+                    min_samples=args.samples,
+                    min_coverage=args.coverage,
+                    step=args.step,
+                    profile=profile,
+                    refine=refine,
+                    on_progress=_bar_progress(bar),
+                    max_offset=max_offset,
+                    times=times
+                )
 
         if not ok:
             print('[INFO] Bundle adjustment failed. Rig file left unchanged.')
@@ -425,6 +471,10 @@ def main():
 
         print(format_intrinsics_report(rig))
         print(format_extrinsics_report(rig))
+
+        if args.robot:
+            print(f"[INFO] Robot off by {rig.stats['robot_rotation_rms']:.3f} deg, {rig.stats['robot_translation_rms']:.3g}.")
+
         lens = format_lens_report(rig)
         if lens:
             print(lens)

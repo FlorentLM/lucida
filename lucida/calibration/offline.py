@@ -9,6 +9,7 @@ import numpy as np
 
 from lucida import CameraRig, CameraModel, Extrinsics, Intrinsics
 from lucida.calibration.boards import ChessBoard, CharucoBoard
+from lucida.calibration.handeye import HandEyeCalibrationTool
 from lucida.calibration.monocular import MonocularCalibrationTool
 from lucida.calibration.intrinsics import refine_board
 from lucida.calibration.multiview import MultiviewCalibrationTool
@@ -477,3 +478,78 @@ def calibrate_extrinsics(
 
     success = tool.refine(trust_intrinsics=trust_intrinsics)
     return success, np.asarray(tool.observed_points)
+
+
+def calibrate_hand_eye(
+        rig: 'CameraRig',
+        board: Board,
+        videos: Sequence[Union[str, Path]],
+        robot_poses: np.ndarray,
+        robot_std: Optional[Tuple[float, float]] = None,
+        refine_intrinsics: Optional[bool] = None,
+        step: int = 1,
+        profile: Optional[Profile] = None,
+        refine: Union[bool, str] = True,
+        on_progress: Optional[Callable[[int, dict], None]] = None
+) -> Tuple[bool, np.ndarray]:
+    """
+    Calibrates cameras from synchronised videos of a board moved by a robot arm.
+    Rig is refined in place and ends up in the robot's base frame.
+
+    Args:
+        robot_poses: Pose of the end effector (in the robot's base frame) at each frame (P, 4, 4), in the units of the board.
+                     Frames with NaN are skipped
+        robot_std: Accuracy of robot_poses (degrees, board units). Default: 0.1 deg, 0.1% of the distance to the cameras
+        refine_intrinsics: Also refine the intrinsics. The covariances are the prior (if all have it)
+        refine: The detector's refine_points: True (= use default), 'edges' (default) or 'subpix', False (no refinement)
+        on_progress(frame_idx, stats): if given, is called periodically with {views (one value per camera)}
+
+    Returns: (success, observed_points)
+    """
+
+    detector = board.get_detector()
+
+    if refine_intrinsics is None:
+        refine_intrinsics = all(cam.intrinsics.covariance is not None for cam in rig)
+
+    used = np.isfinite(robot_poses).all(axis=(1, 2)) & (np.arange(len(robot_poses)) % step == 0)
+    points2d = np.full((len(rig), len(robot_poses), board.points_count, 2), np.nan)
+
+    with MultiVideoCapture(videos) as reader:
+
+        try:
+            for frame_idx in range(len(robot_poses)):
+                if not used[frame_idx]:
+                    if not reader.grab():
+                        break
+                    continue
+                ok, frames = reader.read()
+                if not ok:
+                    break
+
+                for cam_idx, cam in enumerate(rig):
+                    detection = detector.detect(
+                        frame=frames[cam_idx],
+                        K=cam.K,
+                        D=cam.D,
+                        refine_markers=True,
+                        refine_points=refine,
+                        distortion_model=cam.distortion_model
+                    )
+                    if detection.valid:
+                        points2d[cam_idx, frame_idx] = detection.image_points
+
+                if on_progress is not None and used[:frame_idx + 1].sum() % 10 == 0:
+                    on_progress(frame_idx, {'views': np.isfinite(points2d).any(axis=(2, 3)).sum(axis=1).tolist()})
+
+        except KeyboardInterrupt:
+            logger.info('[calibrate_hand_eye] Interrupted, using samples so far.')
+
+    seen = np.isfinite(points2d).any(axis=(0, 2, 3))
+    points2d = points2d[:, seen]
+
+    success = HandEyeCalibrationTool(rig, board, profile=profile).calibrate(
+        points2d, robot_poses[seen], robot_std=robot_std, refine_intrinsics=refine_intrinsics
+    )
+
+    return success, points2d
